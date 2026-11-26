@@ -159,9 +159,11 @@ internal sealed class InstallForm : Form
     private readonly TextBox _pathBox;
     private readonly RoundButton _browseButton;
     private readonly RoundButton _installButton;
+    private readonly RoundButton _cancelButton;
     private readonly RoundButton _closeButton;
     private readonly ThinProgressBar _progress;
     private readonly Label _status;
+    private string? _installedDir;
 
     private bool _dragging;
     private Point _dragStart;
@@ -279,13 +281,13 @@ internal sealed class InstallForm : Form
         };
         _installButton.Click += InstallButton_Click;
 
-        var cancelButton = new RoundButton
+        _cancelButton = new RoundButton
         {
             Text = "取消",
             Location = new Point(262, 516),
             Size = new Size(134, 44),
         };
-        cancelButton.Click += (_, _) => { if (!_busy) { Close(); } };
+        _cancelButton.Click += (_, _) => { if (!_busy) { Close(); } };
 
         _closeButton = new RoundButton
         {
@@ -309,7 +311,7 @@ internal sealed class InstallForm : Form
         right.Controls.AddRange(new Control[]
         {
             _headline, pathLabel, pathBg, _browseButton,
-            _progress, _status, cancelButton, _installButton,
+            _progress, _status, _cancelButton, _installButton,
         });
 
         Controls.AddRange(new Control[] { right, brand, _closeButton });
@@ -414,6 +416,25 @@ internal sealed class InstallForm : Form
             return;
         }
 
+        // 安装完成后按钮变成「打开」
+        if (_installedDir is { } installed)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = Path.Combine(installed, Program.ExeName),
+                    WorkingDirectory = installed,
+                    UseShellExecute = true,
+                });
+            }
+            catch
+            {
+            }
+            Close();
+            return;
+        }
+
         var dir = _pathBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(dir))
         {
@@ -435,39 +456,76 @@ internal sealed class InstallForm : Form
             return;
         }
 
+        // 程序正在运行时先问用户要不要关掉
+        try
+        {
+            var running = Process.GetProcessesByName("MoonlightWinUI");
+            if (running.Length > 0)
+            {
+                var answer = MessageBox.Show(this,
+                    $"检测到 Moonlight For PC 正在运行。\n\n是否关闭它并继续安装？",
+                    Program.AppName,
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+                if (answer != DialogResult.Yes)
+                {
+                    return;
+                }
+
+                foreach (var p in running)
+                {
+                    try
+                    {
+                        p.Kill();
+                        p.WaitForExit(3000);
+                    }
+                    catch
+                    {
+                    }
+                }
+                await Task.Delay(600);
+            }
+        }
+        catch
+        {
+        }
+
         _busy = true;
         _headline.Text = "正在安装…";
         _installButton.Enabled = false;
         _browseButton.Enabled = false;
         _pathBox.Enabled = false;
-        _status.Text = "正在复制文件…";
+        _status.Text = "正在准备…";
+        _progress.Value = 0;
 
         try
         {
             await InstallAsync(dir);
-            _progress.Value = 100;
-            _status.Text = "安装完成";
 
+            _status.Text = "正在写入注册表…";
+            _progress.Value = 90;
+            await Task.Yield();
             WriteRegistration(dir);
+
+            _status.Text = "正在创建快捷方式…";
+            _progress.Value = 95;
+            await Task.Yield();
             CreateShortcut(dir, Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms));
             CreateShortcut(dir, Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory));
+
+            _status.Text = "正在写入卸载信息…";
+            _progress.Value = 98;
+            await Task.Yield();
             WriteUninstaller(dir);
 
-            var result = MessageBox.Show(this,
-                "Moonlight For PC 已安装完成。\n\n现在启动吗？",
-                Program.AppName,
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Information);
-            if (result == DialogResult.Yes)
-            {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = Path.Combine(dir, Program.ExeName),
-                    WorkingDirectory = dir,
-                    UseShellExecute = true,
-                });
-            }
-            Close();
+            _progress.Value = 100;
+            _status.Text = $"已安装到 {dir}";
+            _headline.Text = "安装完成";
+            _installButton.Text = "打开";
+            _cancelButton.Text = "关闭";
+            _busy = false;
+            _installButton.Enabled = true;
+            _installedDir = dir;
         }
         catch (Exception ex)
         {
@@ -488,7 +546,10 @@ internal sealed class InstallForm : Form
         using var zip = new ZipArchive(stream, ZipArchiveMode.Read);
 
         var entries = zip.Entries;
-        _progress.Maximum = entries.Count;
+        var total = entries.Count;
+        _progress.Maximum = 100;
+        _status.Text = $"正在解压文件（0/{total}）…";
+        await Task.Yield();
         var done = 0;
 
         foreach (var entry in entries)
@@ -511,9 +572,11 @@ internal sealed class InstallForm : Form
             }
 
             done++;
-            _progress.Value = Math.Min(done, _progress.Maximum);
-            if (done % 200 == 0)
+            // 解压阶段占总进度 85%
+            _progress.Value = total == 0 ? 0 : Math.Min(85, (int)(done * 85.0 / total));
+            if (done % 25 == 0 || done == total)
             {
+                _status.Text = $"正在解压文件（{done}/{total}）…";
                 await Task.Yield();
             }
         }
