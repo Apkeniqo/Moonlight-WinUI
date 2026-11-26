@@ -50,6 +50,7 @@ internal sealed class InstallForm : Form
     private static readonly Color TextMain = Color.FromArgb(235, 238, 245);
     private static readonly Color TextDim = Color.FromArgb(150, 158, 172);
 
+    private readonly Label _headline;
     private readonly TextBox _pathBox;
     private readonly RoundButton _browseButton;
     private readonly RoundButton _installButton;
@@ -97,13 +98,13 @@ internal sealed class InstallForm : Form
             BackColor = Bg,
         };
 
-        var headline = new Label
+        _headline = new Label
         {
             Text = "准备安装",
             Font = new Font("Microsoft YaHei UI", 22f, FontStyle.Bold),
             ForeColor = TextMain,
-            Location = new Point(60, 84),
-            Size = new Size(520, 48),
+            Location = new Point(60, 80),
+            Size = new Size(480, 56),
             TextAlign = ContentAlignment.MiddleLeft,
             BackColor = Color.Transparent,
         };
@@ -150,7 +151,7 @@ internal sealed class InstallForm : Form
         _progress = new ThinProgressBar
         {
             Location = new Point(60, 380),
-            Size = new Size(520, 8),
+            Size = new Size(480, 8),
         };
 
         _status = new Label
@@ -192,13 +193,13 @@ internal sealed class InstallForm : Form
         right.MouseDown += TitleMouseDown;
         right.MouseMove += TitleMouseMove;
         right.MouseUp += (_, _) => _dragging = false;
-        headline.MouseDown += TitleMouseDown;
-        headline.MouseMove += TitleMouseMove;
-        headline.MouseUp += (_, _) => _dragging = false;
+        _headline.MouseDown += TitleMouseDown;
+        _headline.MouseMove += TitleMouseMove;
+        _headline.MouseUp += (_, _) => _dragging = false;
 
         right.Controls.AddRange(new Control[]
         {
-            headline, pathLabel, pathBg, _browseButton,
+            _headline, pathLabel, pathBg, _browseButton,
             _progress, _status, cancelButton, _installButton,
         });
 
@@ -326,6 +327,7 @@ internal sealed class InstallForm : Form
         }
 
         _busy = true;
+        _headline.Text = "正在安装…";
         _installButton.Enabled = false;
         _browseButton.Enabled = false;
         _pathBox.Enabled = false;
