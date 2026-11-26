@@ -1942,9 +1942,10 @@ public sealed partial class MainWindow : Window
 
     private void SwitchPage(FrameworkElement? outgoing, FrameworkElement incoming)
     {
+        // 出页立即隐藏：两页不会重叠；入场动画交给 XAML 的 EntranceThemeTransition
         if (outgoing is not null && !ReferenceEquals(outgoing, incoming))
         {
-            AnimatePageOut(outgoing);
+            outgoing.Visibility = Visibility.Collapsed;
         }
 
         _activePage = incoming;
@@ -1953,7 +1954,7 @@ public sealed partial class MainWindow : Window
         // 刷新按钮只在「电脑」页显示（它挂在内容容器上，位置贴右上角）
         RefreshHostsPanel.Visibility = ReferenceEquals(incoming, ComputersPage) ? Visibility.Visible : Visibility.Collapsed;
         incoming.Visibility = Visibility.Visible;
-        AnimatePageIn(incoming);
+        NormalizeActivePageOpacity();
     }
     private void Nav_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
