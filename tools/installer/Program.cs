@@ -67,7 +67,7 @@ internal sealed class InstallForm : Form
         Text = "Moonlight For PC 安装程序";
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(880, 500);
+        ClientSize = new Size(900, 600);
         BackColor = Bg;
         DoubleBuffered = true;
         Font = new Font("Microsoft YaHei UI", 9.5f);
@@ -149,7 +149,7 @@ internal sealed class InstallForm : Form
 
         _progress = new ThinProgressBar
         {
-            Location = new Point(60, 330),
+            Location = new Point(60, 380),
             Size = new Size(520, 8),
         };
 
@@ -157,7 +157,7 @@ internal sealed class InstallForm : Form
         {
             Text = "准备就绪",
             ForeColor = TextDim,
-            Location = new Point(60, 352),
+            Location = new Point(60, 402),
             AutoSize = true,
             BackColor = Color.Transparent,
         };
@@ -166,7 +166,7 @@ internal sealed class InstallForm : Form
         {
             Text = "安装",
             Primary = true,
-            Location = new Point(176, 410),
+            Location = new Point(456, 516),
             Size = new Size(134, 44),
         };
         _installButton.Click += InstallButton_Click;
@@ -174,7 +174,7 @@ internal sealed class InstallForm : Form
         var cancelButton = new RoundButton
         {
             Text = "取消",
-            Location = new Point(60, 410),
+            Location = new Point(340, 516),
             Size = new Size(106, 44),
         };
         cancelButton.Click += (_, _) => { if (!_busy) { Close(); } };
@@ -651,7 +651,7 @@ internal sealed class BrandPanel : Panel
         if (Logo is not null)
         {
             const int size = 88;
-            g.DrawImage(Logo, (Width - size) / 2, 92, size, size);
+            g.DrawImage(Logo, (Width - size) / 2, 140, size, size);
         }
 
         var titleFont = new Font("Microsoft YaHei UI", 19f, FontStyle.Bold);
@@ -668,9 +668,9 @@ internal sealed class BrandPanel : Panel
 
         var main = Color.FromArgb(235, 238, 245);
         var dim = Color.FromArgb(130, 140, 158);
-        TextRenderer.DrawText(g, line1, titleFont, new Point(left, 210), main);
-        TextRenderer.DrawText(g, line2, titleFont, new Point(left, 252), main);
-        TextRenderer.DrawText(g, v, versionFont, new Point(left, 302), dim);
+        TextRenderer.DrawText(g, line1, titleFont, new Point(left, 262), main);
+        TextRenderer.DrawText(g, line2, titleFont, new Point(left, 304), main);
+        TextRenderer.DrawText(g, v, versionFont, new Point(left, 354), dim);
 
         using var pen = new Pen(Color.FromArgb(34, 40, 52));
         g.DrawLine(pen, Width - 1, 0, Width - 1, Height);
