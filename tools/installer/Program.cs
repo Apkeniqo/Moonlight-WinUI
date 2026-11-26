@@ -103,7 +103,7 @@ internal sealed class InstallForm : Form
             Text = "准备安装",
             Font = new Font("Microsoft YaHei UI", 22f, FontStyle.Bold),
             ForeColor = TextMain,
-            Location = new Point(60, 80),
+            Location = new Point(40, 80),
             Size = new Size(480, 56),
             TextAlign = ContentAlignment.MiddleLeft,
             BackColor = Color.Transparent,
@@ -113,14 +113,14 @@ internal sealed class InstallForm : Form
         {
             Text = "安装位置",
             ForeColor = TextDim,
-            Location = new Point(60, 180),
+            Location = new Point(40, 180),
             AutoSize = true,
             BackColor = Color.Transparent,
         };
 
         var pathBg = new RoundedPanel
         {
-            Location = new Point(60, 206),
+            Location = new Point(40, 206),
             Size = new Size(330, 42),
             BackColor = Card,
             BorderColor = CardBorder,
@@ -143,7 +143,7 @@ internal sealed class InstallForm : Form
         _browseButton = new RoundButton
         {
             Text = "浏览…",
-            Location = new Point(400, 206),
+            Location = new Point(380, 206),
             Size = new Size(82, 42),
         };
         _browseButton.Click += BrowseButton_Click;
@@ -158,7 +158,7 @@ internal sealed class InstallForm : Form
         {
             Text = "准备就绪",
             ForeColor = TextDim,
-            Location = new Point(60, 402),
+            Location = new Point(40, 402),
             AutoSize = true,
             BackColor = Color.Transparent,
         };
