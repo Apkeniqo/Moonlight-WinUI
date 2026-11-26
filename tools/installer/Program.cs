@@ -525,10 +525,10 @@ internal sealed class UninstallForm : Form
         _headline = new Label
         {
             Text = "卸载 Moonlight For PC",
-            Font = new Font("Microsoft YaHei UI", 22f, FontStyle.Bold),
+            Font = new Font("Microsoft YaHei UI", 20f, FontStyle.Bold),
             ForeColor = TextMain,
             Location = new Point(40, 80),
-            Size = new Size(480, 56),
+            Size = new Size(520, 56),
             TextAlign = ContentAlignment.MiddleLeft,
             BackColor = Color.Transparent,
         };
@@ -723,7 +723,8 @@ internal sealed class BrandPanel : Panel
         var v = string.IsNullOrEmpty(Version) ? string.Empty : "v" + Version;
 
         var line1 = string.IsNullOrEmpty(Title) ? "Moonlight" : Title;
-        var s1 = TextRenderer.MeasureText(line1, titleFont);
+        var twoLines = line1 == "Moonlight For PC";
+        var s1 = TextRenderer.MeasureText(twoLines ? "Moonlight" : line1, titleFont);
         var s2 = TextRenderer.MeasureText("For PC", titleFont);
         var s3 = TextRenderer.MeasureText(v, versionFont);
         var blockWidth = Math.Max(s1.Width, Math.Max(s2.Width, s3.Width));
@@ -731,7 +732,7 @@ internal sealed class BrandPanel : Panel
 
         var main = Color.FromArgb(235, 238, 245);
         var dim = Color.FromArgb(130, 140, 158);
-        if (line1 == "Moonlight For PC")
+        if (twoLines)
         {
             TextRenderer.DrawText(g, "Moonlight", titleFont, new Point(left, 262), main);
             TextRenderer.DrawText(g, "For PC", titleFont, new Point(left, 304), main);
