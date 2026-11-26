@@ -10,7 +10,8 @@
     <ApplicationIcon>..\assets\app.ico</ApplicationIcon>
     <AssemblyName>MoonlightForPC-Setup</AssemblyName>
     <RootNamespace>MoonlightInstaller</RootNamespace>
-    <Version>1.1.4</Version>
+    <Version>1.1.5</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Company>Apkeniqo</Company>
     <Product>Moonlight For PC</Product>
     <PublishSingleFile>true</PublishSingleFile>

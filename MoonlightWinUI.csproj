@@ -23,6 +23,8 @@
     <VersionFile>$(MSBuildProjectDirectory)\VERSION</VersionFile>
     <Version Condition="Exists('$(VersionFile)')">$([System.IO.File]::ReadAllText('$(VersionFile)').Trim())</Version>
     <Version Condition="'$(Version)' == ''">0.0.0</Version>
+    <!-- 不把 git commit 塞进 ProductVersion，否则任务栏/属性里会显示 1.1.5+<hash> -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
 
   <ItemGroup>
