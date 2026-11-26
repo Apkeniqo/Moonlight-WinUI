@@ -1996,13 +1996,22 @@ public sealed partial class MainWindow : Window
                             : showAbout ? (FrameworkElement)AboutHost
                             : ComputersPage;
 
+            var switched = false;
             foreach (var page in new FrameworkElement[] { ComputersPage, SettingsHost, AboutHost })
             {
                 if (!ReferenceEquals(page, incomingPage) && page.Visibility == Visibility.Visible)
                 {
                     SwitchPage(page, incomingPage);
+                    switched = true;
                     break;
                 }
+            }
+
+            // 没有任何标准页可见时（例如刚退出串流、停在主机详情页），
+            // 也必须显式显示目标页，否则界面会空白
+            if (!switched)
+            {
+                SwitchPage(null, incomingPage);
             }
 
             // 进设置页时刷新「主机显示缩放」的主机列表
