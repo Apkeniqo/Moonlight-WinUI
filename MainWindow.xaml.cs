@@ -1802,6 +1802,7 @@ public sealed partial class MainWindow : Window
     // ---------------- 导航 ----------------
 
     /// <summary>切页时的过渡：淡入 + 从下方 16px 上滑（Composition，无布局开销）。</summary>
+    /// <summary>进页：只做上滑位移，不做透明度淡入（淡入被打断会导致整页透明）。</summary>
     private void AnimatePageIn(FrameworkElement page)
     {
         if (page is null)
@@ -1809,37 +1810,38 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var visual = ElementCompositionPreview.GetElementVisual(page);
-        var compositor = visual.Compositor;
-
-        ElementCompositionPreview.SetIsTranslationEnabled(page, true);
-        visual.Properties.InsertVector3("Translation", new Vector3(0f, 24f, 0f));
-        visual.Opacity = 0f;
-        // 微软商店那种缓动：起步快、收尾柔
-        var easing = compositor.CreateCubicBezierEasingFunction(
-            new Vector2(0.1f, 0.9f),
-            new Vector2(0.2f, 1f));
-
-        var fade = compositor.CreateScalarKeyFrameAnimation();
-        fade.InsertKeyFrame(1f, 1f, easing);
-        fade.Duration = TimeSpan.FromMilliseconds(220);
-
-        var slide = compositor.CreateVector3KeyFrameAnimation();
-        slide.InsertKeyFrame(1f, Vector3.Zero, easing);
-        slide.Duration = TimeSpan.FromMilliseconds(300);
-
-        // 兜底：窗口不活跃时 Composition 动画可能被暂停，Opacity 会停在 0（看起来空白）。
-        // 动画完成后强制归位。
-        var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
-        visual.StartAnimation("Opacity", fade);
-        visual.StartAnimation("Translation", slide);
-        batch.End();
-        batch.Completed += (_, _) =>
+        try
         {
+            var visual = ElementCompositionPreview.GetElementVisual(page);
+            var compositor = visual.Compositor;
+
+            // 强制可见：任何残留的透明度动画都停掉
             visual.StopAnimation("Opacity");
             visual.Opacity = 1f;
-            visual.Properties.InsertVector3("Translation", Vector3.Zero);
-        };
+
+            ElementCompositionPreview.SetIsTranslationEnabled(page, true);
+            visual.Properties.InsertVector3("Translation", new Vector3(0f, 24f, 0f));
+
+            var easing = compositor.CreateCubicBezierEasingFunction(
+                new Vector2(0.1f, 0.9f),
+                new Vector2(0.2f, 1f));
+
+            var slide = compositor.CreateVector3KeyFrameAnimation();
+            slide.InsertKeyFrame(1f, Vector3.Zero, easing);
+            slide.Duration = TimeSpan.FromMilliseconds(260);
+
+            var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+            visual.StartAnimation("Translation", slide);
+            batch.End();
+            batch.Completed += (_, _) =>
+            {
+                visual.Properties.InsertVector3("Translation", Vector3.Zero);
+            };
+        }
+        catch (Exception ex)
+        {
+            LogDiag($"AnimatePageIn failed: {ex.Message}");
+        }
     }
 
     /// <summary>窗口激活时把当前页透明度归位（防止动画被打断后页面透明）。</summary>
@@ -1872,7 +1874,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    /// <summary>出页：快速淡出后隐藏（和进页的滑动叠在一起，像商店的页面切换）。</summary>
+    /// <summary>出页：下滑位移后隐藏（不做透明度动画，避免和进页互相打架）。</summary>
     private void AnimatePageOut(FrameworkElement page)
     {
         if (page is null || page.Visibility != Visibility.Visible)
@@ -1880,33 +1882,36 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var visual = ElementCompositionPreview.GetElementVisual(page);
-        var compositor = visual.Compositor;
-
-        ElementCompositionPreview.SetIsTranslationEnabled(page, true);
-        var fade = compositor.CreateScalarKeyFrameAnimation();
-        fade.InsertKeyFrame(1f, 0f);
-        fade.Duration = TimeSpan.FromMilliseconds(120);
-
-        var slide = compositor.CreateVector3KeyFrameAnimation();
-        slide.InsertKeyFrame(1f, new Vector3(0f, -12f, 0f));
-        slide.Duration = TimeSpan.FromMilliseconds(120);
-
-        var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
-        visual.StartAnimation("Opacity", fade);
-        visual.StartAnimation("Translation", slide);
-        batch.End();
-        batch.Completed += (_, _) =>
+        try
         {
-            if (ReferenceEquals(page, _activePage))
-            {
-                return;   // 又切回来了：别把当前页隐藏掉
-            }
+            var visual = ElementCompositionPreview.GetElementVisual(page);
+            var compositor = visual.Compositor;
 
-            page.Visibility = Visibility.Collapsed;
-            visual.Opacity = 1f;
-            visual.Properties.InsertVector3("Translation", Vector3.Zero);
-        };
+            ElementCompositionPreview.SetIsTranslationEnabled(page, true);
+            var slide = compositor.CreateVector3KeyFrameAnimation();
+            slide.InsertKeyFrame(1f, new Vector3(0f, -12f, 0f));
+            slide.Duration = TimeSpan.FromMilliseconds(120);
+
+            var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+            visual.StartAnimation("Translation", slide);
+            batch.End();
+            batch.Completed += (_, _) =>
+            {
+                if (ReferenceEquals(page, _activePage) || page.Visibility != Visibility.Visible)
+                {
+                    return;
+                }
+
+                page.Visibility = Visibility.Collapsed;
+                visual.Properties.InsertVector3("Translation", Vector3.Zero);
+                visual.StopAnimation("Opacity");
+                visual.Opacity = 1f;
+            };
+        }
+        catch (Exception ex)
+        {
+            LogDiag($"AnimatePageOut failed: {ex.Message}");
+        }
     }
 
     /// <summary>切页：旧页淡出、新页淡入上滑。</summary>
