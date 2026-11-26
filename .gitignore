@@ -41,4 +41,4 @@ shot-*.png
 Thumbs.db
 .DS_Store
 dist/
-tools/assets/
+tools/assets/wizard-*.bmp
