@@ -882,6 +882,20 @@ public sealed partial class MainWindow : Window
         {
             LogDiag($"main window show failed: {ex.Message}");
         }
+
+        // 串流一般是从主机详情页打开的，关闭后各页面可能都处于折叠状态，恢复电脑页
+        _currentHost = null;
+        HostPage.Visibility = Visibility.Collapsed;
+        if (!ReferenceEquals(_activePage, ComputersPage))
+        {
+            SwitchPage(_activePage, ComputersPage);
+        }
+        else
+        {
+            ComputersPage.Visibility = Visibility.Visible;
+        }
+        LogDiag($"page restored: computers.vis={ComputersPage.Visibility} " +
+                $"host.vis={HostPage.Visibility} active={_activePage?.Name ?? "null"}");
     }
 
     private void OnStreamWindowClosedThenReopen(object? sender, WindowEventArgs args)
