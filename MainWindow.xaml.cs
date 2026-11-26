@@ -887,19 +887,17 @@ public sealed partial class MainWindow : Window
             LogDiag($"main window show failed: {ex.Message}");
         }
 
-        // 串流一般是从主机详情页打开的，关闭后各页面可能都处于折叠状态，恢复电脑页
-        _currentHost = null;
-        HostPage.Visibility = Visibility.Collapsed;
-        if (!ReferenceEquals(_activePage, ComputersPage))
+        // 关闭串流后不主动切回主页：保留关闭前所在的页面（通常是主机详情页）。
+        // 只有当前页不可见时才回退到电脑页兜底。
+        if (_activePage is not { } current || current.Visibility != Visibility.Visible)
         {
+            _currentHost = null;
+            HostPage.Visibility = Visibility.Collapsed;
             SwitchPage(_activePage, ComputersPage);
         }
-        else
-        {
-            ComputersPage.Visibility = Visibility.Visible;
-        }
-        LogDiag($"page restored: computers.vis={ComputersPage.Visibility} " +
-                $"host.vis={HostPage.Visibility} active={_activePage?.Name ?? "null"}");
+        LogDiag($"page kept: active={_activePage?.Name ?? "null"} " +
+                $"computers.vis={ComputersPage.Visibility} host.vis={HostPage.Visibility} " +
+                $"settings.vis={SettingsHost.Visibility} about.vis={AboutHost.Visibility}");
         NormalizeActivePageOpacity();
     }
 
