@@ -84,7 +84,7 @@ internal sealed class InstallForm : Form
             Width = 270,
             Logo = TryLoadIcon(),
             Title = "Moonlight For PC",
-            Version = "v" + Application.ProductVersion.Split('+')[0],
+            Version = Application.ProductVersion.Split('+')[0],
         };
         brand.MouseDown += TitleMouseDown;
         brand.MouseMove += TitleMouseMove;
@@ -98,11 +98,12 @@ internal sealed class InstallForm : Form
             Padding = new Padding(36, 30, 36, 28),
         };
 
-        var subtitle = new Label
+        var headline = new Label
         {
-            Text = "选择安装位置，安装程序会把全部文件复制到该目录。",
-            ForeColor = TextDim,
-            Location = new Point(0, 4),
+            Text = "准备安装",
+            Font = new Font("Microsoft YaHei UI", 22f, FontStyle.Bold),
+            ForeColor = TextMain,
+            Location = new Point(0, 8),
             AutoSize = true,
             BackColor = Color.Transparent,
         };
@@ -111,14 +112,14 @@ internal sealed class InstallForm : Form
         {
             Text = "安装位置",
             ForeColor = TextDim,
-            Location = new Point(0, 44),
+            Location = new Point(0, 68),
             AutoSize = true,
             BackColor = Color.Transparent,
         };
 
         var pathBg = new RoundedPanel
         {
-            Location = new Point(0, 70),
+            Location = new Point(0, 94),
             Size = new Size(330, 42),
             BackColor = Card,
             BorderColor = CardBorder,
@@ -141,14 +142,14 @@ internal sealed class InstallForm : Form
         _browseButton = new RoundButton
         {
             Text = "浏览…",
-            Location = new Point(340, 70),
+            Location = new Point(340, 94),
             Size = new Size(82, 42),
         };
         _browseButton.Click += BrowseButton_Click;
 
         _progress = new ThinProgressBar
         {
-            Location = new Point(0, 140),
+            Location = new Point(0, 196),
             Size = new Size(422, 8),
         };
 
@@ -156,7 +157,7 @@ internal sealed class InstallForm : Form
         {
             Text = "准备就绪",
             ForeColor = TextDim,
-            Location = new Point(0, 162),
+            Location = new Point(0, 218),
             AutoSize = true,
             BackColor = Color.Transparent,
         };
@@ -165,7 +166,7 @@ internal sealed class InstallForm : Form
         {
             Text = "安装",
             Primary = true,
-            Location = new Point(288, 330),
+            Location = new Point(288, 344),
             Size = new Size(134, 44),
         };
         _installButton.Click += InstallButton_Click;
@@ -173,7 +174,7 @@ internal sealed class InstallForm : Form
         var cancelButton = new RoundButton
         {
             Text = "取消",
-            Location = new Point(172, 330),
+            Location = new Point(172, 344),
             Size = new Size(106, 44),
         };
         cancelButton.Click += (_, _) => { if (!_busy) { Close(); } };
@@ -189,7 +190,7 @@ internal sealed class InstallForm : Form
 
         right.Controls.AddRange(new Control[]
         {
-            subtitle, pathLabel, pathBg, _browseButton,
+            headline, pathLabel, pathBg, _browseButton,
             _progress, _status, cancelButton, _installButton,
         });
 
@@ -595,6 +596,8 @@ internal sealed class BrandPanel : Panel
     public string Title { get; set; } = "Moonlight For PC";
     public string Version { get; set; } = string.Empty;
 
+    private string Version0() => string.IsNullOrEmpty(Version) ? string.Empty : Version;
+
     public BrandPanel()
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
@@ -613,22 +616,22 @@ internal sealed class BrandPanel : Panel
             g.FillRectangle(brush, rect);
         }
 
+        const int left = 32;
+
         if (Logo is not null)
         {
-            const int size = 96;
-            g.DrawImage(Logo, (Width - size) / 2, 96, size, size);
+            const int size = 88;
+            g.DrawImage(Logo, left, 88, size, size);
         }
 
-        var titleFont = new Font("Microsoft YaHei UI", 15f, FontStyle.Bold);
+        var titleFont = new Font("Microsoft YaHei UI", 19f, FontStyle.Bold);
         var versionFont = new Font("Microsoft YaHei UI", 9f);
-        var titleSize = TextRenderer.MeasureText(Title, titleFont);
-        TextRenderer.DrawText(g, Title, titleFont,
-            new Point((Width - titleSize.Width) / 2, 216),
-            Color.FromArgb(235, 238, 245));
-        var verSize = TextRenderer.MeasureText(Version, versionFont);
-        TextRenderer.DrawText(g, Version, versionFont,
-            new Point((Width - verSize.Width) / 2, 248),
-            Color.FromArgb(130, 140, 158));
+        TextRenderer.DrawText(g, "Moonlight", titleFont,
+            new Point(left, 208), Color.FromArgb(235, 238, 245));
+        TextRenderer.DrawText(g, "For PC", titleFont,
+            new Point(left, 244), Color.FromArgb(235, 238, 245));
+        TextRenderer.DrawText(g, "v" + Version0(), versionFont,
+            new Point(left, 292), Color.FromArgb(130, 140, 158));
 
         // 底部细线
         using var pen = new Pen(Color.FromArgb(34, 40, 52));
