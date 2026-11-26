@@ -900,6 +900,7 @@ public sealed partial class MainWindow : Window
         }
         LogDiag($"page restored: computers.vis={ComputersPage.Visibility} " +
                 $"host.vis={HostPage.Visibility} active={_activePage?.Name ?? "null"}");
+        NormalizeActivePageOpacity();
     }
 
     private void OnStreamWindowClosedThenReopen(object? sender, WindowEventArgs args)
@@ -1848,13 +1849,23 @@ public sealed partial class MainWindow : Window
     {
         try
         {
+            // 开屏遮罩如果因为动画被中断没来得及收起，会整窗盖住所有内容
+            if (SplashOverlay.Visibility == Visibility.Visible)
+            {
+                SplashOverlay.Visibility = Visibility.Collapsed;
+                LogDiag("splash overlay force-collapsed");
+            }
+
             if (_activePage is { } page && page.Visibility == Visibility.Visible)
             {
                 var visual = ElementCompositionPreview.GetElementVisual(page);
                 visual.StopAnimation("Opacity");
                 visual.Opacity = 1f;
                 visual.Properties.InsertVector3("Translation", Vector3.Zero);
-                LogDiag($"NormalizeActivePageOpacity: {page.Name} opacity=1");
+                LogDiag($"NormalizeActivePageOpacity: {page.Name} opacity=1 " +
+                        $"root={RootGrid.ActualWidth:F0}x{RootGrid.ActualHeight:F0} " +
+                        $"nav.vis={Nav.Visibility} splash.vis={SplashOverlay.Visibility} " +
+                        $"devices={DeviceList.Items.Count}");
             }
         }
         catch (Exception ex)
