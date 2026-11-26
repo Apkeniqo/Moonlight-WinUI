@@ -162,7 +162,6 @@ internal sealed class InstallForm : Form
     private readonly RoundButton _closeButton;
     private readonly ThinProgressBar _progress;
     private readonly Label _status;
-    private readonly PictureBox _icon;
 
     private bool _dragging;
     private Point _dragStart;

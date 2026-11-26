@@ -1,11 +1,17 @@
 param(
-    [string]$Version = '1.1.4',
+    [string]$Version = '',
     [string]$Bin = 'D:\Projects\Moonlight WinUI3\bin\x64\Debug\net8.0-windows10.0.19041.0\win-x64',
     [string]$Out = 'D:\Projects\Moonlight WinUI3\dist'
 )
 
 $ErrorActionPreference = 'Stop'
 $root = 'D:\Projects\Moonlight WinUI3'
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $versionFile = Join-Path $root 'VERSION'
+    $Version = if (Test-Path $versionFile) { (Get-Content $versionFile -Raw).Trim() } else { '0.0.0' }
+}
+Write-Output ('version = ' + $Version)
+
 $installerDir = Join-Path $root 'tools\installer'
 $zipPath = Join-Path $installerDir 'app.zip'
 $stage = Join-Path $root 'dist\custom-stage'
