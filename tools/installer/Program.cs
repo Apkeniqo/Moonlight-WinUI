@@ -238,9 +238,12 @@ internal sealed class InstallForm : Form
             ForeColor = TextMain,
             Location = new Point(14, 11),
             Width = 300,
-            Text = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-                Program.AppName),
+            // 已经装过就沿用注册表里的安装路径，否则默认 Program Files
+            Text = Program.InstalledDir is { Length: > 0 } existing
+                ? existing
+                : Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                    Program.AppName),
         };
         pathBg.Controls.Add(_pathBox);
 
