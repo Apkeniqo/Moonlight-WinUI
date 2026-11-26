@@ -199,6 +199,30 @@ internal sealed class InstallForm : Form
         ApplyDarkTitleBar();
     }
 
+    protected override void WndProc(ref Message m)
+    {
+        const int WM_NCHITTEST = 0x84;
+        const int HTCLIENT = 1;
+        const int HTCAPTION = 2;
+
+        if (m.Msg == WM_NCHITTEST)
+        {
+            base.WndProc(ref m);
+            if ((int)m.Result == HTCLIENT)
+            {
+                var lp = m.LParam.ToInt64();
+                var screen = new Point((int)(lp & 0xFFFF), (int)((lp >> 16) & 0xFFFF));
+                var client = PointToClient(screen);
+                if (client.Y < 56)
+                {
+                    m.Result = (IntPtr)HTCAPTION;
+                }
+            }
+            return;
+        }
+        base.WndProc(ref m);
+    }
+
     private static Image? TryLoadIcon()
     {
         try
@@ -616,24 +640,30 @@ internal sealed class BrandPanel : Panel
             g.FillRectangle(brush, rect);
         }
 
-        const int left = 32;
-
         if (Logo is not null)
         {
             const int size = 88;
-            g.DrawImage(Logo, left, 88, size, size);
+            g.DrawImage(Logo, (Width - size) / 2, 92, size, size);
         }
 
         var titleFont = new Font("Microsoft YaHei UI", 19f, FontStyle.Bold);
         var versionFont = new Font("Microsoft YaHei UI", 9f);
-        TextRenderer.DrawText(g, "Moonlight", titleFont,
-            new Point(left, 208), Color.FromArgb(235, 238, 245));
-        TextRenderer.DrawText(g, "For PC", titleFont,
-            new Point(left, 244), Color.FromArgb(235, 238, 245));
-        TextRenderer.DrawText(g, "v" + Version0(), versionFont,
-            new Point(left, 292), Color.FromArgb(130, 140, 158));
+        var v = string.IsNullOrEmpty(Version) ? string.Empty : "v" + Version;
 
-        // 底部细线
+        var line1 = "Moonlight";
+        var line2 = "For PC";
+        var s1 = TextRenderer.MeasureText(line1, titleFont);
+        var s2 = TextRenderer.MeasureText(line2, titleFont);
+        var s3 = TextRenderer.MeasureText(v, versionFont);
+        var blockWidth = Math.Max(s1.Width, Math.Max(s2.Width, s3.Width));
+        var left = (Width - blockWidth) / 2;
+
+        var main = Color.FromArgb(235, 238, 245);
+        var dim = Color.FromArgb(130, 140, 158);
+        TextRenderer.DrawText(g, line1, titleFont, new Point(left, 210), main);
+        TextRenderer.DrawText(g, line2, titleFont, new Point(left, 252), main);
+        TextRenderer.DrawText(g, v, versionFont, new Point(left, 302), dim);
+
         using var pen = new Pen(Color.FromArgb(34, 40, 52));
         g.DrawLine(pen, Width - 1, 0, Width - 1, Height);
     }
