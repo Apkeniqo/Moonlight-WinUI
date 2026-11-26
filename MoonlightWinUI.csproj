@@ -48,6 +48,9 @@
     <Content Include="tools\assets\app.ico" Link="app.ico">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+    <Content Include="tools\assets\app.png" Link="app.png">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
 
   <!-- 原生解码/上屏 DLL + FFmpeg 运行时 + 测试片源 -->

@@ -50,8 +50,8 @@ public sealed partial class MainWindow : Window
         Instance = this;
         InitializeComponent();
 
-        Title = $"Moonlight V+ for PC  v{AppVersion.Current}";
-        TitleText.Text = "Moonlight V+ for PC";
+        Title = "Moonlight For PC";
+        TitleText.Text = "Moonlight For PC";
 
         // WinUI 3 的关键能力：内容延伸进标题栏，但最小化/最大化/关闭仍由系统绘制
         ExtendsContentIntoTitleBar = true;
@@ -65,6 +65,16 @@ public sealed partial class MainWindow : Window
                 $"{DateTime.Now:HH:mm:ss.fff} ===== 启动 v{AppVersion.Current} ====={Environment.NewLine}");
         }
         catch { }
+        try
+        {
+            var pngPath = System.IO.Path.Combine(AppContext.BaseDirectory, "app.png");
+            if (System.IO.File.Exists(pngPath))
+            {
+                TitleIcon.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(pngPath));
+            }
+        }
+        catch { }
+
         RootGrid.Loaded += (_, _) => ApplyBackdrop(_settings.BackdropKind);   // 按设置恢复，别写死 Mica
 
         // 单行卡片的两侧渐隐：滚动/改尺寸时重算每张卡的透明度
@@ -1868,10 +1878,10 @@ public sealed partial class MainWindow : Window
 
             Title = tag switch
             {
-                "settings" => "设置 - Moonlight V+ for PC",
-                "about" => "关于 - Moonlight V+ for PC",
-                "help" => "帮助 - Moonlight V+ for PC",
-                _ => "Moonlight V+ for PC"
+                "settings" => "设置 - Moonlight For PC",
+                "about" => "关于 - Moonlight For PC",
+                "help" => "帮助 - Moonlight For PC",
+                _ => "Moonlight For PC"
             };
         }
     }
