@@ -26,6 +26,13 @@ internal static class Program
             return;
         }
 
+        if (args.Any(a => a.Equals("/silent", StringComparison.OrdinalIgnoreCase) ||
+                          a.Equals("/s", StringComparison.OrdinalIgnoreCase)))
+        {
+            SilentInstaller.Run(args);
+            return;
+        }
+
         Application.Run(new InstallForm());
     }
 
@@ -35,6 +42,104 @@ internal static class Program
         {
             using var key = Registry.LocalMachine.OpenSubKey(UninstallKey);
             return key?.GetValue("InstallLocation") as string;
+        }
+    }
+}
+
+/// <summary>无界面安装（/silent），供自动化/验证使用。</summary>
+internal static class SilentInstaller
+{
+    public static void Run(string[] args)
+    {
+        var dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Program.AppName);
+
+        // 可选 /dir=xxx
+        var dirArg = args.FirstOrDefault(a => a.StartsWith("/dir=", StringComparison.OrdinalIgnoreCase));
+        if (dirArg is not null)
+        {
+            dir = dirArg.Substring("/dir=".Length).Trim('"');
+        }
+
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var probe = Path.Combine(dir, ".write-probe");
+            File.WriteAllText(probe, "ok");
+            File.Delete(probe);
+
+            using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(Program.ZipResource)
+                ?? throw new InvalidOperationException("missing app.zip");
+            using var zip = new ZipArchive(stream, ZipArchiveMode.Read);
+            foreach (var entry in zip.Entries)
+            {
+                var target = Path.GetFullPath(Path.Combine(dir, entry.FullName));
+                if (!target.StartsWith(Path.GetFullPath(dir) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(target, Path.GetFullPath(dir), StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\'))
+                {
+                    Directory.CreateDirectory(target);
+                }
+                else
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    entry.ExtractToFile(target, overwrite: true);
+                }
+            }
+
+            using (var key = Registry.LocalMachine.CreateSubKey(Program.UninstallKey))
+            {
+                key.SetValue("DisplayName", Program.AppName);
+                key.SetValue("DisplayVersion", Application.ProductVersion.Split('+')[0]);
+                key.SetValue("Publisher", "Apkeniqo");
+                key.SetValue("InstallLocation", dir);
+                key.SetValue("DisplayIcon", Path.Combine(dir, Program.ExeName));
+                key.SetValue("UninstallString", $"\"{Path.Combine(dir, "Uninstall.exe")}\" /uninstall");
+                key.SetValue("NoModify", 1, RegistryValueKind.DWord);
+                key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+            }
+
+            var shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType is not null)
+            {
+                dynamic shell = Activator.CreateInstance(shellType)!;
+                foreach (var folder in new[]
+                         {
+                             Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms),
+                             Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory),
+                         })
+                {
+                    try
+                    {
+                        dynamic shortcut = shell.CreateShortcut(Path.Combine(folder, Program.AppName + ".lnk"));
+                        shortcut.TargetPath = Path.Combine(dir, Program.ExeName);
+                        shortcut.WorkingDirectory = dir;
+                        shortcut.IconLocation = Path.Combine(dir, Program.ExeName) + ",0";
+                        shortcut.Save();
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            var self = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(self))
+            {
+                File.Copy(self, Path.Combine(dir, "Uninstall.exe"), overwrite: true);
+            }
+
+            Console.WriteLine("installed: " + dir);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("failed: " + ex.Message);
+            Environment.ExitCode = 1;
         }
     }
 }
