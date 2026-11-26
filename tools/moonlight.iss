@@ -14,6 +14,7 @@ OutputBaseFilename=MoonlightVPlus-Setup-1.1.4
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+
 WizardImageFile=assets\wizard-big.bmp
 WizardSmallImageFile=assets\wizard-small.bmp
 SetupIconFile=assets\app.ico
