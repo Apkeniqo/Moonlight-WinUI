@@ -470,12 +470,20 @@ internal sealed class InstallForm : Form
 internal sealed class UninstallForm : Form
 {
     private static readonly Color Bg = Color.FromArgb(20, 22, 27);
+    private static readonly Color Card = Color.FromArgb(28, 31, 38);
+    private static readonly Color CardBorder = Color.FromArgb(44, 48, 58);
+    private static readonly Color Accent = Color.FromArgb(76, 132, 255);
     private static readonly Color TextMain = Color.FromArgb(235, 238, 245);
     private static readonly Color TextDim = Color.FromArgb(150, 158, 172);
 
     private readonly RoundButton _removeButton;
     private readonly RoundButton _cancelButton;
     private readonly RoundButton _closeButton;
+    private readonly Label _headline;
+    private readonly Label _info;
+
+    private bool _dragging;
+    private Point _dragStart;
 
     public UninstallForm()
     {
@@ -484,36 +492,58 @@ internal sealed class UninstallForm : Form
         Text = "卸载 Moonlight For PC";
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(520, 250);
+        ClientSize = new Size(900, 600);
         BackColor = Bg;
         DoubleBuffered = true;
         Font = new Font("Microsoft YaHei UI", 9.5f);
 
-        MouseDown += (_, e) =>
-        {
-            if (e.Button == MouseButtons.Left && e.Y < 80)
-            {
-                ReleaseCapture();
-                SendMessage(Handle, 0xA1, 2, 0);
-            }
-        };
+        MouseDown += TitleMouseDown;
+        MouseMove += TitleMouseMove;
+        MouseUp += (_, _) => _dragging = false;
 
-        var title = new Label
+        var brand = new BrandPanel
+        {
+            Dock = DockStyle.Left,
+            Width = 320,
+            Logo = TryLoadIcon(),
+            Title = "Moonlight For PC",
+            Version = Application.ProductVersion.Split('+')[0],
+        };
+        brand.MouseDown += TitleMouseDown;
+        brand.MouseMove += TitleMouseMove;
+        brand.MouseUp += (_, _) => _dragging = false;
+
+        var right = new Panel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = Bg,
+        };
+        right.MouseDown += TitleMouseDown;
+        right.MouseMove += TitleMouseMove;
+        right.MouseUp += (_, _) => _dragging = false;
+
+        _headline = new Label
         {
             Text = "卸载 Moonlight For PC",
-            Font = new Font("Microsoft YaHei UI", 16f, FontStyle.Bold),
+            Font = new Font("Microsoft YaHei UI", 22f, FontStyle.Bold),
             ForeColor = TextMain,
-            Location = new Point(30, 30),
-            AutoSize = true,
+            Location = new Point(40, 80),
+            Size = new Size(480, 56),
+            TextAlign = ContentAlignment.MiddleLeft,
             BackColor = Color.Transparent,
         };
+        _headline.MouseDown += TitleMouseDown;
+        _headline.MouseMove += TitleMouseMove;
+        _headline.MouseUp += (_, _) => _dragging = false;
 
-        var info = new Label
+        _info = new Label
         {
-            Text = string.IsNullOrEmpty(dir) ? "没有找到安装记录。" : $"安装位置：{dir}",
+            Text = string.IsNullOrEmpty(dir)
+                ? "没有找到安装记录。"
+                : $"将从以下目录移除 Moonlight For PC：\n{dir}\n\n设置文件（settings.json / hosts.json）会一并删除。",
             ForeColor = TextDim,
-            Location = new Point(32, 78),
-            Size = new Size(440, 60),
+            Location = new Point(40, 180),
+            Size = new Size(500, 220),
             BackColor = Color.Transparent,
         };
 
@@ -521,16 +551,16 @@ internal sealed class UninstallForm : Form
         {
             Text = "卸载",
             Primary = true,
-            Location = new Point(266, 176),
-            Size = new Size(106, 40),
+            Location = new Point(406, 516),
+            Size = new Size(134, 44),
         };
         _removeButton.Click += RemoveButton_Click;
 
         _cancelButton = new RoundButton
         {
             Text = "取消",
-            Location = new Point(382, 176),
-            Size = new Size(106, 40),
+            Location = new Point(262, 516),
+            Size = new Size(134, 44),
         };
         _cancelButton.Click += (_, _) => Close();
 
@@ -543,7 +573,8 @@ internal sealed class UninstallForm : Form
         };
         _closeButton.Click += (_, _) => Close();
 
-        Controls.AddRange(new Control[] { title, info, _removeButton, _cancelButton, _closeButton });
+        right.Controls.AddRange(new Control[] { _headline, _info, _cancelButton, _removeButton });
+        Controls.AddRange(new Control[] { right, brand, _closeButton });
 
         try
         {
@@ -552,6 +583,23 @@ internal sealed class UninstallForm : Form
         }
         catch
         {
+        }
+    }
+
+    private void TitleMouseDown(object? sender, MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Left)
+        {
+            _dragging = true;
+            _dragStart = e.Location;
+        }
+    }
+
+    private void TitleMouseMove(object? sender, MouseEventArgs e)
+    {
+        if (_dragging)
+        {
+            Location = new Point(Location.X + e.X - _dragStart.X, Location.Y + e.Y - _dragStart.Y);
         }
     }
 
@@ -565,6 +613,7 @@ internal sealed class UninstallForm : Form
         }
 
         _removeButton.Enabled = false;
+        _headline.Text = "正在卸载…";
 
         try
         {
@@ -609,28 +658,41 @@ internal sealed class UninstallForm : Form
         {
             MessageBox.Show(this, $"卸载失败：\n{ex.Message}", Program.AppName,
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
+            _headline.Text = "卸载 Moonlight For PC";
             _removeButton.Enabled = true;
         }
     }
 
+    private static Image? TryLoadIcon()
+    {
+        try
+        {
+            var path = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(path))
+            {
+                using var icon = Icon.ExtractAssociatedIcon(path);
+                if (icon is not null)
+                {
+                    return icon.ToBitmap();
+                }
+            }
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
-
-    [DllImport("user32.dll")]
-    private static extern bool ReleaseCapture();
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
 }
 
-/// <summary>左侧品牌栏：渐变背景 + 图标 + 名称 + 版本。</summary>
+/// <summary>左侧品牌栏：渐变背景 + 图标 + 两行标题 + 版本。</summary>
 internal sealed class BrandPanel : Panel
 {
     public Image? Logo { get; set; }
     public string Title { get; set; } = "Moonlight For PC";
     public string Version { get; set; } = string.Empty;
-
-    private string Version0() => string.IsNullOrEmpty(Version) ? string.Empty : Version;
 
     public BrandPanel()
     {
@@ -660,18 +722,24 @@ internal sealed class BrandPanel : Panel
         var versionFont = new Font("Microsoft YaHei UI", 9f);
         var v = string.IsNullOrEmpty(Version) ? string.Empty : "v" + Version;
 
-        var line1 = "Moonlight";
-        var line2 = "For PC";
+        var line1 = string.IsNullOrEmpty(Title) ? "Moonlight" : Title;
         var s1 = TextRenderer.MeasureText(line1, titleFont);
-        var s2 = TextRenderer.MeasureText(line2, titleFont);
+        var s2 = TextRenderer.MeasureText("For PC", titleFont);
         var s3 = TextRenderer.MeasureText(v, versionFont);
         var blockWidth = Math.Max(s1.Width, Math.Max(s2.Width, s3.Width));
         var left = (Width - blockWidth) / 2;
 
         var main = Color.FromArgb(235, 238, 245);
         var dim = Color.FromArgb(130, 140, 158);
-        TextRenderer.DrawText(g, line1, titleFont, new Point(left, 262), main);
-        TextRenderer.DrawText(g, line2, titleFont, new Point(left, 304), main);
+        if (line1 == "Moonlight For PC")
+        {
+            TextRenderer.DrawText(g, "Moonlight", titleFont, new Point(left, 262), main);
+            TextRenderer.DrawText(g, "For PC", titleFont, new Point(left, 304), main);
+        }
+        else
+        {
+            TextRenderer.DrawText(g, line1, titleFont, new Point(left, 262), main);
+        }
         TextRenderer.DrawText(g, v, versionFont, new Point(left, 354), dim);
 
         using var pen = new Pen(Color.FromArgb(34, 40, 52));
