@@ -860,10 +860,27 @@ public sealed partial class MainWindow : Window
 
         _streamWindow = null;
 
+        LogDiag($"OnStreamWindowClosed: quitAfter={quitAfter} pending={_pendingOpen is not null} " +
+                $"computers.vis={ComputersPage.Visibility} settings.vis={SettingsHost.Visibility} " +
+                $"about.vis={AboutHost.Visibility} active={_activePage?.Name ?? "null"}");
+
         // 只有不是「换流重开」的时候才按设置退出
         if (quitAfter && _pendingOpen is null)
         {
             Application.Current.Exit();
+            return;
+        }
+
+        // 回到主窗口：确保可见并激活，避免出现「空白窗口」
+        try
+        {
+            AppWindow.Show();
+            Activate();
+            LogDiag("main window shown+activated after stream close");
+        }
+        catch (Exception ex)
+        {
+            LogDiag($"main window show failed: {ex.Message}");
         }
     }
 
@@ -1837,6 +1854,22 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>切页：旧页淡出、新页淡入上滑。</summary>
+    /// <summary>诊断日志：写到 %LOCALAPPDATA%\MoonlightForPC\app.log（安装目录可能不可写）。</summary>
+    private static void LogDiag(string message)
+    {
+        try
+        {
+            var dir = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "MoonlightForPC");
+            System.IO.Directory.CreateDirectory(dir);
+            System.IO.File.AppendAllText(
+                System.IO.Path.Combine(dir, "app.log"),
+                $"{DateTime.Now:HH:mm:ss.fff} {message}{Environment.NewLine}");
+        }
+        catch { }
+    }
+
     private void SwitchPage(FrameworkElement? outgoing, FrameworkElement incoming)
     {
         if (outgoing is not null && !ReferenceEquals(outgoing, incoming))
@@ -1845,6 +1878,8 @@ public sealed partial class MainWindow : Window
         }
 
         _activePage = incoming;
+        LogDiag($"SwitchPage: incoming={incoming.Name} computers.vis={ComputersPage.Visibility} " +
+                $"settings.vis={SettingsHost.Visibility} about.vis={AboutHost.Visibility}");
         // 刷新按钮只在「电脑」页显示（它挂在内容容器上，位置贴右上角）
         RefreshHostsPanel.Visibility = ReferenceEquals(incoming, ComputersPage) ? Visibility.Visible : Visibility.Collapsed;
         incoming.Visibility = Visibility.Visible;
