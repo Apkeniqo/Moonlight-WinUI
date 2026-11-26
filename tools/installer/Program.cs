@@ -188,6 +188,14 @@ internal sealed class InstallForm : Form
         };
         _closeButton.Click += (_, _) => { if (!_busy) { Close(); } };
 
+        // 右栏空白区和顶部大字也能拖动窗口
+        right.MouseDown += TitleMouseDown;
+        right.MouseMove += TitleMouseMove;
+        right.MouseUp += (_, _) => _dragging = false;
+        headline.MouseDown += TitleMouseDown;
+        headline.MouseMove += TitleMouseMove;
+        headline.MouseUp += (_, _) => _dragging = false;
+
         right.Controls.AddRange(new Control[]
         {
             headline, pathLabel, pathBg, _browseButton,
