@@ -73,6 +73,17 @@ public sealed partial class MainWindow : Window
         HostPage.SizeChanged += (_, _) => UpdateAppCardSize();
         AppScroll.SizeChanged += (_, _) => UpdateEdgeFade();
 
+        // 任务栏/窗口图标：输出目录里的原版 moonlight 图标
+        try
+        {
+            var iconPath = System.IO.Path.Combine(AppContext.BaseDirectory, "app.ico");
+            if (System.IO.File.Exists(iconPath))
+            {
+                AppWindow.SetIcon(iconPath);
+            }
+        }
+        catch { }
+
         // AppWindow.Resize 收的是物理像素；按工作区留边，别超过屏幕
         RootGrid.Loaded += (_, _) =>
         {

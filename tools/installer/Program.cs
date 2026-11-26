@@ -294,6 +294,8 @@ internal sealed class InstallForm : Form
         };
         _closeButton.Click += (_, _) => { if (!_busy) { Close(); } };
 
+        try { Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!); } catch { }
+
         // 右栏空白区和顶部大字也能拖动窗口
         right.MouseDown += TitleMouseDown;
         right.MouseMove += TitleMouseMove;
