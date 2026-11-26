@@ -1959,7 +1959,6 @@ public sealed partial class MainWindow : Window
         RefreshHostsPanel.Visibility = ReferenceEquals(incoming, ComputersPage) ? Visibility.Visible : Visibility.Collapsed;
         incoming.Visibility = Visibility.Visible;
         AnimatePageIn(incoming);
-        NormalizeActivePageOpacity();
     }
     private void Nav_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
