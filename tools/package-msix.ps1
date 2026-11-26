@@ -115,7 +115,7 @@ $cer = Join-Path $Out 'dev.cer'
 Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $pwd | Out-Null
 Export-Certificate -Cert $cert -FilePath $cer | Out-Null
 
-& (Join-Path $sdkTools 'signtool.exe') sign /fd SHA256 /f $pfx /p $pwdPlain $msix
+& (Join-Path $sdkTools 'signtool.exe') sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $pwdPlain $msix
 if ($LASTEXITCODE -ne 0) { throw "signtool failed: $LASTEXITCODE" }
 
 $item = Get-Item $msix
