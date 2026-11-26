@@ -1803,6 +1803,7 @@ public sealed partial class MainWindow : Window
 
     /// <summary>切页时的过渡：淡入 + 从下方 16px 上滑（Composition，无布局开销）。</summary>
     /// <summary>进页：只做上滑位移，不做透明度淡入（淡入被打断会导致整页透明）。</summary>
+    /// <summary>进页：淡入（0.6→1，起点不透明避免被打断后整页空白）+ 上滑。</summary>
     private void AnimatePageIn(FrameworkElement page)
     {
         if (page is null)
@@ -1815,26 +1816,34 @@ public sealed partial class MainWindow : Window
             var visual = ElementCompositionPreview.GetElementVisual(page);
             var compositor = visual.Compositor;
 
-            // 强制可见：任何残留的透明度动画都停掉
+            // 起点 0.6：动画被暂停也不会整页看不见
             visual.StopAnimation("Opacity");
-            visual.Opacity = 1f;
+            visual.Opacity = 0.6f;
 
             ElementCompositionPreview.SetIsTranslationEnabled(page, true);
-            visual.Properties.InsertVector3("Translation", new Vector3(0f, 24f, 0f));
+            visual.Properties.InsertVector3("Translation", new Vector3(0f, 18f, 0f));
 
             var easing = compositor.CreateCubicBezierEasingFunction(
                 new Vector2(0.1f, 0.9f),
                 new Vector2(0.2f, 1f));
+
+            var fade = compositor.CreateScalarKeyFrameAnimation();
+            fade.InsertKeyFrame(0f, 0.6f);
+            fade.InsertKeyFrame(1f, 1f, easing);
+            fade.Duration = TimeSpan.FromMilliseconds(200);
 
             var slide = compositor.CreateVector3KeyFrameAnimation();
             slide.InsertKeyFrame(1f, Vector3.Zero, easing);
             slide.Duration = TimeSpan.FromMilliseconds(260);
 
             var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+            visual.StartAnimation("Opacity", fade);
             visual.StartAnimation("Translation", slide);
             batch.End();
             batch.Completed += (_, _) =>
             {
+                visual.StopAnimation("Opacity");
+                visual.Opacity = 1f;
                 visual.Properties.InsertVector3("Translation", Vector3.Zero);
             };
         }
