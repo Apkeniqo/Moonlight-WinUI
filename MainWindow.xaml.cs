@@ -99,6 +99,10 @@ public sealed partial class MainWindow : Window
 
         RootGrid.Loaded += (_, _) => ApplyBackdrop(_settings.BackdropKind);   // 按设置恢复，别写死 Mica
 
+        // 窗口重新激活时把当前页透明度归位：串流中切回主窗口时，
+        // 之前被打断的淡入动画会让页面停在透明状态（看起来整页空白）。
+        Activated += (_, _) => NormalizeActivePageOpacity();
+
         // 单行卡片的两侧渐隐：滚动/改尺寸时重算每张卡的透明度
         AppScroll.ViewChanged += (_, _) => UpdateEdgeFade();
         AppScroll.SizeChanged += (_, _) => UpdateAppCardSize();
@@ -1812,7 +1816,6 @@ public sealed partial class MainWindow : Window
         ElementCompositionPreview.SetIsTranslationEnabled(page, true);
         visual.Properties.InsertVector3("Translation", new Vector3(0f, 24f, 0f));
         visual.Opacity = 0f;
-
         // 微软商店那种缓动：起步快、收尾柔
         var easing = compositor.CreateCubicBezierEasingFunction(
             new Vector2(0.1f, 0.9f),
@@ -1826,8 +1829,38 @@ public sealed partial class MainWindow : Window
         slide.InsertKeyFrame(1f, Vector3.Zero, easing);
         slide.Duration = TimeSpan.FromMilliseconds(300);
 
+        // 兜底：窗口不活跃时 Composition 动画可能被暂停，Opacity 会停在 0（看起来空白）。
+        // 动画完成后强制归位。
+        var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
         visual.StartAnimation("Opacity", fade);
         visual.StartAnimation("Translation", slide);
+        batch.End();
+        batch.Completed += (_, _) =>
+        {
+            visual.StopAnimation("Opacity");
+            visual.Opacity = 1f;
+            visual.Properties.InsertVector3("Translation", Vector3.Zero);
+        };
+    }
+
+    /// <summary>窗口激活时把当前页透明度归位（防止动画被打断后页面透明）。</summary>
+    private void NormalizeActivePageOpacity()
+    {
+        try
+        {
+            if (_activePage is { } page && page.Visibility == Visibility.Visible)
+            {
+                var visual = ElementCompositionPreview.GetElementVisual(page);
+                visual.StopAnimation("Opacity");
+                visual.Opacity = 1f;
+                visual.Properties.InsertVector3("Translation", Vector3.Zero);
+                LogDiag($"NormalizeActivePageOpacity: {page.Name} opacity=1");
+            }
+        }
+        catch (Exception ex)
+        {
+            LogDiag($"NormalizeActivePageOpacity failed: {ex.Message}");
+        }
     }
 
     /// <summary>出页：快速淡出后隐藏（和进页的滑动叠在一起，像商店的页面切换）。</summary>
