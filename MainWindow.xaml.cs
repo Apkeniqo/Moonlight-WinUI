@@ -70,10 +70,32 @@ public sealed partial class MainWindow : Window
             var pngPath = System.IO.Path.Combine(AppContext.BaseDirectory, "app.png");
             if (System.IO.File.Exists(pngPath))
             {
-                TitleIcon.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(pngPath));
+                var splashSource = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(pngPath));
+                TitleIcon.Source = splashSource;
+                SplashIcon.Source = splashSource;
+
+                RootGrid.Loaded += async (_, _) =>
+                {
+                    await Task.Delay(700);
+                    var fade = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
+                    {
+                        To = 0,
+                        Duration = new Duration(TimeSpan.FromMilliseconds(380)),
+                    };
+                    Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(fade, SplashOverlay);
+                    Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(fade, "Opacity");
+                    var sb = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
+                    sb.Children.Add(fade);
+                    sb.Completed += (_, _) => SplashOverlay.Visibility = Visibility.Collapsed;
+                    sb.Begin();
+                };
+            }
+            else
+            {
+                SplashOverlay.Visibility = Visibility.Collapsed;
             }
         }
-        catch { }
+        catch { SplashOverlay.Visibility = Visibility.Collapsed; }
 
         RootGrid.Loaded += (_, _) => ApplyBackdrop(_settings.BackdropKind);   // 按设置恢复，别写死 Mica
 

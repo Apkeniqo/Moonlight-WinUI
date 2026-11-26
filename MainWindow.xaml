@@ -372,5 +372,17 @@
                 </StackPanel>
             </Grid>
         </NavigationView>
-    </Grid>
+        <!-- 开屏过渡：全窗口深色遮罩 + 居中大图标，启动后淡出到主界面 -->
+            <Grid x:Name="SplashOverlay" Grid.RowSpan="2" Background="#FF0E1015"
+                  IsHitTestVisible="False">
+                <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="18">
+                    <Image x:Name="SplashIcon" Width="160" Height="160" />
+                    <TextBlock Text="Moonlight For PC" FontSize="26" FontWeight="SemiBold"
+                               Foreground="#FFEDF0F7" HorizontalAlignment="Center" />
+                    <TextBlock Text="正在启动…" FontSize="13" Foreground="#FF8A93A6"
+                               HorizontalAlignment="Center" />
+                </StackPanel>
+            </Grid>
+
+</Grid>
 </Window>
