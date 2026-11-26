@@ -533,25 +533,34 @@ public sealed partial class MainWindow : Window
     }
     private async Task LoadAppsAsync(string host, int httpsPort = 47984)
     {
+        // 记录旧内容：读取失败或中途离开时要恢复，否则页面会变成空白列表
+        var previous = AppList.ItemsSource;
+
         HostLoading.IsActive = true;
         HostMessage.Text = "正在读取应用列表…";
         HostStatus.Text = string.Empty;
-        AppList.ItemsSource = null;
 
         var result = await Task.Run(() => HostApi.GetAppList(host, httpsPort));
         _lastAppLoadTick = Environment.TickCount64;
 
-        // 等的时候用户可能已经返回或换了主机
+        LogDiag($"LoadApps: host={host} success={result.Success} apps={result.Apps.Count} hostVisible={HostPage.Visibility}");
+
+        // 等的时候用户可能已经返回或换了主机：别把列表清空留在界面上
         if (!string.Equals(_currentHost, host, StringComparison.OrdinalIgnoreCase) ||
             HostPage.Visibility != Visibility.Visible)
         {
+            HostLoading.IsActive = false;
+            if (previous is not null && AppList.ItemsSource is null)
+            {
+                AppList.ItemsSource = previous;
+            }
             return;
         }
 
         HostLoading.IsActive = false;
         HostMessage.Text = result.Success ? string.Empty : result.Message;
         HostStatus.Text = result.Success ? result.Message : "读取失败";
-        AppList.ItemsSource = result.Apps;
+        AppList.ItemsSource = result.Success ? result.Apps : previous;
         _cardRowsRetries = 0;
         ApplyAppCardRows();
         UpdateAppCardSize();
