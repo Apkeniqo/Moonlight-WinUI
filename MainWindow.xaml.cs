@@ -1802,8 +1802,10 @@ public sealed partial class MainWindow : Window
     // ---------------- 导航 ----------------
 
     /// <summary>切页时的过渡：淡入 + 从下方 16px 上滑（Composition，无布局开销）。</summary>
-    /// <summary>进页：只做上滑位移，不做透明度淡入（淡入被打断会导致整页透明）。</summary>
-    /// <summary>进页：淡入（0.6→1，起点不透明避免被打断后整页空白）+ 上滑。</summary>
+    /// <summary>
+    /// 进页：复刻 Windows 官方「页面刷新」过渡（上滑 30px + 淡入，250ms，
+    /// cubic-bezier(0.1,0.9,0.2,1)）。先等一帧让布局完成再启动动画，避免首帧卡顿。
+    /// </summary>
     private void AnimatePageIn(FrameworkElement page)
     {
         if (page is null)
@@ -1816,36 +1818,38 @@ public sealed partial class MainWindow : Window
             var visual = ElementCompositionPreview.GetElementVisual(page);
             var compositor = visual.Compositor;
 
-            // 起点 0.6：动画被暂停也不会整页看不见
-            visual.StopAnimation("Opacity");
-            visual.Opacity = 0.6f;
-
             ElementCompositionPreview.SetIsTranslationEnabled(page, true);
-            visual.Properties.InsertVector3("Translation", new Vector3(0f, 18f, 0f));
+            visual.StopAnimation("Opacity");
+            visual.StopAnimation("Translation");
+            visual.Opacity = 0.5f;
+            visual.Properties.InsertVector3("Translation", new Vector3(0f, 30f, 0f));
 
-            var easing = compositor.CreateCubicBezierEasingFunction(
-                new Vector2(0.1f, 0.9f),
-                new Vector2(0.2f, 1f));
-
-            var fade = compositor.CreateScalarKeyFrameAnimation();
-            fade.InsertKeyFrame(0f, 0.6f);
-            fade.InsertKeyFrame(1f, 1f, easing);
-            fade.Duration = TimeSpan.FromMilliseconds(200);
-
-            var slide = compositor.CreateVector3KeyFrameAnimation();
-            slide.InsertKeyFrame(1f, Vector3.Zero, easing);
-            slide.Duration = TimeSpan.FromMilliseconds(260);
-
-            var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
-            visual.StartAnimation("Opacity", fade);
-            visual.StartAnimation("Translation", slide);
-            batch.End();
-            batch.Completed += (_, _) =>
+            // 布局完成后再启动动画：元素刚变 Visible 时立即动画会掉帧
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
             {
-                visual.StopAnimation("Opacity");
-                visual.Opacity = 1f;
-                visual.Properties.InsertVector3("Translation", Vector3.Zero);
-            };
+                try
+                {
+                    var easing = compositor.CreateCubicBezierEasingFunction(
+                        new Vector2(0.1f, 0.9f),
+                        new Vector2(0.2f, 1f));
+
+                    var slide = compositor.CreateVector3KeyFrameAnimation();
+                    slide.InsertKeyFrame(1f, Vector3.Zero, easing);
+                    slide.Duration = TimeSpan.FromMilliseconds(250);
+
+                    var fade = compositor.CreateScalarKeyFrameAnimation();
+                    fade.InsertKeyFrame(1f, 1f, easing);
+                    fade.Duration = TimeSpan.FromMilliseconds(250);
+
+                    visual.StartAnimation("Translation", slide);
+                    visual.StartAnimation("Opacity", fade);
+                }
+                catch (Exception ex)
+                {
+                    visual.Opacity = 1f;
+                    LogDiag($"AnimatePageIn(start) failed: {ex.Message}");
+                }
+            });
         }
         catch (Exception ex)
         {
@@ -1954,6 +1958,7 @@ public sealed partial class MainWindow : Window
         // 刷新按钮只在「电脑」页显示（它挂在内容容器上，位置贴右上角）
         RefreshHostsPanel.Visibility = ReferenceEquals(incoming, ComputersPage) ? Visibility.Visible : Visibility.Collapsed;
         incoming.Visibility = Visibility.Visible;
+        AnimatePageIn(incoming);
         NormalizeActivePageOpacity();
     }
     private void Nav_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
