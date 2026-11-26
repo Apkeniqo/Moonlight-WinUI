@@ -95,7 +95,6 @@ internal sealed class InstallForm : Form
         {
             Dock = DockStyle.Fill,
             BackColor = Bg,
-            Padding = new Padding(36, 30, 36, 28),
         };
 
         var headline = new Label
@@ -103,7 +102,7 @@ internal sealed class InstallForm : Form
             Text = "准备安装",
             Font = new Font("Microsoft YaHei UI", 22f, FontStyle.Bold),
             ForeColor = TextMain,
-            Location = new Point(0, 8),
+            Location = new Point(0, 70),
             AutoSize = true,
             BackColor = Color.Transparent,
         };
@@ -112,14 +111,14 @@ internal sealed class InstallForm : Form
         {
             Text = "安装位置",
             ForeColor = TextDim,
-            Location = new Point(0, 68),
+            Location = new Point(0, 160),
             AutoSize = true,
             BackColor = Color.Transparent,
         };
 
         var pathBg = new RoundedPanel
         {
-            Location = new Point(0, 94),
+            Location = new Point(0, 186),
             Size = new Size(330, 42),
             BackColor = Card,
             BorderColor = CardBorder,
@@ -142,14 +141,14 @@ internal sealed class InstallForm : Form
         _browseButton = new RoundButton
         {
             Text = "浏览…",
-            Location = new Point(340, 94),
+            Location = new Point(340, 186),
             Size = new Size(82, 42),
         };
         _browseButton.Click += BrowseButton_Click;
 
         _progress = new ThinProgressBar
         {
-            Location = new Point(0, 196),
+            Location = new Point(0, 300),
             Size = new Size(422, 8),
         };
 
@@ -157,7 +156,7 @@ internal sealed class InstallForm : Form
         {
             Text = "准备就绪",
             ForeColor = TextDim,
-            Location = new Point(0, 218),
+            Location = new Point(0, 322),
             AutoSize = true,
             BackColor = Color.Transparent,
         };
@@ -166,7 +165,7 @@ internal sealed class InstallForm : Form
         {
             Text = "安装",
             Primary = true,
-            Location = new Point(288, 344),
+            Location = new Point(288, 370),
             Size = new Size(134, 44),
         };
         _installButton.Click += InstallButton_Click;
@@ -174,7 +173,7 @@ internal sealed class InstallForm : Form
         var cancelButton = new RoundButton
         {
             Text = "取消",
-            Location = new Point(172, 344),
+            Location = new Point(172, 370),
             Size = new Size(106, 44),
         };
         cancelButton.Click += (_, _) => { if (!_busy) { Close(); } };
