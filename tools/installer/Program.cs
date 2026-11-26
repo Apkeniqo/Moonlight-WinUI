@@ -81,7 +81,7 @@ internal sealed class InstallForm : Form
         var brand = new BrandPanel
         {
             Dock = DockStyle.Left,
-            Width = 270,
+            Width = 320,
             Logo = TryLoadIcon(),
             Title = "Moonlight For PC",
             Version = Application.ProductVersion.Split('+')[0],
@@ -166,7 +166,7 @@ internal sealed class InstallForm : Form
         {
             Text = "安装",
             Primary = true,
-            Location = new Point(456, 516),
+            Location = new Point(406, 516),
             Size = new Size(134, 44),
         };
         _installButton.Click += InstallButton_Click;
@@ -174,8 +174,8 @@ internal sealed class InstallForm : Form
         var cancelButton = new RoundButton
         {
             Text = "取消",
-            Location = new Point(340, 516),
-            Size = new Size(106, 44),
+            Location = new Point(262, 516),
+            Size = new Size(134, 44),
         };
         cancelButton.Click += (_, _) => { if (!_busy) { Close(); } };
 
