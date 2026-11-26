@@ -150,8 +150,8 @@ internal sealed class InstallForm : Form
 
         _progress = new ThinProgressBar
         {
-            Location = new Point(60, 380),
-            Size = new Size(480, 8),
+            Location = new Point(40, 380),
+            Size = new Size(500, 8),
         };
 
         _status = new Label
