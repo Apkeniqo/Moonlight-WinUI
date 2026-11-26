@@ -21,7 +21,7 @@ if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 Write-Output 'staging payload...'
 Copy-Item (Join-Path $Bin '*') -Destination $stage -Recurse -Force
-foreach ($n in @('*.log', 'settings.json', 'hosts.json', 'startup-error.txt', '*.pdb')) {
+foreach ($n in @('*.log', 'settings.json', 'hosts.json', 'startup-error.txt', '*.pdb', 'test-*.mp4', 'test-*.h264')) {
     Get-ChildItem -Path $stage -Filter $n -File -ErrorAction SilentlyContinue | Remove-Item -Force
 }
 
