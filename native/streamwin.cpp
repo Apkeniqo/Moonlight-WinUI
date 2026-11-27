@@ -598,7 +598,7 @@ static HWND g_statusWin = nullptr;
 static std::wstring g_statusText;
 static int g_spinAngle = 0;
 static const UINT_PTR kStatusSpinTimerId = 9;
-static const UINT kStatusSpinTimerMs = 60;
+static const UINT kStatusSpinTimerMs = 33;
 
 static void PaintStatus()
 {
@@ -637,22 +637,82 @@ static void PaintStatus()
         const int cx = rc.right / 2;
         const int cy = top + ringR;
 
-        // 3/4 圆弧，按 g_spinAngle 旋转，形成转圈效果
+        // Win11 原生转圈：Segoe Fluent Icons 的 ProgressRing 字符（U+E9F3）+ 旋转变换
         {
-            HPEN pen = CreatePen(PS_SOLID, 4, RGB(120, 160, 255));
-            HGDIOBJ oldPen = SelectObject(dc, pen);
-            HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            static HFONT s_iconFont = nullptr;
+            static bool s_iconFontChecked = false;
+            static bool s_iconFontOk = false;
 
-            const double a0 = g_spinAngle * 3.14159265358979 / 180.0;
-            const double a1 = (g_spinAngle + 270) * 3.14159265358979 / 180.0;
-            Arc(dc,
-                cx - ringR, cy - ringR, cx + ringR, cy + ringR,
-                cx + (int)(ringR * cos(a1)), cy - (int)(ringR * sin(a1)),
-                cx + (int)(ringR * cos(a0)), cy - (int)(ringR * sin(a0)));
+            if (!s_iconFontChecked)
+            {
+                s_iconFontChecked = true;
+                s_iconFont = CreateFontW(-(ringR * 2), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                         CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe Fluent Icons");
+                if (s_iconFont)
+                {
+                    HGDIOBJ old = SelectObject(dc, s_iconFont);
+                    WCHAR face[64] = {};
+                    GetTextFaceW(dc, 64, face);
+                    s_iconFontOk = (wcscmp(face, L"Segoe Fluent Icons") == 0);
+                    SelectObject(dc, old);
+                }
+            }
 
-            SelectObject(dc, oldBrush);
-            SelectObject(dc, oldPen);
-            DeleteObject(pen);
+            if (s_iconFontOk && s_iconFont)
+            {
+                HGDIOBJ oldIcon = SelectObject(dc, s_iconFont);
+
+                const int half = ringR * 2;
+                RECT gr = { -half, -half, half, half };
+
+                SetGraphicsMode(dc, GM_ADVANCED);
+
+                XFORM xf = {};
+                const double rad = g_spinAngle * 3.14159265358979 / 180.0;
+                xf.eM11 = (FLOAT)cos(rad);
+                xf.eM12 = (FLOAT)sin(rad);
+                xf.eM21 = (FLOAT)-sin(rad);
+                xf.eM22 = (FLOAT)cos(rad);
+                xf.eDx = (FLOAT)cx;
+                xf.eDy = (FLOAT)cy;
+                SetWorldTransform(dc, &xf);
+
+                DrawTextW(dc, L"\uE9F3", -1, &gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+                XFORM identity = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+                SetWorldTransform(dc, &identity);
+                SetGraphicsMode(dc, GM_COMPATIBLE);
+
+                SelectObject(dc, oldIcon);
+            }
+            else
+            {
+                // 字体缺失时的后备：分段弧模拟渐变拖尾
+                const int segs = 36;
+                const double totalDeg = 280.0;
+                const double dDeg = totalDeg / segs;
+
+                for (int i = 0; i < segs; i++)
+                {
+                    const double t = (double)i / (segs - 1);
+                    const int level = 45 + (int)(210.0 * t);
+
+                    const double a0 = (g_spinAngle + i * dDeg) * 3.14159265358979 / 180.0;
+                    const double a1 = (g_spinAngle + (i + 1) * dDeg) * 3.14159265358979 / 180.0;
+
+                    HPEN pen = CreatePen(PS_SOLID, 3, RGB(level, level, level));
+                    HGDIOBJ oldPen = SelectObject(dc, pen);
+
+                    Arc(dc,
+                        cx - ringR, cy - ringR, cx + ringR, cy + ringR,
+                        cx + (int)(ringR * cos(a1)), cy - (int)(ringR * sin(a1)),
+                        cx + (int)(ringR * cos(a0)), cy - (int)(ringR * sin(a0)));
+
+                    SelectObject(dc, oldPen);
+                    DeleteObject(pen);
+                }
+            }
         }
 
         RECT box = rc;
@@ -682,7 +742,7 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_TIMER:
         if (wp == kStatusSpinTimerId)
         {
-            g_spinAngle = (g_spinAngle + 18) % 360;
+            g_spinAngle = (g_spinAngle + 11) % 360;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
