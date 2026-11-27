@@ -596,6 +596,9 @@ void ToggleFullscreen(HWND hwnd)
 // ---------------- 重连/状态遮罩（原生 layered 窗口，盖在视频之上） ----------------
 static HWND g_statusWin = nullptr;
 static std::wstring g_statusText;
+static int g_spinAngle = 0;
+static const UINT_PTR kStatusSpinTimerId = 9;
+static const UINT kStatusSpinTimerMs = 60;
 
 static void PaintStatus()
 {
@@ -617,21 +620,48 @@ static void PaintStatus()
         HFONT font = CreateFontW(-22, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                  CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-        HGDIOBJ old = SelectObject(dc, font);
+        HGDIOBJ oldFont = SelectObject(dc, font);
 
-        // 多行文本时 DT_VCENTER 不生效：先量出文字高度，再手动垂直居中
+        // 多行文本时 DT_VCENTER 不生效：先量出文字高度
         RECT measure = rc;
         DrawTextW(dc, g_statusText.c_str(), -1, &measure,
                   DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
 
         const int textH = measure.bottom - measure.top;
+        const int ringR = 22;      // 转圈半径
+        const int ringGap = 20;    // 圈与文字间距
+
+        // 圈 + 文字整体垂直居中
+        const int totalH = textH + ringGap + ringR * 2;
+        const int top = (rc.bottom - totalH) / 2;
+        const int cx = rc.right / 2;
+        const int cy = top + ringR;
+
+        // 3/4 圆弧，按 g_spinAngle 旋转，形成转圈效果
+        {
+            HPEN pen = CreatePen(PS_SOLID, 4, RGB(120, 160, 255));
+            HGDIOBJ oldPen = SelectObject(dc, pen);
+            HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+
+            const double a0 = g_spinAngle * 3.14159265358979 / 180.0;
+            const double a1 = (g_spinAngle + 270) * 3.14159265358979 / 180.0;
+            Arc(dc,
+                cx - ringR, cy - ringR, cx + ringR, cy + ringR,
+                cx + (int)(ringR * cos(a1)), cy - (int)(ringR * sin(a1)),
+                cx + (int)(ringR * cos(a0)), cy - (int)(ringR * sin(a0)));
+
+            SelectObject(dc, oldBrush);
+            SelectObject(dc, oldPen);
+            DeleteObject(pen);
+        }
+
         RECT box = rc;
-        box.top = (rc.bottom - textH) / 2;
+        box.top = cy + ringR + ringGap;
         box.bottom = box.top + textH;
 
         DrawTextW(dc, g_statusText.c_str(), -1, &box, DT_CENTER | DT_WORDBREAK);
 
-        SelectObject(dc, old);
+        SelectObject(dc, oldFont);
         DeleteObject(font);
     }
 
@@ -648,6 +678,15 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_ERASEBKGND:
         return 1;
+
+    case WM_TIMER:
+        if (wp == kStatusSpinTimerId)
+        {
+            g_spinAngle = (g_spinAngle + 18) % 360;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        break;
 
     default:
         break;
@@ -1173,16 +1212,33 @@ extern "C" __declspec(dllexport) void* SUI_GetHwnd(void)
 
 extern "C" __declspec(dllexport) void SUI_SetStatus(const wchar_t* text)
 {
-    g_statusText = text ? text : L"";
+    const std::wstring next = text ? text : L"";
+
+    // 文字没变就不重排（C# 会每 200ms 轮询一次阶段）
+    if (next == g_statusText && g_statusWin != nullptr)
+    {
+        return;
+    }
+
+    g_statusText = next;
 
     if (g_statusText.empty())
     {
-        if (g_statusWin) { ShowWindow(g_statusWin, SW_HIDE); }
+        if (g_statusWin)
+        {
+            KillTimer(g_statusWin, kStatusSpinTimerId);
+            ShowWindow(g_statusWin, SW_HIDE);
+        }
         return;
     }
 
     EnsureStatusWindow();
     LayoutStatusOverlay();
+
+    if (g_statusWin)
+    {
+        SetTimer(g_statusWin, kStatusSpinTimerId, kStatusSpinTimerMs, nullptr);
+    }
 }
 
 extern "C" __declspec(dllexport) void SUI_SetVideoReady(int ready)

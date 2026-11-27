@@ -595,7 +595,16 @@ bool HttpsGet(const std::string& host, const std::string& target, int timeoutMs,
 
 void ClStageStarting(int stage)
 {
-    SetStage(Phase::Starting, "%s…", LiGetStageName(stage));
+    // moonlight-common-c 给的阶段名是英文，转成中文再显示到遮罩上
+    const char* name = LiGetStageName(stage);
+    const char* zh = name;
+
+    if (strstr(name, "RTSP")) { zh = "RTSP 握手"; }
+    else if (strstr(name, "Control")) { zh = "控制流握手"; }
+    else if (strstr(name, "video") || strstr(name, "Video")) { zh = "启动视频流"; }
+    else if (strstr(name, "audio") || strstr(name, "Audio")) { zh = "启动音频流"; }
+
+    SetStage(Phase::Starting, "%s…", zh);
 }
 
 void ClStageComplete(int stage)

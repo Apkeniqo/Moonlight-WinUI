@@ -248,6 +248,7 @@ public sealed partial class StreamWindow : Window
             // "退出串流 / 退出并结束串流"必现就是这个原因。
             _perfCardTimer?.Stop();
             _connectTimeoutTimer?.Stop();
+            _stageTimer?.Stop();
             _peekTimer.Stop();
             StreamSettings.Saved -= OnSettingsSaved;
             _renderWatchdog?.Stop();
@@ -1460,7 +1461,7 @@ public sealed partial class StreamWindow : Window
             // 只用整屏遮罩提示，别再叠一个 StatusOverlay 小卡片
             ShowReconnectOverlay(
                 $"连接中断，正在重新连接…（{_reconnectAttempts}/{MaxReconnectAttempts}）",
-                $"正在尝试重新连接 {_host}");
+                string.Empty);
 
             // 主机重启/断网时 StopStream 会等 TCP 超时，放后台线程，别卡住 UI
             var videoForStop = _video;
@@ -1908,6 +1909,7 @@ public sealed partial class StreamWindow : Window
 
     /// <summary>连接步骤文字：直接画在 HUD 层（视频之上），居中出现。</summary>
     private DispatcherTimer? _connectTimeoutTimer;
+    private DispatcherTimer? _stageTimer;
 
     /// <summary>连接超时：到点还没首帧就提示并关掉串流窗口。</summary>
     private void StartConnectTimeout()
@@ -1932,6 +1934,46 @@ public sealed partial class StreamWindow : Window
             Close();
         };
         _connectTimeoutTimer.Start();
+    }
+
+    /// <summary>连接建立期间轮询 native 阶段（RTSP 握手/控制流/视频流…）并显示在遮罩上。</summary>
+    private void StartStagePolling()
+    {
+        if (!_useWin32Stream)
+        {
+            return;
+        }
+
+        _stageTimer?.Stop();
+        _stageTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+        _stageTimer.Tick += (_, _) =>
+        {
+            if (_closed || _video is null)
+            {
+                _stageTimer?.Stop();
+                return;
+            }
+
+            try
+            {
+                var (state, stage) = _video.StreamStatus();
+                if (!string.IsNullOrWhiteSpace(stage))
+                {
+                    _video.SetWindowStatus(stage);
+                }
+
+                // 2 = 串流中，-1 = 失败：都不用再轮询
+                if (state == 2 || state == -1)
+                {
+                    _stageTimer?.Stop();
+                }
+            }
+            catch
+            {
+                _stageTimer?.Stop();
+            }
+        };
+        _stageTimer.Start();
     }
     private void StartChildStream()
     {
@@ -1962,6 +2004,7 @@ public sealed partial class StreamWindow : Window
                 ? "正在建立视频会话…"
                 : $"启动失败：MS_Start 返回 {rc}");
             StartConnectTimeout();
+            StartStagePolling();
         }
 
         StreamText.Text = rc == 0
@@ -2068,6 +2111,7 @@ public sealed partial class StreamWindow : Window
             StartConnectionWatch();   // 首帧之后盯着连接状态，断了自动重连
             _video.SetWindowVideoReady(true);
             _video.SetWindowStatus(string.Empty);   // 首帧到了，把「正在建立视频会话…」遮罩收掉
+            _stageTimer?.Stop();
             _connectTimeoutTimer?.Stop();
         }
 
