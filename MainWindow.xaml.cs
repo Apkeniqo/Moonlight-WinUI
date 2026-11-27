@@ -2008,18 +2008,14 @@ public sealed partial class MainWindow : Window
     /// <summary>设置页开关控制的日志总开关（主窗口与串流窗口共享）。</summary>
     internal static bool LoggingEnabled { get; set; } = true;
 
-    // ---------------- 设置页平滑滚动（Composition 位移，不再按行跳） ----------------
+    // ---------------- 设置页平滑滚动（Composition 动画，由合成器驱动） ----------------
     private double _settingsTargetOffset;
-    private double _settingsCurrentOffset;
-    private DispatcherTimer? _settingsScrollTimer;
+    private double _settingsAnimOffset;
+    private CompositionScopedBatch? _settingsBatch;
 
     private void InitSettingsSmoothScroll()
     {
         ElementCompositionPreview.SetIsTranslationEnabled(SettingsPage, true);
-
-        _settingsScrollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
-        _settingsScrollTimer.Tick += (_, _) => StepSettingsScroll();
-        _settingsScrollTimer.Start();
     }
 
     private void SettingsHost_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
@@ -2031,42 +2027,49 @@ public sealed partial class MainWindow : Window
         }
 
         var max = Math.Max(0, SettingsPage.ActualHeight - SettingsHost.ActualHeight);
-        // 每格滚 120px 左右，连续插值到目标位置
         _settingsTargetOffset = Math.Clamp(_settingsTargetOffset - delta, 0, max);
         e.Handled = true;
+
+        StartSettingsScrollAnimation();
     }
 
-    private void StepSettingsScroll()
+    /// <summary>
+    /// 用合成动画从当前位移过渡到目标位移：由合成线程驱动，60fps+，
+    /// 不走 UI 线程定时器（那正是之前"刷新率低"的原因）。
+    /// </summary>
+    private void StartSettingsScrollAnimation()
     {
-        if (SettingsHost.Visibility != Visibility.Visible)
-        {
-            return;
-        }
-
-        var max = Math.Max(0, SettingsPage.ActualHeight - SettingsHost.ActualHeight);
-        if (_settingsTargetOffset > max)
-        {
-            _settingsTargetOffset = max;
-        }
-
-        var diff = _settingsTargetOffset - _settingsCurrentOffset;
-        if (Math.Abs(diff) < 0.5)
-        {
-            _settingsCurrentOffset = _settingsTargetOffset;
-        }
-        else
-        {
-            // ease-out：越接近目标越慢，滚起来连贯
-            _settingsCurrentOffset += diff * 0.22;
-        }
-
         try
         {
             var visual = ElementCompositionPreview.GetElementVisual(SettingsPage);
-            visual.Properties.InsertVector3("Translation", new Vector3(0f, (float)-_settingsCurrentOffset, 0f));
+            var compositor = visual.Compositor;
+
+            var from = _settingsAnimOffset;
+            var to = _settingsTargetOffset;
+            if (Math.Abs(to - from) < 0.5)
+            {
+                return;
+            }
+
+            _settingsAnimOffset = to;
+
+            var easing = compositor.CreateCubicBezierEasingFunction(
+                new Vector2(0.1f, 0.9f),
+                new Vector2(0.2f, 1f));
+
+            var anim = compositor.CreateVector3KeyFrameAnimation();
+            anim.InsertKeyFrame(0f, new Vector3(0f, (float)-from, 0f));
+            anim.InsertKeyFrame(1f, new Vector3(0f, (float)-to, 0f), easing);
+
+            // 距离越远时长越长一点，手感更自然（160~260ms）
+            var distance = Math.Abs(to - from);
+            anim.Duration = TimeSpan.FromMilliseconds(Math.Clamp(140 + distance * 0.5, 140, 260));
+
+            visual.StartAnimation("Translation", anim);
         }
-        catch
+        catch (Exception ex)
         {
+            LogDiag($"settings scroll anim failed: {ex.Message}");
         }
     }
 
