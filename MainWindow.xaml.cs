@@ -1884,6 +1884,31 @@ public sealed partial class MainWindow : Window
         {
             LogDiag($"AnimatePageIn failed: {ex.Message}");
         }
+
+        // 兜底：动画若被中途打断，Translation/Opacity 会留在半路，
+        // 页面看起来像被拽偏 / 滚动时"弹回"。等动画时长过去后强制归位。
+        _ = ResetPageVisualAsync(page);
+    }
+
+    private async Task ResetPageVisualAsync(FrameworkElement page)
+    {
+        try
+        {
+            await Task.Delay(400);
+            if (!ReferenceEquals(page, _activePage))
+            {
+                return;
+            }
+
+            var visual = ElementCompositionPreview.GetElementVisual(page);
+            visual.StopAnimation("Opacity");
+            visual.Opacity = 1f;
+            visual.StopAnimation("Translation");
+            visual.Properties.InsertVector3("Translation", Vector3.Zero);
+        }
+        catch
+        {
+        }
     }
 
     /// <summary>窗口激活时把当前页透明度归位（防止动画被打断后页面透明）。</summary>
