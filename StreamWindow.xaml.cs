@@ -563,7 +563,7 @@ public sealed partial class StreamWindow : Window
     private bool _reconnecting;
     private bool _wasConnected;
     private bool _gaveUpReconnect;
-    private const int MaxReconnectAttempts = 3;
+    private const int MaxReconnectAttempts = 5;
 
     private DispatcherTimer? _panelFollowTimer;   // 面板打开期间跟随串流窗口移动
     private int _panelW, _panelH;                 // 面板打开时的尺寸（跟随重定位要复用）

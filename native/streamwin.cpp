@@ -662,11 +662,17 @@ static void EnsureStatusWindow()
         classRegistered = true;
     }
 
+    if (!g_win)
+    {
+        return;
+    }
+
+    // 做成串流窗口的子窗口：父窗口移动/缩放时自动跟随，且始终在客户区内
     g_statusWin = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
         L"MoonlightStatusOverlay", L"",
-        WS_POPUP,
-        0, 0, 100, 100, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        WS_CHILD | WS_CLIPSIBLINGS,
+        0, 0, 100, 100, g_win, nullptr, GetModuleHandleW(nullptr), nullptr);
 
     if (g_statusWin)
     {
@@ -681,10 +687,9 @@ static void LayoutStatusOverlay()
 
     RECT cr = {};
     GetClientRect(g_win, &cr);
-    POINT pt = { 0, 0 };
-    ClientToScreen(g_win, &pt);
 
-    SetWindowPos(g_statusWin, HWND_TOP, pt.x, pt.y,
+    // 子窗口坐标相对父客户区；HWND_TOP 遮罩压在视频子窗口之上
+    SetWindowPos(g_statusWin, HWND_TOP, 0, 0,
                  cr.right - cr.left, cr.bottom - cr.top,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_statusWin, nullptr, TRUE);
