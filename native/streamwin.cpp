@@ -7,11 +7,13 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <gdiplus.h>
 #include <cstdarg>
 #include <cstdio>
 #include <string>
 
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "gdiplus.lib")
 
 extern "C" {
 int  ML_HostChildWin32(void* parent, int w, int h);
@@ -600,6 +602,101 @@ static int g_spinAngle = 0;
 static const UINT_PTR kStatusSpinTimerId = 9;
 static const UINT kStatusSpinTimerMs = 33;
 
+// ---------------- GDI+（画抗锯齿转圈） ----------------
+static ULONG_PTR g_gdiplusToken = 0;
+static bool g_gdiplusReady = false;
+
+static void EnsureGdiplus()
+{
+    if (g_gdiplusReady)
+    {
+        return;
+    }
+
+    Gdiplus::GdiplusStartupInput input;
+    if (Gdiplus::GdiplusStartup(&g_gdiplusToken, &input, nullptr) == Gdiplus::Ok)
+    {
+        g_gdiplusReady = true;
+    }
+}
+
+// ---------------- Win11 开机转圈字体（Segoe Boot Semilight） ----------------
+// 字体里 U+E100..U+E176 是 119 帧旋转环，逐帧切换就是系统同款转圈动画
+static bool g_bootFontChecked = false;
+static bool g_bootFontOk = false;
+static HFONT g_bootFont = nullptr;
+static int g_spinTick = 0;
+
+static void EnsureBootFont()
+{
+    if (g_bootFontChecked)
+    {
+        return;
+    }
+
+    g_bootFontChecked = true;
+
+    WCHAR exePath[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0)
+    {
+        return;
+    }
+
+    WCHAR* slash = wcsrchr(exePath, L'\\');
+    if (!slash)
+    {
+        return;
+    }
+
+    *slash = 0;
+    std::wstring fontPath = std::wstring(exePath) + L"\\segoe_slboot.ttf";
+
+    if (GetFileAttributesW(fontPath.c_str()) == INVALID_FILE_ATTRIBUTES)
+    {
+        return;
+    }
+
+    // FR_PRIVATE：只对本进程生效，不写系统字体目录
+    if (AddFontResourceExW(fontPath.c_str(), FR_PRIVATE, nullptr) > 0)
+    {
+        g_bootFontOk = true;
+        g_bootFont = CreateFontW(-44, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe Boot Semilight");
+    }
+}
+
+/// <summary>GDI+ 抗锯齿渐变弧（字体不可用时的后备）。</summary>
+static void PaintSpinner(HDC dc, int cx, int cy, int r)
+{
+    if (!g_gdiplusReady)
+    {
+        return;
+    }
+
+    Gdiplus::Graphics g(dc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+    const int segs = 40;
+    const float totalSweep = 280.0f;
+    const float step = totalSweep / segs;
+
+    for (int i = 0; i < segs; i++)
+    {
+        // t: 0 = 拖尾（几乎透明） → 1 = 头部（全亮）
+        const float t = (float)i / (segs - 1);
+        const int alpha = 30 + (int)(225.0f * t);
+
+        Gdiplus::Pen pen(Gdiplus::Color((BYTE)alpha, 235, 238, 245), 3.0f);
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+
+        const float start = (float)g_spinAngle + i * step;
+        g.DrawArc(&pen, (Gdiplus::REAL)(cx - r), (Gdiplus::REAL)(cy - r),
+                  (Gdiplus::REAL)(r * 2), (Gdiplus::REAL)(r * 2), start, step);
+    }
+}
+
 static void PaintStatus()
 {
     if (!g_statusWin) { return; }
@@ -615,6 +712,8 @@ static void PaintStatus()
 
     if (!g_statusText.empty())
     {
+        EnsureGdiplus();
+
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(235, 238, 245));
         HFONT font = CreateFontW(-22, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -637,82 +736,25 @@ static void PaintStatus()
         const int cx = rc.right / 2;
         const int cy = top + ringR;
 
-        // Win11 原生转圈：Segoe Fluent Icons 的 ProgressRing 字符（U+E9F3）+ 旋转变换
+        // 优先用 Win11 开机转圈字体（逐帧字形），不可用时回退到 GDI+ 弧
+        EnsureBootFont();
+        if (g_bootFontOk && g_bootFont)
         {
-            static HFONT s_iconFont = nullptr;
-            static bool s_iconFontChecked = false;
-            static bool s_iconFontOk = false;
+            HGDIOBJ oldBoot = SelectObject(dc, g_bootFont);
+            SetTextColor(dc, RGB(235, 238, 245));
 
-            if (!s_iconFontChecked)
-            {
-                s_iconFontChecked = true;
-                s_iconFont = CreateFontW(-(ringR * 2), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                         CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe Fluent Icons");
-                if (s_iconFont)
-                {
-                    HGDIOBJ old = SelectObject(dc, s_iconFont);
-                    WCHAR face[64] = {};
-                    GetTextFaceW(dc, 64, face);
-                    s_iconFontOk = (wcscmp(face, L"Segoe Fluent Icons") == 0);
-                    SelectObject(dc, old);
-                }
-            }
+            // 119 帧；每拍前进 2 帧，约 1 秒一圈
+            const int frame = (g_spinTick / 2) % 119;
+            WCHAR glyph[2] = { (WCHAR)(0xE100 + frame), 0 };
 
-            if (s_iconFontOk && s_iconFont)
-            {
-                HGDIOBJ oldIcon = SelectObject(dc, s_iconFont);
+            RECT gr = { cx - ringR * 2, cy - ringR * 2, cx + ringR * 2, cy + ringR * 2 };
+            DrawTextW(dc, glyph, 1, &gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-                const int half = ringR * 2;
-                RECT gr = { -half, -half, half, half };
-
-                SetGraphicsMode(dc, GM_ADVANCED);
-
-                XFORM xf = {};
-                const double rad = g_spinAngle * 3.14159265358979 / 180.0;
-                xf.eM11 = (FLOAT)cos(rad);
-                xf.eM12 = (FLOAT)sin(rad);
-                xf.eM21 = (FLOAT)-sin(rad);
-                xf.eM22 = (FLOAT)cos(rad);
-                xf.eDx = (FLOAT)cx;
-                xf.eDy = (FLOAT)cy;
-                SetWorldTransform(dc, &xf);
-
-                DrawTextW(dc, L"\uE9F3", -1, &gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-                XFORM identity = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
-                SetWorldTransform(dc, &identity);
-                SetGraphicsMode(dc, GM_COMPATIBLE);
-
-                SelectObject(dc, oldIcon);
-            }
-            else
-            {
-                // 字体缺失时的后备：分段弧模拟渐变拖尾
-                const int segs = 36;
-                const double totalDeg = 280.0;
-                const double dDeg = totalDeg / segs;
-
-                for (int i = 0; i < segs; i++)
-                {
-                    const double t = (double)i / (segs - 1);
-                    const int level = 45 + (int)(210.0 * t);
-
-                    const double a0 = (g_spinAngle + i * dDeg) * 3.14159265358979 / 180.0;
-                    const double a1 = (g_spinAngle + (i + 1) * dDeg) * 3.14159265358979 / 180.0;
-
-                    HPEN pen = CreatePen(PS_SOLID, 3, RGB(level, level, level));
-                    HGDIOBJ oldPen = SelectObject(dc, pen);
-
-                    Arc(dc,
-                        cx - ringR, cy - ringR, cx + ringR, cy + ringR,
-                        cx + (int)(ringR * cos(a1)), cy - (int)(ringR * sin(a1)),
-                        cx + (int)(ringR * cos(a0)), cy - (int)(ringR * sin(a0)));
-
-                    SelectObject(dc, oldPen);
-                    DeleteObject(pen);
-                }
-            }
+            SelectObject(dc, oldBoot);
+        }
+        else
+        {
+            PaintSpinner(dc, cx, cy, ringR);
         }
 
         RECT box = rc;
@@ -743,6 +785,7 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == kStatusSpinTimerId)
         {
             g_spinAngle = (g_spinAngle + 11) % 360;
+            g_spinTick++;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
