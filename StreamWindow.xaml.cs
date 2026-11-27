@@ -2439,6 +2439,18 @@ public sealed partial class StreamWindow : Window
     [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     private static extern IntPtr FindWindowExW(IntPtr hWndParent, IntPtr hWndChildAfter, string? lpszClass, string? lpszWindow);
 
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct RECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
@@ -2493,8 +2505,29 @@ public sealed partial class StreamWindow : Window
 
         if (_useWin32Stream)
         {
-            // 纯 Win32 串流窗口：WinUI 窗口已隐藏，遮罩不可能显示，直接用原生状态文字
-            _video?.SetWindowStatus(subText.Length > 0 ? $"{text}\n{subText}" : text);
+            // 纯 Win32 串流窗口模式下 WinUI 窗口是隐藏的（AppWindow.Hide），
+            // 遮罩看不到。重连期间把 WinUI 窗口重新显出来盖在画面上，恢复后收回。
+            try
+            {
+                // 把 WinUI 窗口摆到原生串流窗口的位置和大小，看起来就是一整块遮罩
+                var streamHwnd = _video?.StreamWindowHandle ?? IntPtr.Zero;
+                if (streamHwnd != IntPtr.Zero && GetWindowRect(streamHwnd, out var rect))
+                {
+                    AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(
+                        rect.Left, rect.Top,
+                        Math.Max(320, rect.Right - rect.Left),
+                        Math.Max(240, rect.Bottom - rect.Top)));
+                }
+
+                AppWindow.Show();
+                Activate();
+                ChildDiag("overlay show: WinUI window re-shown over native stream window");
+            }
+            catch (Exception ex)
+            {
+                ChildDiag($"overlay show: AppWindow.Show failed {ex.Message}");
+            }
+
             return;
         }
 
@@ -2509,7 +2542,15 @@ public sealed partial class StreamWindow : Window
 
         if (_useWin32Stream)
         {
-            _video?.SetWindowStatus(string.Empty);
+            try
+            {
+                AppWindow.Hide();   // 收回 WinUI 窗口，回到纯 Win32 画面
+                ChildDiag("overlay hide: WinUI window hidden again");
+            }
+            catch (Exception ex)
+            {
+                ChildDiag($"overlay hide: AppWindow.Hide failed {ex.Message}");
+            }
         }
         else
         {
