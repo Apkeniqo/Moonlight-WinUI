@@ -315,26 +315,25 @@ void HideMenuToEdge()
     }
     const int size = g_menuSize;
 
+    // 起点必须是当前位置：先记下来，不能先改 g_menuX/g_menuY（否则动画零位移）
+    const int startX = g_menuX;
+    const int startY = g_menuY;
+
+    int targetX = startX;
+    int targetY = startY;
     switch (g_menuEdge)
     {
-    case 1:  g_menuX = rc.left - size / 2 + 2; break;          // 左
-    case 2:  g_menuY = rc.top - size / 2 + 2; break;           // 上
-    case 3:  g_menuY = rc.bottom - size / 2; break;            // 下
-    default: g_menuX = rc.right - size / 2; break;             // 右
+    case 1:  targetX = rc.left - size / 2 + 2; break;     // 左
+    case 2:  targetY = rc.top - size / 2 + 2; break;      // 上
+    case 3:  targetY = rc.bottom - size / 2; break;       // 下
+    default: targetX = rc.right - size / 2; break;        // 右
     }
 
-    g_snapTargetX = g_menuX;
-    g_snapTargetY = g_menuY;
-    switch (g_menuEdge)
-    {
-    case 1:  g_snapTargetX = rc.left - size / 2 + 2; break;    // 左
-    case 2:  g_snapTargetY = rc.top - size / 2 + 2; break;     // 上
-    case 3:  g_snapTargetY = rc.bottom - size / 2; break;      // 下
-    default: g_snapTargetX = rc.right - size / 2; break;       // 右
-    }
+    g_snapTargetX = targetX;
+    g_snapTargetY = targetY;
 
-    Diag("menu hide animate: edge=%d from=%d,%d to=%d,%d", g_menuEdge, g_menuX, g_menuY, g_snapTargetX, g_snapTargetY);
-    SetupSnapPath(g_menuX, g_menuY, g_snapTargetX, g_snapTargetY);
+    Diag("menu hide animate: edge=%d from=%d,%d to=%d,%d", g_menuEdge, startX, startY, targetX, targetY);
+    SetupSnapPath(startX, startY, targetX, targetY);
     g_snapToHide = true;
     g_snapAnimating = true;
     SetTimer(g_win, kMenuTimerId, 16, nullptr);
