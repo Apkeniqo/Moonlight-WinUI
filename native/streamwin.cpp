@@ -828,7 +828,18 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 static void EnsureStatusWindow()
 {
-    if (g_statusWin) { return; }
+    // 遮罩是串流窗口的子窗口，父窗口销毁时会跟着销毁。
+    // 这里必须校验句柄还有效，否则第二次开串流会拿着已销毁的 HWND，遮罩永远不显示。
+    if (g_statusWin)
+    {
+        if (IsWindow(g_statusWin))
+        {
+            return;
+        }
+
+        Diag("EnsureStatusWindow: stale hwnd %p, recreate", (void*)g_statusWin);
+        g_statusWin = nullptr;
+    }
 
     static bool classRegistered = false;
     if (!classRegistered)
@@ -1142,6 +1153,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_DESTROY:
+        Diag("WM_DESTROY: reset status overlay (hwnd=%p)", (void*)g_statusWin);
+        g_statusWin = nullptr;   // 子窗口随父窗口销毁，句柄作废
+        g_statusText.clear();
+        g_spinTick = 0;
         g_win = nullptr;
         return 0;
 
@@ -1372,13 +1387,18 @@ extern "C" __declspec(dllexport) void SUI_SetStatus(const wchar_t* text)
     }
 
     g_statusText = next;
-
     EnsureStatusWindow();
     LayoutStatusOverlay();
 
     if (g_statusWin)
     {
         SetTimer(g_statusWin, kStatusSpinTimerId, kStatusSpinTimerMs, nullptr);
+        Diag("SUI_SetStatus: overlay hwnd=%p visible=%d text-set",
+             (void*)g_statusWin, (int)IsWindowVisible(g_statusWin));
+    }
+    else
+    {
+        Diag("SUI_SetStatus: overlay hwnd=null (g_win=%p)", (void*)g_win);
     }
 }
 
