@@ -76,6 +76,35 @@ public sealed partial class StreamWindow : Window
         SystemBackdrop = new MicaBackdrop();
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
+
+        // 窗口图标：AppWindow 的图标（任务栏/Alt-Tab）+ 标题栏 Image 都要设，
+        // 否则串流窗口会显示 Windows 默认图标
+        try
+        {
+            var icoPath = System.IO.Path.Combine(AppContext.BaseDirectory, "app.ico");
+            if (System.IO.File.Exists(icoPath))
+            {
+                AppWindow.SetIcon(icoPath);
+            }
+        }
+        catch (Exception ex)
+        {
+            ChildDiag($"SetIcon failed: {ex.Message}");
+        }
+
+        try
+        {
+            var pngPath = System.IO.Path.Combine(AppContext.BaseDirectory, "app.png");
+            if (System.IO.File.Exists(pngPath))
+            {
+                TitleIcon.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(pngPath));
+            }
+        }
+        catch (Exception ex)
+        {
+            ChildDiag($"TitleIcon failed: {ex.Message}");
+        }
+
         UpdateTitle();
 
         RootGrid.Loaded += (_, _) =>
