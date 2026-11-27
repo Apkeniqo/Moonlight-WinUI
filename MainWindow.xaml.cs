@@ -2027,7 +2027,8 @@ public sealed partial class MainWindow : Window
         }
 
         var max = Math.Max(0, SettingsPage.ActualHeight - SettingsHost.ActualHeight);
-        _settingsTargetOffset = Math.Clamp(_settingsTargetOffset - delta, 0, max);
+        // 每格滚 delta*0.55（约 66px）：比一屏步进小，滚起来更细更柔
+        _settingsTargetOffset = Math.Clamp(_settingsTargetOffset - delta * 0.55, 0, max);
         e.Handled = true;
 
         StartSettingsScrollAnimation();
@@ -2054,8 +2055,8 @@ public sealed partial class MainWindow : Window
             _settingsAnimOffset = to;
 
             var easing = compositor.CreateCubicBezierEasingFunction(
-                new Vector2(0.1f, 0.9f),
-                new Vector2(0.2f, 1f));
+                new Vector2(0.25f, 0.9f),
+                new Vector2(0.3f, 1f));
 
             // 只给终点关键帧：起点自动取"当前实际位置"，
             // 连续滚轮时动画被打断也能从半路平滑续上，不会跳
@@ -2063,7 +2064,7 @@ public sealed partial class MainWindow : Window
             anim.InsertKeyFrame(1f, new Vector3(0f, (float)-to, 0f), easing);
 
             var distance = Math.Abs(to - from);
-            anim.Duration = TimeSpan.FromMilliseconds(Math.Clamp(90 + distance * 0.4, 90, 180));
+            anim.Duration = TimeSpan.FromMilliseconds(Math.Clamp(170 + distance * 0.5, 170, 280));
 
             visual.StartAnimation("Translation", anim);
         }
