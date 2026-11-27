@@ -2018,6 +2018,8 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        LogDiag($"settings wheel: delta={delta} offset={SettingsHost.VerticalOffset:F0}");
+
         var step = 110.0 * (delta / 120.0);
         var target = Math.Clamp(SettingsHost.VerticalOffset - step, 0, SettingsHost.ScrollableHeight);
 
