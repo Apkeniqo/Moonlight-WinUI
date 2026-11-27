@@ -1378,6 +1378,14 @@ public sealed partial class StreamWindow : Window
             {
                 ChildDiag("reconnect: 已恢复连接");
                 StreamText.Text = "已重新连接";
+                ShowReconnectOverlay("已重新连接", "画面即将恢复");
+                HideStatus();
+                ReconnectRing.IsActive = false;
+                var hideTimer = DispatcherQueue.CreateTimer();
+                hideTimer.Interval = TimeSpan.FromSeconds(1.2);
+                hideTimer.IsRepeating = false;
+                hideTimer.Tick += (_, _) => HideReconnectOverlay();
+                hideTimer.Start();
             }
 
             _wasConnected = true;
@@ -1406,6 +1414,7 @@ public sealed partial class StreamWindow : Window
                 var message = $"与 {host} 的连接已中断，自动重连 {MaxReconnectAttempts} 次仍未成功，串流已结束。\n"
                             + "请检查主机是否退出 Sunshine、网络是否可达，然后重新连接。";
 
+                HideReconnectOverlay();
                 try { Close(); } catch { }
                 var main = MainWindow.Instance;
                 if (main is not null)
@@ -1416,6 +1425,9 @@ public sealed partial class StreamWindow : Window
             }
 
             ShowStatus($"连接中断，正在重连（{_reconnectAttempts}/{MaxReconnectAttempts}）…");
+            ShowReconnectOverlay(
+                $"连接中断，正在重新连接…（{_reconnectAttempts}/{MaxReconnectAttempts}）",
+                $"正在尝试重新连接 {_host}");
 
             // 主机重启/断网时 StopStream 会等 TCP 超时，放后台线程，别卡住 UI
             var videoForStop = _video;
@@ -2096,6 +2108,19 @@ public sealed partial class StreamWindow : Window
         {
             TitleText.Text = Title;
         }
+
+        // 标题栏图标（与主窗口一致）
+        try
+        {
+            var png = System.IO.Path.Combine(AppContext.BaseDirectory, "app.png");
+            if (System.IO.File.Exists(png))
+            {
+                TitleIcon.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(png));
+            }
+        }
+        catch
+        {
+        }
     }
 
     /// <summary>窗口 / 全屏切换；全屏时不要自绘标题栏。</summary>
@@ -2317,6 +2342,21 @@ public sealed partial class StreamWindow : Window
     {
         StatusOverlay.Visibility = Visibility.Collapsed;
         ConnectRing.IsActive = false;
+    }
+
+    /// <summary>断线重连：整屏遮罩 + 中央显示进度。</summary>
+    private void ShowReconnectOverlay(string text, string subText)
+    {
+        ReconnectText.Text = text;
+        ReconnectSubText.Text = subText;
+        ReconnectRing.IsActive = true;
+        ReconnectOverlay.Visibility = Visibility.Visible;
+    }
+
+    private void HideReconnectOverlay()
+    {
+        ReconnectOverlay.Visibility = Visibility.Collapsed;
+        ReconnectRing.IsActive = false;
     }
 
     /// <summary>渲染泵心跳：UI 线程 3 秒没跑过 RenderTick 就记一行日志（区分"解码卡"和"UI 线程被卡"）。</summary>
