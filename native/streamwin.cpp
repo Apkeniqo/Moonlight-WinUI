@@ -600,7 +600,7 @@ static HWND g_statusWin = nullptr;
 static std::wstring g_statusText;
 static int g_spinAngle = 0;
 static const UINT_PTR kStatusSpinTimerId = 9;
-static const UINT kStatusSpinTimerMs = 33;
+static const UINT kStatusSpinTimerMs = 16;
 
 // ---------------- GDI+（画抗锯齿转圈） ----------------
 static ULONG_PTR g_gdiplusToken = 0;
@@ -707,10 +707,30 @@ static void PaintStatus()
     RECT rc = {};
     GetClientRect(g_statusWin, &rc);
 
-    // 双缓冲：全部画到内存 DC，最后一次性 BitBlt，避免闪烁
-    HDC dc = CreateCompatibleDC(target);
-    HBITMAP bufBmp = CreateCompatibleBitmap(target, rc.right, rc.bottom);
-    HGDIOBJ oldBuf = SelectObject(dc, bufBmp);
+    // 双缓冲：DC/位图缓存复用（每帧重建位图会明显掉帧）
+    static HDC s_bufDc = nullptr;
+    static HBITMAP s_bufBmp = nullptr;
+    static HGDIOBJ s_bufOld = nullptr;
+    static int s_bufW = 0;
+    static int s_bufH = 0;
+
+    if (!s_bufDc || s_bufW != rc.right || s_bufH != rc.bottom)
+    {
+        if (s_bufDc)
+        {
+            SelectObject(s_bufDc, s_bufOld);
+            DeleteObject(s_bufBmp);
+            DeleteDC(s_bufDc);
+        }
+
+        s_bufDc = CreateCompatibleDC(target);
+        s_bufBmp = CreateCompatibleBitmap(target, rc.right > 0 ? rc.right : 1, rc.bottom > 0 ? rc.bottom : 1);
+        s_bufOld = SelectObject(s_bufDc, s_bufBmp);
+        s_bufW = rc.right;
+        s_bufH = rc.bottom;
+    }
+
+    HDC dc = s_bufDc;
 
     HBRUSH bg = CreateSolidBrush(RGB(12, 14, 20));
     FillRect(dc, &rc, bg);
@@ -749,8 +769,8 @@ static void PaintStatus()
             HGDIOBJ oldBoot = SelectObject(dc, g_bootFont);
             SetTextColor(dc, RGB(235, 238, 245));
 
-            // 119 帧；每拍前进 4 帧，约 1 秒一圈
-            const int frame = (g_spinTick * 4) % 119;
+            // 119 帧；约 60fps，每拍 1 帧 → 约 2 秒一圈（与系统开机观感一致）
+            const int frame = g_spinTick % 119;
             WCHAR glyph[2] = { (WCHAR)(0xE100 + frame), 0 };
 
             RECT gr = { cx - ringR * 2, cy - ringR * 2, cx + ringR * 2, cy + ringR * 2 };
@@ -775,9 +795,6 @@ static void PaintStatus()
 
     // 一次性提交内存缓冲
     BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, oldBuf);
-    DeleteObject(bufBmp);
-    DeleteDC(dc);
 
     EndPaint(g_statusWin, &ps);
 }
