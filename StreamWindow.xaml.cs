@@ -1864,6 +1864,7 @@ public sealed partial class StreamWindow : Window
             {
                 _childVideoCreated = true;
                 AppWindow.Hide();          // 串流窗口改成纯 Win32，WinUI 窗口收起来
+                ApplyStreamWindowIcon();   // 原生窗口的图标
                 StartChildStream();
             }
             else
@@ -2382,6 +2383,60 @@ public sealed partial class StreamWindow : Window
     }
 
     [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern IntPtr LoadImageW(IntPtr hinst, string lpszName, uint uType, int cxDesired, int cyDesired, uint fuLoad);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr SendMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    private const uint IMAGE_ICON = 1;
+    private const uint LR_LOADFROMFILE = 0x10;
+    private const uint LR_DEFAULTSIZE = 0x40;
+    private const uint WM_SETICON = 0x0080;
+
+    /// <summary>给原生串流窗口设置标题栏/任务栏图标（Win32 模式下 AppWindow.SetIcon 不管用）。</summary>
+    private void ApplyStreamWindowIcon()
+    {
+        try
+        {
+            if (_video is null || !_useWin32Stream)
+            {
+                return;
+            }
+
+            var hwnd = _video.StreamWindowHandle;
+            if (hwnd == IntPtr.Zero)
+            {
+                ChildDiag("ApplyStreamWindowIcon: hwnd=0");
+                return;
+            }
+
+            var icoPath = System.IO.Path.Combine(AppContext.BaseDirectory, "app.ico");
+            if (!System.IO.File.Exists(icoPath))
+            {
+                ChildDiag($"ApplyStreamWindowIcon: missing {icoPath}");
+                return;
+            }
+
+            var big = LoadImageW(IntPtr.Zero, icoPath, IMAGE_ICON, 32, 32, LR_LOADFROMFILE);
+            var small = LoadImageW(IntPtr.Zero, icoPath, IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
+            if (big != IntPtr.Zero)
+            {
+                SendMessageW(hwnd, WM_SETICON, (IntPtr)1, big);   // ICON_BIG
+            }
+            if (small != IntPtr.Zero)
+            {
+                SendMessageW(hwnd, WM_SETICON, (IntPtr)0, small); // ICON_SMALL
+            }
+
+            ChildDiag($"ApplyStreamWindowIcon: hwnd=0x{hwnd.ToInt64():X} big={(big != IntPtr.Zero)} small={(small != IntPtr.Zero)}");
+        }
+        catch (Exception ex)
+        {
+            ChildDiag($"ApplyStreamWindowIcon failed: {ex.Message}");
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     private static extern IntPtr FindWindowExW(IntPtr hWndParent, IntPtr hWndChildAfter, string? lpszClass, string? lpszWindow);
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -2434,18 +2489,34 @@ public sealed partial class StreamWindow : Window
         ReconnectRing.IsActive = true;
         ReconnectOverlay.Visibility = Visibility.Visible;
 
-        // 视频子窗口会盖住遮罩，先藏起来；恢复时再显示
-        SetChildVideoVisible(false);
+        ChildDiag($"overlay show: {text} / {subText} vis={ReconnectOverlay.Visibility} win32={_useWin32Stream}");
 
-        ChildDiag($"overlay show: {text} / {subText} vis={ReconnectOverlay.Visibility} childVideo={_useChildVideo}");
+        if (_useWin32Stream)
+        {
+            // 纯 Win32 串流窗口：WinUI 窗口已隐藏，遮罩不可能显示，直接用原生状态文字
+            _video?.SetWindowStatus(subText.Length > 0 ? $"{text}\n{subText}" : text);
+            return;
+        }
+
+        // XAML 模式：视频子窗口会盖住遮罩，先藏起来
+        SetChildVideoVisible(false);
     }
 
     private void HideReconnectOverlay()
     {
         ReconnectOverlay.Visibility = Visibility.Collapsed;
         ReconnectRing.IsActive = false;
-        SetChildVideoVisible(true);
-        ChildDiag("overlay hide: child video shown again");
+
+        if (_useWin32Stream)
+        {
+            _video?.SetWindowStatus(string.Empty);
+        }
+        else
+        {
+            SetChildVideoVisible(true);
+        }
+
+        ChildDiag("overlay hide: cleared");
     }
 
     /// <summary>渲染泵心跳：UI 线程 3 秒没跑过 RenderTick 就记一行日志（区分"解码卡"和"UI 线程被卡"）。</summary>
