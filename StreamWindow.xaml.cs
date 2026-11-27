@@ -765,7 +765,7 @@ public sealed partial class StreamWindow : Window
             var baseDir = AppContext.BaseDirectory;
             var ok = NativeTls.TryGet(
                 _host, 47984,
-                $"/bitrate?bitrate={kbps}&clientname=MoonlightWinUI",
+                $"/bitrate?bitrate={kbps}&clientname={Uri.EscapeDataString(Environment.MachineName)}",
                 System.IO.Path.Combine(baseDir, "creds", "client.crt"),
                 System.IO.Path.Combine(baseDir, "creds", "client.key"),
                 out var body, out var error);

@@ -276,7 +276,7 @@ internal static class HostApi
             var uniqueId = File.Exists(uidPath) ? File.ReadAllText(uidPath).Trim() : "5325b8a3fdd68731";
             var query = $"uniqueid={Uri.EscapeDataString(uniqueId)}&uuid={Uri.EscapeDataString(uniqueId)}";
 
-            return NativeTls.TryGet(host, httpsPort, "/cancel?" + query + "&clientname=MoonlightWinUI",
+            return NativeTls.TryGet(host, httpsPort, "/cancel?" + query + "&clientname=" + Uri.EscapeDataString(Environment.MachineName),
                 certPath, keyPath, out _, out _);
         }
         catch
