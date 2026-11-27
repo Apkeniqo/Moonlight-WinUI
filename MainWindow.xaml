@@ -176,10 +176,11 @@
 
                 <!-- ================= 设置页 ================= -->
                 <ScrollViewer x:Name="SettingsHost" Visibility="Collapsed"
-                              PointerWheelChanged="SettingsHost_PointerWheelChanged"
-                              VerticalScrollBarVisibility="Auto"
+                              VerticalScrollBarVisibility="Hidden"
+                              VerticalScrollMode="Disabled"
                               HorizontalScrollBarVisibility="Disabled"
-                              HorizontalScrollMode="Disabled">
+                              HorizontalScrollMode="Disabled"
+                              PointerWheelChanged="SettingsHost_PointerWheelChanged">
 
                     <ScrollViewer.Transitions>
                         <TransitionCollection>

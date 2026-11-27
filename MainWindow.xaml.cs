@@ -124,6 +124,8 @@ public sealed partial class MainWindow : Window
         // 串流中关闭主窗口 = 退出串流，先确认一下
         AppWindow.Closing += MainWindow_Closing;
 
+        InitSettingsSmoothScroll();
+
         // AppWindow.Resize 收的是物理像素；按工作区留边，别超过屏幕
         RootGrid.Loaded += (_, _) =>
         {
@@ -2006,10 +2008,20 @@ public sealed partial class MainWindow : Window
     /// <summary>设置页开关控制的日志总开关（主窗口与串流窗口共享）。</summary>
     internal static bool LoggingEnabled { get; set; } = true;
 
-    /// <summary>
-    /// 设置页滚轮：WinUI 3 的 ScrollViewer 对鼠标滚轮是"按行跳"，观感一顿一顿；
-    /// 这里接管滚轮，用 ChangeView 的平滑动画滚动固定距离，连贯很多。
-    /// </summary>
+    // ---------------- 设置页平滑滚动（Composition 位移，不再按行跳） ----------------
+    private double _settingsTargetOffset;
+    private double _settingsCurrentOffset;
+    private DispatcherTimer? _settingsScrollTimer;
+
+    private void InitSettingsSmoothScroll()
+    {
+        ElementCompositionPreview.SetIsTranslationEnabled(SettingsPage, true);
+
+        _settingsScrollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
+        _settingsScrollTimer.Tick += (_, _) => StepSettingsScroll();
+        _settingsScrollTimer.Start();
+    }
+
     private void SettingsHost_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
         var delta = e.GetCurrentPoint(SettingsHost).Properties.MouseWheelDelta;
@@ -2018,13 +2030,44 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        LogDiag($"settings wheel: delta={delta} offset={SettingsHost.VerticalOffset:F0}");
-
-        var step = 110.0 * (delta / 120.0);
-        var target = Math.Clamp(SettingsHost.VerticalOffset - step, 0, SettingsHost.ScrollableHeight);
-
-        SettingsHost.ChangeView(null, target, null, disableAnimation: false);
+        var max = Math.Max(0, SettingsPage.ActualHeight - SettingsHost.ActualHeight);
+        // 每格滚 120px 左右，连续插值到目标位置
+        _settingsTargetOffset = Math.Clamp(_settingsTargetOffset - delta, 0, max);
         e.Handled = true;
+    }
+
+    private void StepSettingsScroll()
+    {
+        if (SettingsHost.Visibility != Visibility.Visible)
+        {
+            return;
+        }
+
+        var max = Math.Max(0, SettingsPage.ActualHeight - SettingsHost.ActualHeight);
+        if (_settingsTargetOffset > max)
+        {
+            _settingsTargetOffset = max;
+        }
+
+        var diff = _settingsTargetOffset - _settingsCurrentOffset;
+        if (Math.Abs(diff) < 0.5)
+        {
+            _settingsCurrentOffset = _settingsTargetOffset;
+        }
+        else
+        {
+            // ease-out：越接近目标越慢，滚起来连贯
+            _settingsCurrentOffset += diff * 0.22;
+        }
+
+        try
+        {
+            var visual = ElementCompositionPreview.GetElementVisual(SettingsPage);
+            visual.Properties.InsertVector3("Translation", new Vector3(0f, (float)-_settingsCurrentOffset, 0f));
+        }
+        catch
+        {
+        }
     }
 
     private void SwitchPage(FrameworkElement? outgoing, FrameworkElement incoming)
