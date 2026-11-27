@@ -2006,6 +2006,25 @@ public sealed partial class MainWindow : Window
     /// <summary>设置页开关控制的日志总开关（主窗口与串流窗口共享）。</summary>
     internal static bool LoggingEnabled { get; set; } = true;
 
+    /// <summary>
+    /// 设置页滚轮：WinUI 3 的 ScrollViewer 对鼠标滚轮是"按行跳"，观感一顿一顿；
+    /// 这里接管滚轮，用 ChangeView 的平滑动画滚动固定距离，连贯很多。
+    /// </summary>
+    private void SettingsHost_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        var delta = e.GetCurrentPoint(SettingsHost).Properties.MouseWheelDelta;
+        if (delta == 0)
+        {
+            return;
+        }
+
+        var step = 110.0 * (delta / 120.0);
+        var target = Math.Clamp(SettingsHost.VerticalOffset - step, 0, SettingsHost.ScrollableHeight);
+
+        SettingsHost.ChangeView(null, target, null, disableAnimation: false);
+        e.Handled = true;
+    }
+
     private void SwitchPage(FrameworkElement? outgoing, FrameworkElement incoming)
     {
         // 出页立即隐藏：两页不会重叠；入场动画交给 XAML 的 EntranceThemeTransition

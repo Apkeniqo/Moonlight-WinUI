@@ -176,6 +176,7 @@
 
                 <!-- ================= 设置页 ================= -->
                 <ScrollViewer x:Name="SettingsHost" Visibility="Collapsed"
+                              PointerWheelChanged="SettingsHost_PointerWheelChanged"
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Disabled"
                               HorizontalScrollMode="Disabled">
