@@ -179,8 +179,7 @@
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Disabled"
                               HorizontalScrollMode="Disabled"
-                              IsScrollInertiaEnabled="False"
-                              IsVerticalScrollChainingEnabled="False">
+                              IsBringIntoViewOnFocusChange="False">
 
                     <ScrollViewer.Transitions>
                         <TransitionCollection>
@@ -370,8 +369,7 @@
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Disabled"
                               HorizontalScrollMode="Disabled"
-                              IsScrollInertiaEnabled="False"
-                              IsVerticalScrollChainingEnabled="False">
+                              IsBringIntoViewOnFocusChange="False">
 
                     <ScrollViewer.Transitions>
                         <TransitionCollection>
