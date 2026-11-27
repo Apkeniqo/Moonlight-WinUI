@@ -2068,7 +2068,11 @@ public sealed partial class MainWindow : Window
         }
 
         var max = Math.Max(0, SettingsPage.ActualHeight - SettingsHost.ActualHeight);
-        var glide = Math.Clamp(_wheelVelocity * 260.0, -420.0, 420.0);
+
+        // 惯性距离按速度算，但夹住速度和总距离：之前速度×260 能到上千像素，
+        // 停下后突然冲出去再减速，看着像"加速后急停"。
+        var speed = Math.Clamp(_wheelVelocity, -1.2, 1.2);   // px/ms
+        var glide = Math.Clamp(speed * 110.0, -150.0, 150.0);
         var target = Math.Clamp(_settingsTargetOffset + glide, 0, max);
 
         if (Math.Abs(target - _settingsTargetOffset) < 1.0)
@@ -2111,7 +2115,7 @@ public sealed partial class MainWindow : Window
 
             var distance = Math.Abs(to - from);
             anim.Duration = inertia
-                ? TimeSpan.FromMilliseconds(Math.Clamp(260 + distance * 0.9, 260, 520))
+                ? TimeSpan.FromMilliseconds(Math.Clamp(200 + distance * 1.6, 200, 420))
                 : TimeSpan.FromMilliseconds(Math.Clamp(170 + distance * 0.5, 170, 280));
 
             visual.StartAnimation("Translation", anim);
