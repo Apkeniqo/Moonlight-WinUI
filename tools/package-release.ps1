@@ -77,7 +77,7 @@ $stage = Join-Path $out 'custom-stage'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 Copy-Item (Join-Path $bin '*') -Destination $stage -Recurse -Force
-foreach ($n in @('*.log', 'settings.json', 'hosts.json', 'startup-error.txt', '*.pdb', 'test-*.mp4', 'test-*.h264')) {
+foreach ($n in @('*.log', 'settings.json', 'hosts.json', 'startup-error.txt', '*.pdb', 'test-*.mp4', 'test-*.h264', 'shot-*.png')) {
     Get-ChildItem -Path $stage -Filter $n -File -ErrorAction SilentlyContinue | Remove-Item -Force
 }
 
