@@ -2008,14 +2008,24 @@ public sealed partial class MainWindow : Window
     /// <summary>设置页开关控制的日志总开关（主窗口与串流窗口共享）。</summary>
     internal static bool LoggingEnabled { get; set; } = true;
 
-    // ---------------- 设置页平滑滚动（Composition 动画，由合成器驱动） ----------------
+    // ---------------- 设置页平滑滚动（Composition 动画 + 惯性） ----------------
     private double _settingsTargetOffset;
     private double _settingsAnimOffset;
-    private CompositionScopedBatch? _settingsBatch;
+    private long _lastWheelTick;
+    private double _wheelVelocity;          // px/ms，正值=向下滚（内容上移）
+    private DispatcherTimer? _wheelStopTimer;
 
     private void InitSettingsSmoothScroll()
     {
         ElementCompositionPreview.SetIsTranslationEnabled(SettingsPage, true);
+
+        // 滚轮停下 80ms 后按最后速度补一段惯性
+        _wheelStopTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
+        _wheelStopTimer.Tick += (_, _) =>
+        {
+            _wheelStopTimer?.Stop();
+            ApplyScrollInertia();
+        };
     }
 
     private void SettingsHost_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
@@ -2026,19 +2036,55 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        var now = Environment.TickCount64;
+        var dt = Math.Max(8.0, now - _lastWheelTick);
+        _lastWheelTick = now;
+
+        // 每格滚 delta*0.55（约 66px），并记录速度用于惯性
+        var step = delta * 0.55;
+        _wheelVelocity = -step / dt;          // 内容位移方向：向上滚时为负
+
         var max = Math.Max(0, SettingsPage.ActualHeight - SettingsHost.ActualHeight);
-        // 每格滚 delta*0.55（约 66px）：比一屏步进小，滚起来更细更柔
-        _settingsTargetOffset = Math.Clamp(_settingsTargetOffset - delta * 0.55, 0, max);
+        _settingsTargetOffset = Math.Clamp(_settingsTargetOffset - step, 0, max);
         e.Handled = true;
 
         StartSettingsScrollAnimation();
+
+        _wheelStopTimer?.Stop();
+        _wheelStopTimer?.Start();
+    }
+
+    /// <summary>滚轮停止后按最后速度继续滑动一小段，并逐渐减速（惯性）。</summary>
+    private void ApplyScrollInertia()
+    {
+        if (SettingsHost.Visibility != Visibility.Visible)
+        {
+            return;
+        }
+
+        if (Math.Abs(_wheelVelocity) < 0.25)
+        {
+            return;   // 滚得太慢，不需要惯性
+        }
+
+        var max = Math.Max(0, SettingsPage.ActualHeight - SettingsHost.ActualHeight);
+        var glide = Math.Clamp(_wheelVelocity * 260.0, -420.0, 420.0);
+        var target = Math.Clamp(_settingsTargetOffset + glide, 0, max);
+
+        if (Math.Abs(target - _settingsTargetOffset) < 1.0)
+        {
+            return;
+        }
+
+        _settingsTargetOffset = target;
+        StartSettingsScrollAnimation(inertia: true);
     }
 
     /// <summary>
     /// 用合成动画从当前位移过渡到目标位移：由合成线程驱动，60fps+，
     /// 不走 UI 线程定时器（那正是之前"刷新率低"的原因）。
     /// </summary>
-    private void StartSettingsScrollAnimation()
+    private void StartSettingsScrollAnimation(bool inertia = false)
     {
         try
         {
@@ -2064,7 +2110,9 @@ public sealed partial class MainWindow : Window
             anim.InsertKeyFrame(1f, new Vector3(0f, (float)-to, 0f), easing);
 
             var distance = Math.Abs(to - from);
-            anim.Duration = TimeSpan.FromMilliseconds(Math.Clamp(170 + distance * 0.5, 170, 280));
+            anim.Duration = inertia
+                ? TimeSpan.FromMilliseconds(Math.Clamp(260 + distance * 0.9, 260, 520))
+                : TimeSpan.FromMilliseconds(Math.Clamp(170 + distance * 0.5, 170, 280));
 
             visual.StartAnimation("Translation", anim);
         }
