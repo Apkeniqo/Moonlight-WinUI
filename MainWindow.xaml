@@ -178,7 +178,9 @@
                 <ScrollViewer x:Name="SettingsHost" Visibility="Collapsed"
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Disabled"
-                              HorizontalScrollMode="Disabled">
+                              HorizontalScrollMode="Disabled"
+                              IsScrollInertiaEnabled="False"
+                              IsVerticalScrollChainingEnabled="False">
 
                     <ScrollViewer.Transitions>
                         <TransitionCollection>
@@ -367,7 +369,9 @@
                 <ScrollViewer x:Name="AboutHost" Visibility="Collapsed"
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Disabled"
-                              HorizontalScrollMode="Disabled">
+                              HorizontalScrollMode="Disabled"
+                              IsScrollInertiaEnabled="False"
+                              IsVerticalScrollChainingEnabled="False">
 
                     <ScrollViewer.Transitions>
                         <TransitionCollection>
