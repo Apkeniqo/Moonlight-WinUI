@@ -869,9 +869,17 @@ static void LayoutStatusOverlay()
     RECT cr = {};
     GetClientRect(g_win, &cr);
 
+    const int w = cr.right - cr.left;
+    const int h = cr.bottom - cr.top;
+
+    // 窗口最小化/还没布局时客户区为 0：此时别把遮罩缩成 0 尺寸（否则看着就像"没有遮罩"）
+    if (w < 4 || h < 4)
+    {
+        return;
+    }
+
     // 子窗口坐标相对父客户区；HWND_TOP 遮罩压在视频子窗口之上
-    SetWindowPos(g_statusWin, HWND_TOP, 0, 0,
-                 cr.right - cr.left, cr.bottom - cr.top,
+    SetWindowPos(g_statusWin, HWND_TOP, 0, 0, w, h,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_statusWin, nullptr, TRUE);
 }
