@@ -593,6 +593,103 @@ void ToggleFullscreen(HWND hwnd)
 
 // ---------------- 窗口过程 ----------------
 
+// ---------------- 重连/状态遮罩（原生 layered 窗口，盖在视频之上） ----------------
+static HWND g_statusWin = nullptr;
+static std::wstring g_statusText;
+
+static void PaintStatus()
+{
+    if (!g_statusWin) { return; }
+
+    PAINTSTRUCT ps = {};
+    HDC dc = BeginPaint(g_statusWin, &ps);
+    RECT rc = {};
+    GetClientRect(g_statusWin, &rc);
+
+    HBRUSH bg = CreateSolidBrush(RGB(12, 14, 20));
+    FillRect(dc, &rc, bg);
+    DeleteObject(bg);
+
+    if (!g_statusText.empty())
+    {
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(235, 238, 245));
+        HFONT font = CreateFontW(-22, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HGDIOBJ old = SelectObject(dc, font);
+        DrawTextW(dc, g_statusText.c_str(), -1, &rc,
+                  DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+        SelectObject(dc, old);
+        DeleteObject(font);
+    }
+
+    EndPaint(g_statusWin, &ps);
+}
+
+static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_PAINT:
+        PaintStatus();
+        return 0;
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    default:
+        break;
+    }
+
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void EnsureStatusWindow()
+{
+    if (g_statusWin) { return; }
+
+    static bool classRegistered = false;
+    if (!classRegistered)
+    {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = StatusProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"MoonlightStatusOverlay";
+        RegisterClassExW(&wc);
+        classRegistered = true;
+    }
+
+    g_statusWin = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        L"MoonlightStatusOverlay", L"",
+        WS_POPUP,
+        0, 0, 100, 100, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+
+    if (g_statusWin)
+    {
+        // 整窗半透明：既能看清下面定格的画面，又能压暗它
+        SetLayeredWindowAttributes(g_statusWin, 0, 170, LWA_ALPHA);
+    }
+}
+
+static void LayoutStatusOverlay()
+{
+    if (!g_statusWin || !g_win) { return; }
+
+    RECT cr = {};
+    GetClientRect(g_win, &cr);
+    POINT pt = { 0, 0 };
+    ClientToScreen(g_win, &pt);
+
+    SetWindowPos(g_statusWin, HWND_TOP, pt.x, pt.y,
+                 cr.right - cr.left, cr.bottom - cr.top,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_statusWin, nullptr, TRUE);
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
@@ -739,6 +836,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (g_moveCallback) { g_moveCallback(); }   // 缩放时也让面板实时跟随
         PERF_Reposition();
         PositionMenuButton();
+        if (g_statusWin && IsWindowVisible(g_statusWin)) { LayoutStatusOverlay(); }
         return 0;
 
     case WM_TIMER:
@@ -1059,7 +1157,16 @@ extern "C" __declspec(dllexport) void* SUI_GetHwnd(void)
 
 extern "C" __declspec(dllexport) void SUI_SetStatus(const wchar_t* text)
 {
-    (void)text;
+    g_statusText = text ? text : L"";
+
+    if (g_statusText.empty())
+    {
+        if (g_statusWin) { ShowWindow(g_statusWin, SW_HIDE); }
+        return;
+    }
+
+    EnsureStatusWindow();
+    LayoutStatusOverlay();
 }
 
 extern "C" __declspec(dllexport) void SUI_SetVideoReady(int ready)

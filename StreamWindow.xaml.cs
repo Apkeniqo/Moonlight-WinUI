@@ -2493,29 +2493,11 @@ public sealed partial class StreamWindow : Window
 
         if (_useWin32Stream)
         {
-            // 纯 Win32 串流窗口模式下 WinUI 窗口是隐藏的（AppWindow.Hide），
-            // 遮罩看不到。重连期间把 WinUI 窗口重新显出来盖在画面上，恢复后收回。
-            try
-            {
-                // 把 WinUI 窗口摆到原生串流窗口的位置和大小，看起来就是一整块遮罩
-                var streamHwnd = _video?.StreamWindowHandle ?? IntPtr.Zero;
-                if (streamHwnd != IntPtr.Zero && GetWindowRect(streamHwnd, out var rect))
-                {
-                    AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(
-                        rect.Left, rect.Top,
-                        Math.Max(320, rect.Right - rect.Left),
-                        Math.Max(240, rect.Bottom - rect.Top)));
-                }
-
-                AppWindow.Show();
-                Activate();
-                ChildDiag("overlay show: WinUI window re-shown over native stream window");
-            }
-            catch (Exception ex)
-            {
-                ChildDiag($"overlay show: AppWindow.Show failed {ex.Message}");
-            }
-
+            // 纯 Win32 串流窗口：用原生 layered 遮罩窗口（SUI_SetStatus），
+            // WinUI 窗口保持隐藏，不会多出一个窗口
+            var nativeText = string.IsNullOrWhiteSpace(subText) ? text : text + "\n" + subText;
+            _video?.SetWindowStatus(nativeText);
+            ChildDiag($"overlay show(native): {nativeText}");
             return;
         }
 
@@ -2530,15 +2512,8 @@ public sealed partial class StreamWindow : Window
 
         if (_useWin32Stream)
         {
-            try
-            {
-                AppWindow.Hide();   // 收回 WinUI 窗口，回到纯 Win32 画面
-                ChildDiag("overlay hide: WinUI window hidden again");
-            }
-            catch (Exception ex)
-            {
-                ChildDiag($"overlay hide: AppWindow.Hide failed {ex.Message}");
-            }
+            _video?.SetWindowStatus(string.Empty);
+            ChildDiag("overlay hide(native)");
         }
         else
         {
