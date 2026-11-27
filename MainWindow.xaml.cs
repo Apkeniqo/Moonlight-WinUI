@@ -1615,27 +1615,29 @@ public sealed partial class MainWindow : Window
                 ipBox.IsEnabled = false;
                 portBox.IsEnabled = false;
 
-                // 换 IP 的话主机还是那一台：先拿 hostname 看本地列表里是不是已经有它，
-                // 有就直接把地址换成新的（不需要重新配对）。
-                // /serverinfo 的 PairStatus 不能当判据 —— 它是按 uniqueid 判的，
-                // uid 与主机记录的 uuid 不一致时会返回 0，但证书其实一直被接受。
-                status.Text = "正在检查这台电脑是否添加过…";
-                var knownName = await HostApi.GetHostnameAsync(host, port);
-                var alreadyKnown =
-                    (!string.IsNullOrWhiteSpace(knownName) &&
-                     _hosts.Any(h => string.Equals(h.Name, knownName, StringComparison.OrdinalIgnoreCase))) ||
-                    _hosts.Any(h => string.Equals(h.Address, host, StringComparison.OrdinalIgnoreCase)) ||
-                    await HostApi.IsPairedAsync(host, port);
+                // 只有主机真的接受我们的客户端证书，才算"已配对"。
+                // 不能只看本地列表里有没有这台电脑：主机端取消配对后记录仍在，
+                // 那样会一直判定"已添加过"而跳过配对，导致再也连不上（死循环）。
+                status.Text = "正在检查配对状态…";
+                var alreadyPaired = await HostApi.IsPairedAsync(host, port);
 
-                if (alreadyKnown)
+                if (alreadyPaired)
                 {
-                    status.Text = $"这台电脑已经在列表里，直接把地址换成 {host}（不需要重新配对）";
+                    status.Text = "这台电脑已经配过对，直接更新地址即可。";
                     succeeded = true;
                 }
                 else
                 {
+                    var knownName = await HostApi.GetHostnameAsync(host, port);
+                    var inList =
+                        (!string.IsNullOrWhiteSpace(knownName) &&
+                         _hosts.Any(h => string.Equals(h.Name, knownName, StringComparison.OrdinalIgnoreCase))) ||
+                        _hosts.Any(h => string.Equals(h.Address, host, StringComparison.OrdinalIgnoreCase));
+
                     var pin = RandomNumberGenerator.GetInt32(0, 10000).ToString("D4");
-                    status.Text = $"PIN {pin} —— 请在 https://{host}:{port + 1} 的 PIN 页输入并确认…";
+                    status.Text = inList
+                        ? $"这台电脑在列表里但未配对（可能主机端取消过配对）。PIN {pin} —— 请在 https://{host}:{port + 1} 的 PIN 页输入并确认…"
+                        : $"PIN {pin} —— 请在 https://{host}:{port + 1} 的 PIN 页输入并确认…";
 
                     var (success, message) = await RunPairingAsync(host, pin, port);
                     status.Text = success ? $"配对成功：{host}" : $"配对失败：{message}";
