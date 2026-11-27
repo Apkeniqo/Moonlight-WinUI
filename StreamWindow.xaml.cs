@@ -1410,7 +1410,7 @@ public sealed partial class StreamWindow : Window
             if (_wasConnected && _reconnectAttempts > 0)
             {
                 ChildDiag("reconnect: 已恢复连接");
-                StreamText.Text = "已重新连接";
+
                 ShowReconnectOverlay("已重新连接", "画面即将恢复");
                 HideStatus();
                 ReconnectRing.IsActive = false;
@@ -1457,7 +1457,7 @@ public sealed partial class StreamWindow : Window
                 return;
             }
 
-            ShowStatus($"连接中断，正在重连（{_reconnectAttempts}/{MaxReconnectAttempts}）…");
+            // 只用整屏遮罩提示，别再叠一个 StatusOverlay 小卡片
             ShowReconnectOverlay(
                 $"连接中断，正在重新连接…（{_reconnectAttempts}/{MaxReconnectAttempts}）",
                 $"正在尝试重新连接 {_host}");
