@@ -163,6 +163,8 @@ internal sealed class InstallForm : Form
     private readonly RoundButton _closeButton;
     private readonly ThinProgressBar _progress;
     private readonly Label _status;
+    private readonly CheckBox _startMenuCheck;
+    private readonly CheckBox _desktopCheck;
     private string? _installedDir;
 
     private bool _dragging;
@@ -308,9 +310,30 @@ internal sealed class InstallForm : Form
         _headline.MouseMove += TitleMouseMove;
         _headline.MouseUp += (_, _) => _dragging = false;
 
+        _startMenuCheck = new CheckBox
+        {
+            Text = "创建开始菜单快捷方式",
+            Location = new Point(40, 268),
+            AutoSize = true,
+            Checked = true,
+            ForeColor = TextMain,
+            BackColor = Color.Transparent,
+        };
+
+        _desktopCheck = new CheckBox
+        {
+            Text = "创建桌面快捷方式",
+            Location = new Point(40, 296),
+            AutoSize = true,
+            Checked = true,
+            ForeColor = TextMain,
+            BackColor = Color.Transparent,
+        };
+
         right.Controls.AddRange(new Control[]
         {
             _headline, pathLabel, pathBg, _browseButton,
+            _startMenuCheck, _desktopCheck,
             _progress, _status, _cancelButton, _installButton,
         });
 
@@ -510,8 +533,15 @@ internal sealed class InstallForm : Form
             _status.Text = "正在创建快捷方式…";
             _progress.Value = 95;
             await Task.Yield();
-            CreateShortcut(dir, Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms));
-            CreateShortcut(dir, Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory));
+            if (_startMenuCheck.Checked)
+            {
+                CreateShortcut(dir, Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms));
+            }
+
+            if (_desktopCheck.Checked)
+            {
+                CreateShortcut(dir, Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory));
+            }
 
             _status.Text = "正在写入卸载信息…";
             _progress.Value = 98;
