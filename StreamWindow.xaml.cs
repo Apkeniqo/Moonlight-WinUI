@@ -2067,6 +2067,7 @@ public sealed partial class StreamWindow : Window
             _firstFrameShown = true;
             StartConnectionWatch();   // 首帧之后盯着连接状态，断了自动重连
             _video.SetWindowVideoReady(true);
+            _video.SetWindowStatus(string.Empty);   // 首帧到了，把「正在建立视频会话…」遮罩收掉
             _connectTimeoutTimer?.Stop();
         }
 

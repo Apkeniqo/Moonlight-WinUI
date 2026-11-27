@@ -618,8 +618,19 @@ static void PaintStatus()
                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                  CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
         HGDIOBJ old = SelectObject(dc, font);
-        DrawTextW(dc, g_statusText.c_str(), -1, &rc,
-                  DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+
+        // 多行文本时 DT_VCENTER 不生效：先量出文字高度，再手动垂直居中
+        RECT measure = rc;
+        DrawTextW(dc, g_statusText.c_str(), -1, &measure,
+                  DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
+
+        const int textH = measure.bottom - measure.top;
+        RECT box = rc;
+        box.top = (rc.bottom - textH) / 2;
+        box.bottom = box.top + textH;
+
+        DrawTextW(dc, g_statusText.c_str(), -1, &box, DT_CENTER | DT_WORDBREAK);
+
         SelectObject(dc, old);
         DeleteObject(font);
     }
