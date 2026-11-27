@@ -1183,6 +1183,8 @@ public sealed partial class MainWindow : Window
         OverlayPositionBox.SelectedIndex = Math.Clamp(_settings.OverlayPosition, 0, 5);
         KeepAwakeSwitch.IsOn = _settings.KeepAwake;
         QuitAfterSwitch.IsOn = _settings.QuitAfterStream;
+        EnableLoggingSwitch.IsOn = _settings.EnableLogging;
+        LoggingEnabled = _settings.EnableLogging;
         SettingsPathText.Text = "配置文件：" + StreamSettings.FilePath;
         UpdateBitrateText();
 
@@ -1453,6 +1455,18 @@ public sealed partial class MainWindow : Window
 
         _settings.QuitAfterStream = QuitAfterSwitch.IsOn;
         PersistSettings(QuitAfterSwitch.IsOn ? "串流结束后退出应用：开" : "串流结束后退出应用：关");
+    }
+
+    private void EnableLoggingSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (!_settingsReady)
+        {
+            return;
+        }
+
+        _settings.EnableLogging = EnableLoggingSwitch.IsOn;
+        LoggingEnabled = EnableLoggingSwitch.IsOn;
+        PersistSettings(EnableLoggingSwitch.IsOn ? "诊断日志：开" : "诊断日志：关");
     }
 
     private void UpdateBitrateText()
@@ -1946,6 +1960,11 @@ public sealed partial class MainWindow : Window
     /// <summary>诊断日志：写到 %LOCALAPPDATA%\MoonlightForPC\app.log（安装目录可能不可写）。</summary>
     private static void LogDiag(string message)
     {
+        if (!LoggingEnabled)
+        {
+            return;
+        }
+
         try
         {
             var dir = System.IO.Path.Combine(
@@ -1958,6 +1977,9 @@ public sealed partial class MainWindow : Window
         }
         catch { }
     }
+
+    /// <summary>设置页开关控制的日志总开关（主窗口与串流窗口共享）。</summary>
+    internal static bool LoggingEnabled { get; set; } = true;
 
     private void SwitchPage(FrameworkElement? outgoing, FrameworkElement incoming)
     {

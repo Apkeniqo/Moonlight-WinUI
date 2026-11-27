@@ -344,6 +344,13 @@
                                   OnContent="开" OffContent="关"
                                   Toggled="QuitAfterSwitch_Toggled" />
 
+                    <ToggleSwitch x:Name="EnableLoggingSwitch" Header="记录诊断日志"
+                                  OnContent="开" OffContent="关"
+                                  Toggled="EnableLoggingSwitch_Toggled" />
+                    <TextBlock Opacity="0.55" FontSize="12" TextWrapping="Wrap"
+                               Margin="0,-8,0,0"
+                               Text="关闭后不再写入 app.log、childdiag.log 和原生层日志，遇到问题排查时建议打开。" />
+
                     <StackPanel Orientation="Horizontal" Spacing="8">
                         <Button Content="恢复默认" Click="ResetSettings_Click" />
                         <TextBlock x:Name="SettingsStatusText" VerticalAlignment="Center"

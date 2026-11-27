@@ -98,8 +98,20 @@ LONG_PTR g_prevStyle = 0;
 // ---------------- 诊断 ----------------
 
 // 记到 exe 目录的 decoder.log，用来判断"闪退"到底发生在点菜单之前还是之后
+static bool g_loggingEnabled = true;
+
+extern "C" __declspec(dllexport) void SUI_SetLoggingEnabled(int enabled)
+{
+    g_loggingEnabled = (enabled != 0);
+}
+
 void Diag(const char* fmt, ...)
 {
+    if (!g_loggingEnabled)
+    {
+        return;
+    }
+
     static char path[MAX_PATH] = {};
     if (path[0] == 0)
     {
