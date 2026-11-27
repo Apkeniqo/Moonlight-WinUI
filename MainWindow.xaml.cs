@@ -2019,8 +2019,8 @@ public sealed partial class MainWindow : Window
     {
         ElementCompositionPreview.SetIsTranslationEnabled(SettingsPage, true);
 
-        // 滚轮停下 80ms 后按最后速度补一段惯性
-        _wheelStopTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
+        // 滚轮停下 45ms 后按最后速度补一段惯性（太短会误触发、太长会先顿一下）
+        _wheelStopTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
         _wheelStopTimer.Tick += (_, _) =>
         {
             _wheelStopTimer?.Stop();
