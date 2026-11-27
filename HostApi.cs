@@ -357,7 +357,8 @@ internal static class HostApi
                     app.Element("AppTitle")?.Value ?? "(未命名)",
                     int.TryParse(app.Element("IsHdrSupported")?.Value, out var hdr) && hdr != 0))
                 .Where(app => app.Id > 0)
-                .OrderBy(app => app.Title, StringComparer.OrdinalIgnoreCase)
+                // 保持主机返回的顺序：Sunshine 里应用可以拖拽排序，
+                // 客户端再按名称排会和主机面板不一致
                 .ToList();
 
             // 主机当前在跑哪个应用：/serverinfo 里的 currentgame（空闲时是 0）。
