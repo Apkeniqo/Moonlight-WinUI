@@ -2057,13 +2057,13 @@ public sealed partial class MainWindow : Window
                 new Vector2(0.1f, 0.9f),
                 new Vector2(0.2f, 1f));
 
+            // 只给终点关键帧：起点自动取"当前实际位置"，
+            // 连续滚轮时动画被打断也能从半路平滑续上，不会跳
             var anim = compositor.CreateVector3KeyFrameAnimation();
-            anim.InsertKeyFrame(0f, new Vector3(0f, (float)-from, 0f));
             anim.InsertKeyFrame(1f, new Vector3(0f, (float)-to, 0f), easing);
 
-            // 距离越远时长越长一点，手感更自然（160~260ms）
             var distance = Math.Abs(to - from);
-            anim.Duration = TimeSpan.FromMilliseconds(Math.Clamp(140 + distance * 0.5, 140, 260));
+            anim.Duration = TimeSpan.FromMilliseconds(Math.Clamp(90 + distance * 0.4, 90, 180));
 
             visual.StartAnimation("Translation", anim);
         }
