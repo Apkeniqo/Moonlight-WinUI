@@ -1817,9 +1817,13 @@ public sealed partial class StreamWindow : Window
     {
         try
         {
+            var dir = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "MoonlightForPC");
+            System.IO.Directory.CreateDirectory(dir);
             System.IO.File.AppendAllText(
-                System.IO.Path.Combine(AppContext.BaseDirectory, "childdiag.log"),
-                $"{DateTime.Now:HH:mm:ss.fff} {text}\n");
+                System.IO.Path.Combine(dir, "childdiag.log"),
+                $"{DateTime.Now:HH:mm:ss.fff} {text}{Environment.NewLine}");
         }
         catch
         {
@@ -2400,9 +2404,11 @@ public sealed partial class StreamWindow : Window
         try
         {
             var shown = 0;
+            // 视频窗口是主窗口的子窗口，必须先拿到主窗口句柄再往下找
+            var mainHwnd = Win32Interop.GetWindowFromWindowId(AppWindow.Id);
             foreach (var cls in new[] { "MoonlightChildVideoWin32", "MoonlightChildVideo" })
             {
-                var hwnd = FindWindowExW(IntPtr.Zero, IntPtr.Zero, cls, null);
+                var hwnd = FindWindowExW(mainHwnd, IntPtr.Zero, cls, null);
                 if (hwnd == IntPtr.Zero)
                 {
                     continue;
@@ -2412,7 +2418,7 @@ public sealed partial class StreamWindow : Window
                 shown++;
             }
 
-            ChildDiag($"SetChildVideoVisible({visible}): matched={shown}");
+            ChildDiag($"SetChildVideoVisible({visible}): main=0x{mainHwnd.ToInt64():X} matched={shown}");
         }
         catch (Exception ex)
         {
