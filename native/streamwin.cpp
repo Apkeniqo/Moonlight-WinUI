@@ -702,9 +702,15 @@ static void PaintStatus()
     if (!g_statusWin) { return; }
 
     PAINTSTRUCT ps = {};
-    HDC dc = BeginPaint(g_statusWin, &ps);
+    HDC target = BeginPaint(g_statusWin, &ps);
+
     RECT rc = {};
     GetClientRect(g_statusWin, &rc);
+
+    // 双缓冲：全部画到内存 DC，最后一次性 BitBlt，避免闪烁
+    HDC dc = CreateCompatibleDC(target);
+    HBITMAP bufBmp = CreateCompatibleBitmap(target, rc.right, rc.bottom);
+    HGDIOBJ oldBuf = SelectObject(dc, bufBmp);
 
     HBRUSH bg = CreateSolidBrush(RGB(12, 14, 20));
     FillRect(dc, &rc, bg);
@@ -743,8 +749,8 @@ static void PaintStatus()
             HGDIOBJ oldBoot = SelectObject(dc, g_bootFont);
             SetTextColor(dc, RGB(235, 238, 245));
 
-            // 119 帧；每拍前进 2 帧，约 1 秒一圈
-            const int frame = (g_spinTick / 2) % 119;
+            // 119 帧；每拍前进 4 帧，约 1 秒一圈
+            const int frame = (g_spinTick * 4) % 119;
             WCHAR glyph[2] = { (WCHAR)(0xE100 + frame), 0 };
 
             RECT gr = { cx - ringR * 2, cy - ringR * 2, cx + ringR * 2, cy + ringR * 2 };
@@ -766,6 +772,12 @@ static void PaintStatus()
         SelectObject(dc, oldFont);
         DeleteObject(font);
     }
+
+    // 一次性提交内存缓冲
+    BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldBuf);
+    DeleteObject(bufBmp);
+    DeleteDC(dc);
 
     EndPaint(g_statusWin, &ps);
 }
@@ -1317,16 +1329,10 @@ extern "C" __declspec(dllexport) void SUI_SetStatus(const wchar_t* text)
 {
     const std::wstring next = text ? text : L"";
 
-    // 文字没变就不重排（C# 会每 200ms 轮询一次阶段）
-    if (next == g_statusText && g_statusWin != nullptr)
+    // 空串 = 收起遮罩：必须无条件执行，不能被下面"文字没变"的短路吞掉
+    if (next.empty())
     {
-        return;
-    }
-
-    g_statusText = next;
-
-    if (g_statusText.empty())
-    {
+        g_statusText.clear();
         if (g_statusWin)
         {
             KillTimer(g_statusWin, kStatusSpinTimerId);
@@ -1334,6 +1340,14 @@ extern "C" __declspec(dllexport) void SUI_SetStatus(const wchar_t* text)
         }
         return;
     }
+
+    // 文字没变就不重排（C# 会每 200ms 轮询一次阶段）
+    if (next == g_statusText && g_statusWin != nullptr && IsWindowVisible(g_statusWin))
+    {
+        return;
+    }
+
+    g_statusText = next;
 
     EnsureStatusWindow();
     LayoutStatusOverlay();
