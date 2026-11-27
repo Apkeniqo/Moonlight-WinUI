@@ -82,10 +82,12 @@ public sealed partial class StreamWindow : Window
         try
         {
             var icoPath = System.IO.Path.Combine(AppContext.BaseDirectory, "app.ico");
-            if (System.IO.File.Exists(icoPath))
+            var icoExists = System.IO.File.Exists(icoPath);
+            if (icoExists)
             {
                 AppWindow.SetIcon(icoPath);
             }
+            ChildDiag($"SetIcon: exists={icoExists} path={icoPath}");
         }
         catch (Exception ex)
         {
@@ -95,10 +97,12 @@ public sealed partial class StreamWindow : Window
         try
         {
             var pngPath = System.IO.Path.Combine(AppContext.BaseDirectory, "app.png");
-            if (System.IO.File.Exists(pngPath))
+            var pngExists = System.IO.File.Exists(pngPath);
+            if (pngExists)
             {
                 TitleIcon.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(pngPath));
             }
+            ChildDiag($"TitleIcon: exists={pngExists} srcNull={TitleIcon.Source is null} path={pngPath}");
         }
         catch (Exception ex)
         {
@@ -2373,6 +2377,49 @@ public sealed partial class StreamWindow : Window
         ConnectRing.IsActive = false;
     }
 
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern IntPtr FindWindowExW(IntPtr hWndParent, IntPtr hWndChildAfter, string? lpszClass, string? lpszWindow);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    private const int SW_HIDE = 0;
+    private const int SW_SHOW = 5;
+
+    /// <summary>
+    /// 视频在独立的 Win32 子窗口里渲染，会盖住 XAML 叠加层。
+    /// 需要显示遮罩/菜单时先把子窗口藏起来。
+    /// </summary>
+    private void SetChildVideoVisible(bool visible)
+    {
+        if (!_useChildVideo)
+        {
+            return;
+        }
+
+        try
+        {
+            var shown = 0;
+            foreach (var cls in new[] { "MoonlightChildVideoWin32", "MoonlightChildVideo" })
+            {
+                var hwnd = FindWindowExW(IntPtr.Zero, IntPtr.Zero, cls, null);
+                if (hwnd == IntPtr.Zero)
+                {
+                    continue;
+                }
+
+                ShowWindow(hwnd, visible ? SW_SHOW : SW_HIDE);
+                shown++;
+            }
+
+            ChildDiag($"SetChildVideoVisible({visible}): matched={shown}");
+        }
+        catch (Exception ex)
+        {
+            ChildDiag($"SetChildVideoVisible failed: {ex.Message}");
+        }
+    }
+
     /// <summary>断线重连：整屏遮罩 + 中央显示进度。</summary>
     private void ShowReconnectOverlay(string text, string subText)
     {
@@ -2380,12 +2427,19 @@ public sealed partial class StreamWindow : Window
         ReconnectSubText.Text = subText;
         ReconnectRing.IsActive = true;
         ReconnectOverlay.Visibility = Visibility.Visible;
+
+        // 视频子窗口会盖住遮罩，先藏起来；恢复时再显示
+        SetChildVideoVisible(false);
+
+        ChildDiag($"overlay show: {text} / {subText} vis={ReconnectOverlay.Visibility} childVideo={_useChildVideo}");
     }
 
     private void HideReconnectOverlay()
     {
         ReconnectOverlay.Visibility = Visibility.Collapsed;
         ReconnectRing.IsActive = false;
+        SetChildVideoVisible(true);
+        ChildDiag("overlay hide: child video shown again");
     }
 
     /// <summary>渲染泵心跳：UI 线程 3 秒没跑过 RenderTick 就记一行日志（区分"解码卡"和"UI 线程被卡"）。</summary>
