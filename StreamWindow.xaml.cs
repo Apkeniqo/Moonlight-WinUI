@@ -1416,7 +1416,21 @@ public sealed partial class StreamWindow : Window
             }
 
             ShowStatus($"连接中断，正在重连（{_reconnectAttempts}/{MaxReconnectAttempts}）…");
-            _video.StopStream();
+
+            // 主机重启/断网时 StopStream 会等 TCP 超时，放后台线程，别卡住 UI
+            var videoForStop = _video;
+            if (videoForStop is not null)
+            {
+                try
+                {
+                    await System.Threading.Tasks.Task.Run(() => videoForStop.StopStream());
+                }
+                catch (Exception ex)
+                {
+                    ChildDiag($"reconnect: StopStream 异常 {ex.Message}");
+                }
+            }
+
             await System.Threading.Tasks.Task.Delay(1200);
 
             if (_closed || _video is null)
@@ -1424,9 +1438,17 @@ public sealed partial class StreamWindow : Window
                 return;
             }
 
-            var rc = _video.StartStream(
-                _host, _settings.Width, _settings.Height, _settings.Fps, _settings.BitrateKbps,
-                _appId, _settings.Codec);
+            // 同理：StartStream 会等主机握手，主机重启期间可能卡很久
+            var videoForStart = _video;
+            if (videoForStart is null)
+            {
+                return;
+            }
+
+            var settings = _settings;
+            var rc = await System.Threading.Tasks.Task.Run(() => videoForStart.StartStream(
+                _host, settings.Width, settings.Height, settings.Fps, settings.BitrateKbps,
+                _appId, settings.Codec));
 
             ChildDiag($"reconnect: StartStream rc={rc}");
 
