@@ -44,6 +44,7 @@ public sealed class AppEntry : INotifyPropertyChanged
             _cardWidth = value;
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CardWidth)));
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(SlotWidth)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(TitleMargin)));
         }
     }
 
@@ -64,6 +65,12 @@ public sealed class AppEntry : INotifyPropertyChanged
 
     /// <summary>卡片模板高度 = 封面 × 悬停倍数 + 标题区。</summary>
     public double SlotHeight => _cardHeight * FluentCard.HoverScale + CardCaptionHeight;
+
+    /// <summary>
+    /// 标题左边距：封面在槽位里水平居中，左右各留 cardW×(HoverScale−1)/2；
+    /// 标题文字补上这段，非悬停时就与封面左边缘对齐（以前文字贴槽位左边，比封面偏左）。
+    /// </summary>
+    public Thickness TitleMargin => new(_cardWidth * (FluentCard.HoverScale - 1) / 2, 0, 0, 0);
 
     /// <summary>封面下方标题区高度：标题行 26 + Spacing 2 + Padding 2。</summary>
     public const double CardCaptionHeight = 30;
