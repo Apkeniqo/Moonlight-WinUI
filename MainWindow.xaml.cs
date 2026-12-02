@@ -2528,12 +2528,17 @@ public sealed partial class MainWindow : Window
 
     private void UpdateAppCardSize()
     {
-        var available = HostPage.ActualHeight;
+        // 必须用「列表可视区」的高度，不是整个 HostPage：
+        // HostPage 还含标题行、状态行和 RowSpacing，用它算会让卡片偏大 → 第二行标题被裁。
+        var available = AppScroll.ActualHeight;
         if (available < 200)
         {
-            // 在设置页里切「应用卡片行数」时 HostPage 是隐藏的（高度 0），
-            // 这里直接 return 就导致卡片尺寸永远不更新 —— 看起来就是"行数切换没生效"。
-            // 用窗口内容区高度兜底，保证任何时候都能算出尺寸。
+            // 切「应用卡片行数」时 HostPage 是隐藏的（高度 0），用页面高度兜底
+            available = HostPage.ActualHeight;
+        }
+
+        if (available < 200)
+        {
             available = RootGrid.ActualHeight;
             if (available < 200)
             {
@@ -2551,10 +2556,10 @@ public sealed partial class MainWindow : Window
             rowsPanel.Spacing = rows == 1 ? 24 : 8;   // 行距压紧（原来双行 20 看着太空）
         }
         // 面板行高 = 卡片实测高度 = 封面 + 标题区(46)，行距 = Spacing(8)。
-        // 两行总高 = rows*(h+46) + (rows-1)*8，这里反推封面高度 h，让两行刚好用满页面高度。
+        // 两行总高 = rows*(h+46) + (rows-1)*8 ≤ 列表可视高度，这里反推封面高度 h。
         // 注意不能除 1.05：HorizontalGridPanel 取的是子元素实测高度，没有放大系数。
         var height = Math.Clamp(
-            (available * 0.92 - (rows - 1) * 8) / rows - AppEntry.CardCaptionHeight,
+            (available * 0.98 - (rows - 1) * 8) / rows - AppEntry.CardCaptionHeight,
             110, 340);
         if (rows == 1)
         {
@@ -2562,8 +2567,8 @@ public sealed partial class MainWindow : Window
         }
         var width = height * 170.0 / 240.0;
 
-        LogDiag($"app cards: available={available:F0} rows={rows} cardH={height:F0} cardW={width:F0} " +
-                $"slotH={height + AppEntry.CardCaptionHeight:F0}");
+        LogDiag($"app cards: available={available:F0} (appScroll={AppScroll.ActualHeight:F0} hostPage={HostPage.ActualHeight:F0}) " +
+                $"rows={rows} cardH={height:F0} cardW={width:F0} slotH={height + AppEntry.CardCaptionHeight:F0}");
 
         foreach (var app in AppList.Items.OfType<AppEntry>())
         {
