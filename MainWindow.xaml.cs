@@ -2558,19 +2558,20 @@ public sealed partial class MainWindow : Window
         }
 
         var rows = _settings.AppCardRows == 1 ? 1 : 2;
-        var columnSpacing = rows == 1 ? 32 : 20;
-        var rowSpacing = columnSpacing * 1.5;
+        var columnSpacing = rows == 1 ? 28 : 12;
+        var rowSpacing = columnSpacing * 1.2;   // 行距 = 列距 × 1.2：略大于列距保留层次，不再 1.5 倍那么空
         const double aspect = 170.0 / 240.0;
         var chrome = AppEntry.CardCaptionHeight;
 
-        // 视口内可用高度：扣掉 ItemsControl Padding(16*2) 和横向滚动条（Hidden 不占位 = 0）
-        const double listPadding = 32;
-        var availH = scrollerH - listPadding - 1;   // 1 epx 取整余量，保证绝不溢出
+        // 视口内可用高度：扣掉 ItemsControl 上下 Padding（XAML 里 16/10）和横向滚动条（Hidden 不占位 = 0）
+        const double listPaddingX = 32;   // 左右 padding：用于算视口宽
+        const double listPaddingY = 20;   // 上下 padding：用于算可用高
+        var availH = scrollerH - listPaddingY - 1;   // 1 epx 取整余量，保证绝不溢出
 
         var slotH = (availH - (rows - 1) * rowSpacing) / rows;
-        var coverH = (double)(int)Math.Floor(slotH - chrome);   // 向下取整：宁可小 1px
+        var coverH = (double)(int)Math.Floor((slotH - chrome) * (rows == 1 ? 0.6 : 1.0) / FluentCard.HoverScale);   // 去掉标题区与悬停余量；单行再乘 0.6，不让一张卡占满整屏
         coverH = Math.Clamp(coverH, 90, 320);
-        var finalSlotH = coverH + chrome;
+        var finalSlotH = coverH * FluentCard.HoverScale + chrome;   // 卡位高 = 封面 × 悬停倍数 + 标题区
         var coverW = Math.Round(coverH * aspect);
 
         // 校验：两行 + 行距必须放得下，否则保持上次尺寸（避免振荡）
@@ -2593,7 +2594,7 @@ public sealed partial class MainWindow : Window
         // ---- 输出：只写 DP / 绑定属性，不读任何 Actual* ----
         if (AppList.ItemsPanelRoot is HorizontalGridPanel panel)
         {
-            var viewportW = AppScroll.ActualWidth - listPadding;
+            var viewportW = AppScroll.ActualWidth - listPaddingX;
             if (viewportW > 0 && Math.Abs(panel.ViewportWidth - viewportW) > 0.5)
             {
                 panel.ViewportWidth = viewportW;
@@ -2601,7 +2602,7 @@ public sealed partial class MainWindow : Window
 
             panel.Rows = rows;
             panel.ColumnSpacing = columnSpacing;
-            panel.ItemWidth = coverW;
+            panel.ItemWidth = Math.Ceiling(coverW * FluentCard.HoverScale);   // 槽宽预留悬停放大量，边缘不被裁
             panel.ItemHeight = finalSlotH;
         }
 
@@ -2612,6 +2613,6 @@ public sealed partial class MainWindow : Window
         }
 
         LogDiag($"app cards: availH={availH:F0} rowGap={rowSpacing:F0} rows={rows} " +
-                $"coverH={coverH:F0} coverW={coverW:F0} slotH={finalSlotH:F0} panelH={panelH:F0}");
+                $"coverH={coverH:F0} coverW={coverW:F0} slotW={Math.Ceiling(coverW * FluentCard.HoverScale):F0} slotH={finalSlotH:F1} panelH={panelH:F0}");
     }
 }

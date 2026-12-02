@@ -100,21 +100,12 @@ public sealed class HorizontalGridPanel : Panel
             Children[i].Measure(slot);
         }
 
-        // 列数只由外部可视宽决定（横滚时 availableSize.Width 是 Infinity）
-        var vw = ViewportWidth;
-        if (double.IsNaN(vw) || vw <= 0)
-        {
-            vw = double.IsInfinity(availableSize.Width) ? iw : availableSize.Width;
-        }
-        if (vw <= 0)
-        {
-            vw = iw;
-        }
-
-        var cols = Math.Max(1, (int)Math.Floor((vw + cs + 0.5) / (iw + cs)));
+        // 宽度必须等于内容实际需要的列数。按可视宽算列数的话，内容比视口多时面板宽不够，
+        // ScrollViewer 的 extent 就停在视口宽 → 后面的卡片滚不到（横向滚动“消失”）。
+        var neededCols = Math.Max(1, (Children.Count + rows - 1) / rows);
 
         // 高度严格 = rows 行（列数只影响宽度 → 不影响垂直布局 → 不会形成反馈环）
-        var width = cols * iw + Math.Max(0, cols - 1) * cs;
+        var width = neededCols * iw + Math.Max(0, neededCols - 1) * cs;
         var height = rows * ih + (rows - 1) * rs;
         return new Size(width, height);
     }

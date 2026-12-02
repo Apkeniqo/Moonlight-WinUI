@@ -4,7 +4,7 @@
 > 当前状态、代码在哪、为什么这么写、别再踩的坑、接下来做什么。
 > 逐日的过程记录见 [PROGRESS.md](PROGRESS.md) 与 `git log`；构建/使用入门见 [README.md](README.md)。
 
-**当前版本：`1.1.54.1`**（`VERSION` 文件是唯一来源；未发版，等待卡片布局视觉确认）
+**当前版本：`1.1.55`**（`VERSION` 文件是唯一来源）
 
 ---
 
@@ -173,6 +173,9 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 | 18 | MLC 编译以 `LNK2019` 失败退出 | 自带测试工程 `ControllerHandoffQueueTest.c` 没有 `main` | `build-mlc.bat` 加 `-DBUILD_TESTING=OFF` |
 | 19 | 新克隆第一次构建报 `NETSDK1004` | 没有 `project.assets.json` | MSBuild 加 `-restore` |
 | 20 | 串流退出后主机仍认为在运行 | 没调 `LiStopConnection` | 退出路径统一 `MS_StopStream` |
+| 21 | 改完代码构建却“没生效” | 编辑工具保留原文件时间戳，MSBuild 增量判定无变化 | 改完先 `touch` 目标文件再 build |
+| 22 | 应用卡片四角不圆（图直角盖住圆角） | WinUI `Border.CornerRadius` **不裁剪子元素** | 封面用 `ImageBrush` 作 Border 背景（Background 遵守圆角） |
+| 23 | 内容比视口多但横向滚不动 | 面板宽度按“视口能放几列”算 → extent 停在视口宽 | 宽度按内容实际所需列数（`ceil(items/rows)`） |
 
 ---
 
@@ -185,8 +188,9 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 4. **HDR / HEVC Main10**：需要 P010 上屏，尚未实现。
 5. **换 IP 判定依赖 hostname**：如果主机名也改了，仍会走一次配对（可用 `PairStatus` 兜底，
    但那个字段不可靠，只能当第三备选）。
-6. **卡片悬停倍数与 slot 挂钩**：改 `FluentCard.HoverScale` 时必须同步 `AppEntry.SlotWidth/SlotHeight`，
-   否则边缘卡片又会被裁。
+6. **卡片悬停倍数与 slot 挂钩**：`FluentCard.HoverScale` 被 `AppEntry.SlotWidth/SlotHeight` 和
+   `UpdateAppCardSize`（`ItemWidth = ceil(封面宽×HoverScale)`）共同引用；不要再把槽位尺寸写成卡片尺寸，
+   否则悬停放大又会被裁。
 7. **演示模式**需要自备 `test-1080p60.mp4`（未入库）。
 
 ---
@@ -194,7 +198,7 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 ## 6. 待办（按建议优先级）
 
 **立刻**
-- 人工确认 1.1.54.1 的双行卡片视觉（两行完整、行距≈列距×1.5），确认后主版本 +1 发版；
+- （已完成）卡片视觉确认 → 1.1.55 定稿：封面铺满 + 圆角修复 + 密度收紧（见 §9）。
 - 远端机器 `DESKTOP-M9RGVD3` 复测「重复配对 / 已配对设备卡片不显示」（1.1.51 起的数据目录迁移 + 证书校验修复）。
 
 **P0（体验缺口）**
@@ -252,6 +256,7 @@ HTTP 侧 `/displays`、`/display-scale-options`、`POST /display-scale`、`/api/
 
 | 版本 | 内容 |
 |---|---|
+| 1.1.55 | 应用卡片定稿：封面 ImageBrush（圆角正确）+ 铺满、列距 12 / 行距 ×1.2、标题区 30、单行卡片 60% 高 |
 | 1.1.54.1 | 应用卡片布局结构性重做（见下节 1.1.52–1.1.54） |
 | 1.1.54.x | 双行卡片：行距 = 列距 × 1.5；卡片尺寸失准/裁切/LayoutCycle 修复 |
 | 1.1.53 | 电脑卡片上边距 56 → 20 |
@@ -296,6 +301,32 @@ SettingsHost(Grid)
    指针位置不再属于它 → **只能滚一次**。必须挂在不移动的 `SettingsViewport`。
 2. `SettingsViewport` 是 `Grid` 且无 `Background` → **不参与命中测试**，滚轮收不到。
    必须 `Background="Transparent"`。
+
+### 1.1.55 —— 应用卡片视觉定稿（1.1.54.x 收口）
+
+**需求**：封面铺满卡片且四角圆角完整；行距/列距太松显空；单行卡片太大。
+
+**改动**：
+- 封面从 `<Image Stretch="UniformToFill">` 改成 **`<ImageBrush>` 作卡片 Border 的背景**：
+  `Border.CornerRadius` 只裁 Background、不裁子元素——直接放 Image 时图片直角盖掉四角，
+  这才是“卡片四角被裁”的真因（之前误判成图片比例问题，改成 `Uniform` 发现图片不铺满了）。
+- 封面统一 `UniformToFill`：竖图铺满（少量裁边可接受），横图（桌面壁纸）取中间部分。
+- 密度：列距 20→12、行距 = 列距×1.2、标题区 48→30（标题行 26 + 间距 2 + 内边距 2）、
+  列表上下内边距 16→10 → 双行卡片 79×112 → 91×128。
+- 单行：卡片高度取可用高度的 60%（`coverH = floor((slotH - chrome) * 0.6 / 1.05)`），
+  不再一张卡占满整屏，一屏约 3.7 张。
+- `HorizontalGridPanel.MeasureOverride` 宽度改为**内容实际所需列数**（原来按视口算）：
+  内容比视口多时面板宽不够，ScrollViewer 的 extent 停在视口宽 → 后面的卡片滚不到（“滚动消失”）。
+  仍然从左排列，**不居中**（用户明确不要居中）。
+- 槽位尺寸纳入悬停余量：`panel.ItemWidth = ceil(封面宽×HoverScale)`、`ItemHeight = 封面高×1.05 + 标题区`，
+  `AppEntry.SlotWidth/SlotHeight` 同步，悬停放大正好填满槽位。
+
+**踩的坑**：
+1. 封面“被裁”第一反应是 `UniformToFill` 裁图，主因其实是 Border 圆角不裁子元素；换 ImageBrush 后
+   `UniformToFill` 才是对的选择。
+2. `Math.Abs(NaN - x) > 0.5` 恒为 false——DP 默认 `NaN` 时“变化了才写”的判断永远不成立，
+   要么先判 `double.IsNaN`，要么别拿 NaN 当默认值。
+3. 编辑工具保留文件时间戳 → 增量构建空转（见 §4 #21）。
 
 ### 1.1.54 —— 应用卡片布局结构性重做
 

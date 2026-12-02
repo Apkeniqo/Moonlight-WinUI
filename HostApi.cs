@@ -59,14 +59,14 @@ public sealed class AppEntry : INotifyPropertyChanged
         }
     }
 
-    /// <summary>卡片模板宽度（= 封面宽 + 悬停余量由面板 Arrange 居中吸收）。</summary>
-    public double SlotWidth => _cardWidth;
+    /// <summary>卡片模板宽度 = 封面宽 × 悬停放大倍数（悬停时正好填满槽位，边缘不会被裁）。</summary>
+    public double SlotWidth => _cardWidth * FluentCard.HoverScale;
 
-    /// <summary>卡片模板高度 = 封面 + 标题区（标题行 40 + Spacing 4 + Padding 4）。</summary>
-    public double SlotHeight => _cardHeight + CardCaptionHeight;
+    /// <summary>卡片模板高度 = 封面 × 悬停倍数 + 标题区。</summary>
+    public double SlotHeight => _cardHeight * FluentCard.HoverScale + CardCaptionHeight;
 
-    /// <summary>封面下方标题区高度：标题行 40 + Spacing 4 + Padding 4。</summary>
-    public const double CardCaptionHeight = 48;
+    /// <summary>封面下方标题区高度：标题行 26 + Spacing 2 + Padding 2。</summary>
+    public const double CardCaptionHeight = 30;
 
     /// <summary>占位图上显示的首字（封面图还没到时可见）。</summary>
     public string Initial => string.IsNullOrEmpty(Title) ? "?" : Title[..1].ToUpperInvariant();

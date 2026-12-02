@@ -133,7 +133,8 @@
                                   VerticalScrollMode="Disabled"
                                   HorizontalContentAlignment="Center"
                                   PointerWheelChanged="AppScroll_PointerWheelChanged">
-                        <ItemsControl x:Name="AppList" Padding="16" VerticalAlignment="Center">
+                        <ItemsControl x:Name="AppList" Padding="16,10,16,10" VerticalAlignment="Center"
+                                      HorizontalContentAlignment="Left">
                             <ItemsControl.ItemsPanel>
                                 <ItemsPanelTemplate>
                                     <local:HorizontalGridPanel Rows="2" ColumnSpacing="20" />
@@ -141,14 +142,15 @@
                             </ItemsControl.ItemsPanel>
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="local:AppEntry">
-                                    <!-- 固定高度 Grid：封面吃剩余空间，标题行固定 40（高度不再随文字抖动） -->
+                                    <!-- 固定高度 Grid：封面吃剩余空间，标题行固定 32（高度不再随文字抖动）。
+                                         封面用 Uniform（完整显示，不裁图），空出的部分露卡片底色 -->
                                     <Grid Height="{x:Bind SlotHeight, Mode=OneWay}"
-                                          RowSpacing="4" Padding="0,0,0,4"
+                                          RowSpacing="2" Padding="0,0,0,2"
                                           AutomationProperties.Name="{x:Bind Title}"
                                           Tapped="AppCard_Tapped">
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="*" />
-                                            <RowDefinition Height="40" />
+                                            <RowDefinition Height="26" />
                                         </Grid.RowDefinitions>
                                         <Border Grid.Row="0"
                                                 Width="{x:Bind CardWidth, Mode=OneWay}" Height="{x:Bind CardHeight, Mode=OneWay}"
@@ -159,8 +161,14 @@
                                                 <!-- 默认图：主机没给封面时显示首字 -->
                                                 <TextBlock Text="{x:Bind Initial}" FontSize="56" Opacity="0.22"
                                                            HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                                <Image Source="{x:Bind BoxArt, Mode=OneWay}"
-                                                       Stretch="UniformToFill" />
+                                                <!-- 图用 ImageBrush 做 Border 背景：Border 的圆角会被 Background 遵守，
+                                                     直接放 Image 子元素的话直角会盖掉四个圆角 -->
+                                                <Border CornerRadius="8">
+                                                    <Border.Background>
+                                                        <ImageBrush ImageSource="{x:Bind BoxArt, Mode=OneWay}"
+                                                                    Stretch="UniformToFill" />
+                                                    </Border.Background>
+                                                </Border>
 
                                                 <!-- 运行中：整张封面压暗 + 居中深灰三角 -->
                                                 <Grid Visibility="{x:Bind BadgeVisibility, Mode=OneWay}">
