@@ -2548,13 +2548,13 @@ public sealed partial class MainWindow : Window
         if (AppList.ItemsPanelRoot is HorizontalGridPanel rowsPanel && rowsPanel.Rows != rows)
         {
             rowsPanel.Rows = rows;
-            rowsPanel.Spacing = rows == 1 ? 32 : 20;
+            rowsPanel.Spacing = rows == 1 ? 24 : 8;   // 行距压紧（原来双行 20 看着太空）
         }
-        // 面板行高 = 卡片实测高度 = 封面 + 标题区(56)，行距 = Spacing(20)。
-        // 两行总高 = rows*(h+56) + (rows-1)*20，这里反推封面高度 h，让两行刚好用满 92% 页面高。
+        // 面板行高 = 卡片实测高度 = 封面 + 标题区(46)，行距 = Spacing(8)。
+        // 两行总高 = rows*(h+46) + (rows-1)*8，这里反推封面高度 h，让两行刚好用满页面高度。
         // 注意不能除 1.05：HorizontalGridPanel 取的是子元素实测高度，没有放大系数。
         var height = Math.Clamp(
-            (available * 0.92 - (rows - 1) * 20) / rows - AppEntry.CardCaptionHeight,
+            (available * 0.92 - (rows - 1) * 8) / rows - AppEntry.CardCaptionHeight,
             110, 340);
         if (rows == 1)
         {

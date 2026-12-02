@@ -139,7 +139,7 @@
                             </ItemsControl.ItemsPanel>
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="local:AppEntry">
-                                    <StackPanel Spacing="6" Padding="0,0,0,12" Margin="0,8,0,8"
+                                    <StackPanel Spacing="4" Padding="0,0,0,4" Margin="0,8,0,8"
                                                 Width="{x:Bind SlotWidth, Mode=OneWay}"
                                                 AutomationProperties.Name="{x:Bind Title}"
                                                 Tapped="AppCard_Tapped">

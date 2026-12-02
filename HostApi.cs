@@ -66,13 +66,14 @@ public sealed class AppEntry : INotifyPropertyChanged
     public double SlotWidth => _cardWidth * 1.05;
 
     /// <summary>
-    /// 格子高度要装下"封面 + 标题区"（标题 22 + Spacing 6 + Padding 12 + 上下 Margin 16 ≈ 56），
+    /// 格子高度要装下"封面 + 标题区"（标题 22 + Spacing 4 + Padding 4 + 上下 Margin 16 ≈ 46），
     /// 之前只按封面 ×1.05 算，内容会溢出到下一行，表现为行距过大且第二行被裁。
+    /// 注意：Margin 保持 8+8 不动，悬停放大时需要这块空间，否则会被裁掉。
     /// </summary>
     public double SlotHeight => (_cardHeight + CardCaptionHeight) * 1.05;
 
-    /// <summary>封面下方标题区高度。</summary>
-    public const double CardCaptionHeight = 56;
+    /// <summary>封面下方标题区高度（标题 22 + Spacing 4 + Padding 4 + Margin 8+8）。</summary>
+    public const double CardCaptionHeight = 46;
 
     /// <summary>占位图上显示的首字（封面图还没到时可见）。</summary>
     public string Initial => string.IsNullOrEmpty(Title) ? "?" : Title[..1].ToUpperInvariant();
