@@ -2550,8 +2550,8 @@ public sealed partial class MainWindow : Window
             rowsPanel.Rows = rows;
             rowsPanel.Spacing = rows == 1 ? 32 : 20;
         }
-        // 格子高度是卡片的 1.05 倍（给悬停放大留空间），这里除以 1.05 保持整体高度不变
-        var height = Math.Clamp((available * 0.86 - (rows - 1) * 20) / rows / 1.05 - 40, 110, 300);
+        // 双行：尽量用满页面高度（0.92），只扣很少的余量，卡片更大、上下空隙更小
+        var height = Math.Clamp((available * 0.92 - (rows - 1) * 20) / rows / 1.05 - 24, 110, 340);
         if (rows == 1)
         {
             height *= 0.8;   // 单行时卡片缩到 80%
