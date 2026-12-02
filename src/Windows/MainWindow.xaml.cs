@@ -1160,16 +1160,16 @@ public sealed partial class MainWindow : Window
             Title = $"发现新版本 {rel.Tag}",
             Content = new ScrollViewer
             {
-                MaxHeight = 360,
+                MaxHeight = 220,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 Content = new TextBlock
                 {
                     Text = body,
                     TextWrapping = TextWrapping.Wrap,
-                    FontSize = 13,
+                    FontSize = 12,
                 },
             },
-            PrimaryButtonText = "应用内下载",
+            PrimaryButtonText = "下载并安装",
             SecondaryButtonText = "打开 GitHub",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary,
@@ -1305,16 +1305,9 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            AboutUpdateStatus.Text = "下载完成";
-            if (await ShowConfirmDialogAsync("下载完成", $"已下载 {asset.Name}，是否立即运行安装程序？", "立即安装", "稍后"))
-            {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file) { UseShellExecute = true });
-                AboutUpdateStatus.Text = "安装程序已启动";
-            }
-            else
-            {
-                AboutUpdateStatus.Text = "安装包已保存到临时目录";
-            }
+            AboutUpdateStatus.Text = "下载完成，正在启动安装程序…";
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file) { UseShellExecute = true });
+            AboutUpdateStatus.Text = "安装程序已启动";
         }
         catch (Exception ex)
         {
