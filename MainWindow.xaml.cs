@@ -2211,47 +2211,53 @@ public sealed partial class MainWindow : Window
     /// <summary>把偏移应用到内容平移 + 滚动条位置。</summary>
     private void ApplySettingsOffset(double offset, bool animate)
     {
-        LogDiag($"apply offset: {offset:F0} animate={animate} currentY={SettingsTranslate.Y:F0}");
+        var to = -offset;
 
-        if (!animate || Math.Abs(SettingsTranslate.Y - (-offset)) < 0.5)
+        if (!animate || Math.Abs(SettingsTranslate.Y - to) < 0.5)
         {
             _settingsAnimTimer?.Stop();
             _settingsAnimating = false;
-            SettingsTranslate.Y = -offset;
+            SettingsTranslate.Y = to;
             SyncSettingsScrollBar(offset);
             return;
         }
 
-        _settingsAnimFrom = SettingsTranslate.Y;
-        _settingsAnimTo = -offset;
-        _settingsAnimStartMs = Environment.TickCount64;
-        _settingsAnimating = true;
-
-        // 距离越远动画越久一点（180~320ms），ease-out 由 step 里的曲线完成
         _settingsAnimTimer?.Stop();
-        _settingsAnimTimer?.Start();
+
+        // 用 XAML 的 DoubleAnimation（渲染层插值）代替 UI 线程定时器逐帧 set
+        var duration = Math.Clamp(160.0 + Math.Abs(to - SettingsTranslate.Y) * 0.35, 160, 300);
+
+        var anim = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
+        {
+            From = SettingsTranslate.Y,
+            To = to,
+            Duration = new Duration(TimeSpan.FromMilliseconds(duration)),
+            EasingFunction = new Microsoft.UI.Xaml.Media.Animation.CubicEase
+            {
+                EasingMode = Microsoft.UI.Xaml.Media.Animation.EasingMode.EaseOut,
+            },
+            // TranslateTransform.Y 属于依赖动画，必须显式允许
+            EnableDependentAnimation = true,
+        };
+
+        var sb = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(anim, SettingsTranslate);
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(anim, "Y");
+        sb.Children.Add(anim);
+
+        _settingsAnimating = true;
+        sb.Completed += (_, _) =>
+        {
+            _settingsAnimating = false;
+            SettingsTranslate.Y = to;
+            SyncSettingsScrollBar(offset);
+        };
+        sb.Begin();
     }
 
     private void SettingsAnimStep()
     {
-        var elapsed = Environment.TickCount64 - _settingsAnimStartMs;
-        var duration = Math.Clamp(180.0 + Math.Abs(_settingsAnimTo - _settingsAnimFrom) * 0.4, 180, 320);
-        var t = Math.Clamp(elapsed / duration, 0, 1);
-
-        // ease-out cubic
-        var inv = 1.0 - t;
-        var ease = 1.0 - inv * inv * inv;
-
-        SettingsTranslate.Y = _settingsAnimFrom + (_settingsAnimTo - _settingsAnimFrom) * ease;
-
-        // 滚动条只在动画结束时同步一次：每帧改 ScrollBar.Value 会触发它自己的重绘/布局
-        if (t >= 1)
-        {
-            _settingsAnimTimer?.Stop();
-            _settingsAnimating = false;
-            SyncSettingsScrollBar(-SettingsTranslate.Y);
-            LogDiag($"anim done: Y={SettingsTranslate.Y:F0} elapsed={elapsed}ms");
-        }
+        // 已改为 Storyboard 驱动，保留空实现防止旧调用点报错
     }
 
     private void SyncSettingsScrollBar(double offset)
