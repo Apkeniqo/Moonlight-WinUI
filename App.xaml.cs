@@ -1,15 +1,37 @@
 using System;
 using System.IO;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Threading;
 using Microsoft.UI.Xaml;
 
 namespace MoonlightWinUI;
 
 public partial class App : Application
 {
+    // ---- 单实例 ----
+    // 命名互斥量判定“是否已有实例”；第二次启动通过命名管道通知已有实例把窗口前置，然后自己退出。
+    // 用 Local\ 前缀：同一登录会话内单实例（多用户各开一个互不影响）。
+    private const string SingleInstanceMutexName = @"Local\MoonlightForPC.SingleInstance";
+    private const string ActivatePipeName = "MoonlightForPC.Activate";
+    private const int SwRestore = 9;
+
+    private static Mutex? _instanceMutex;
+    private Microsoft.UI.Dispatching.DispatcherQueue? _uiQueue;
     private Window? _window;
 
     public App()
     {
+        // 已在运行：通知已有窗口前置后立刻退出。要放在 InitializeComponent 之前，
+        // 否则 XAML 资源会初始化一遍，重复启动会闪一下。
+        _instanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out var createdNew);
+        if (!createdNew)
+        {
+            RequestActivateExistingInstance();
+            Environment.Exit(0);
+            return;
+        }
+
         InitializeComponent();
         UnhandledException += OnUnhandledException;
 
@@ -32,11 +54,118 @@ public partial class App : Application
         {
             _window = new MainWindow();
             _window.Activate();
+            StartActivateListener();
         }
         catch (Exception ex)
         {
             Log("OnLaunched", ex);
             throw;
+        }
+    }
+
+    /// <summary>第二次启动时调用：让已有实例的窗口回到前台。</summary>
+    private static void RequestActivateExistingInstance()
+    {
+        try
+        {
+            using var client = new NamedPipeClientStream(".", ActivatePipeName, PipeDirection.Out);
+            client.Connect(1500);
+            using var writer = new StreamWriter(client) { AutoFlush = true };
+            writer.WriteLine("activate");
+            return;
+        }
+        catch
+        {
+            // 管道没起来（老版本实例 / 权限异常）：退回按进程找窗口
+        }
+
+        try
+        {
+            var self = Environment.ProcessId;
+            foreach (var process in System.Diagnostics.Process.GetProcessesByName("MoonlightWinUI"))
+            {
+                using (process)
+                {
+                    if (process.Id == self)
+                    {
+                        continue;
+                    }
+
+                    var hwnd = process.MainWindowHandle;
+                    if (hwnd == IntPtr.Zero)
+                    {
+                        continue;
+                    }
+
+                    ShowWindow(hwnd, SwRestore);
+                    SetForegroundWindow(hwnd);
+                    return;
+                }
+            }
+        }
+        catch
+        {
+            // 前置失败就算了，至少保证只跑一个实例
+        }
+    }
+
+    /// <summary>已有实例在后台线程监听管道：收到消息就在 UI 线程把主窗口叫到前台。</summary>
+    private void StartActivateListener()
+    {
+        // 后台线程拿不到 UI 队列，先在 UI 线程存下来
+        _uiQueue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+
+        var thread = new Thread(() =>
+        {
+            while (true)
+            {
+                try
+                {
+                    using var server = new NamedPipeServerStream(
+                        ActivatePipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.None);
+                    server.WaitForConnection();
+                    using var reader = new StreamReader(server);
+                    reader.ReadLine();
+                    _uiQueue?.TryEnqueue(BringToFront);
+                }
+                catch
+                {
+                    Thread.Sleep(200);
+                }
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "single-instance-activate",
+        };
+        thread.Start();
+    }
+
+    private void BringToFront()
+    {
+        if (_window is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(_window);
+            if (hwnd != IntPtr.Zero)
+            {
+                if (IsIconic(hwnd))
+                {
+                    ShowWindow(hwnd, SwRestore);
+                }
+
+                SetForegroundWindow(hwnd);
+            }
+
+            _window.Activate();
+        }
+        catch (Exception ex)
+        {
+            Log("BringToFront", ex);
         }
     }
 
@@ -58,4 +187,13 @@ public partial class App : Application
             // 连日志都写不了就算了
         }
     }
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
 }
