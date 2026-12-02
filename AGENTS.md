@@ -50,7 +50,8 @@
 2. `VERSION` +1（按规则 1）；
 3. 打包（规则 4）；
 4. `app-push` 分支同步本体 → push main（只推应用本体，不含安装器/工具链）；
-5. 创建 Release + 上传安装包，之前的 Release 标 Pre-release；
+5. 创建 Release + 上传安装包；**同一天发布的版本里只把最新一条标为正式版**，
+   同一天其余版本全部标 Pre-release（跨天的版本不动）；
 6. README / Release 正文写清修复项。
 
 ## 8. 日志
