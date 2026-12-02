@@ -51,11 +51,15 @@ internal static class SilentInstaller
 {
     public static void Run(string[] args)
     {
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            Program.AppName);
+        // 已安装过就沿用注册表里的路径（和图形界面安装器一致），否则默认 Program Files
+        var installed = Program.InstalledDir;
+        var dir = !string.IsNullOrWhiteSpace(installed)
+            ? installed
+            : Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Program.AppName);
 
-        // 可选 /dir=xxx
+        // 可选 /dir=xxx（显式指定优先）
         var dirArg = args.FirstOrDefault(a => a.StartsWith("/dir=", StringComparison.OrdinalIgnoreCase));
         if (dirArg is not null)
         {
