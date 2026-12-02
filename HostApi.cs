@@ -59,21 +59,14 @@ public sealed class AppEntry : INotifyPropertyChanged
         }
     }
 
-    /// <summary>
-    /// 卡片在布局里占的格子尺寸 = 卡片 × 悬停放大倍数。
-    /// 格子必须把放大后的卡片装进去，否则最外侧/滚动到视口边缘的卡片一悬停就会被 ScrollViewer 裁掉。
-    /// </summary>
-    public double SlotWidth => _cardWidth * 1.05;
+    /// <summary>卡片模板宽度（= 封面宽 + 悬停余量由面板 Arrange 居中吸收）。</summary>
+    public double SlotWidth => _cardWidth;
 
-    /// <summary>
-    /// 格子高度要装下"封面 + 标题区"（标题 22 + Spacing 4 + Padding 4 + 上下 Margin 16 ≈ 46），
-    /// 之前只按封面 ×1.05 算，内容会溢出到下一行，表现为行距过大且第二行被裁。
-    /// 注意：Margin 保持 8+8 不动，悬停放大时需要这块空间，否则会被裁掉。
-    /// </summary>
-    public double SlotHeight => (_cardHeight + CardCaptionHeight) * 1.05;
+    /// <summary>卡片模板高度 = 封面 + 标题区（标题行 40 + Spacing 4 + Padding 4）。</summary>
+    public double SlotHeight => _cardHeight + CardCaptionHeight;
 
-    /// <summary>封面下方标题区高度（标题 22 + Spacing 4 + Padding 4 + Margin 8+8）。</summary>
-    public const double CardCaptionHeight = 46;
+    /// <summary>封面下方标题区高度：标题行 40 + Spacing 4 + Padding 4。</summary>
+    public const double CardCaptionHeight = 48;
 
     /// <summary>占位图上显示的首字（封面图还没到时可见）。</summary>
     public string Initial => string.IsNullOrEmpty(Title) ? "?" : Title[..1].ToUpperInvariant();

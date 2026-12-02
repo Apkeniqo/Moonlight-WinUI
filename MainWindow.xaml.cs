@@ -47,6 +47,7 @@ public sealed partial class MainWindow : Window
     private int _cardRowsRetries;   // 面板没生成时的有限重试次数
     private double _lastCardAvailable = -1;
     private int _lastCardRows = -1;
+    private bool _cardUpdateQueued;
     private long _lastRunningCheckTick;
 
     public MainWindow()
@@ -110,8 +111,8 @@ public sealed partial class MainWindow : Window
 
         // 单行卡片的两侧渐隐：滚动/改尺寸时重算每张卡的透明度
         AppScroll.ViewChanged += (_, _) => UpdateEdgeFade();
-        AppScroll.SizeChanged += (_, _) => UpdateAppCardSize();
-        HostPage.SizeChanged += (_, _) => UpdateAppCardSize();
+        AppScroll.SizeChanged += (_, _) => QueueAppCardSizeUpdate();
+        HostPage.SizeChanged += (_, _) => QueueAppCardSizeUpdate();
         AppScroll.SizeChanged += (_, _) => UpdateEdgeFade();
 
         // 任务栏/窗口图标：输出目录里的原版 moonlight 图标
@@ -573,7 +574,7 @@ public sealed partial class MainWindow : Window
         AppList.ItemsSource = result.Success ? result.Apps : previous;
         _cardRowsRetries = 0;
         ApplyAppCardRows();
-        UpdateAppCardSize();
+        QueueAppCardSizeUpdate();
         AppScroll.ChangeView(0, null, null, disableAnimation: true);
         DispatcherQueue.TryEnqueue(UpdateEdgeFade);   // 等布局完成再算位置
 
@@ -2512,10 +2513,9 @@ public sealed partial class MainWindow : Window
         if (AppList.ItemsPanelRoot is HorizontalGridPanel panel)
         {
             _cardRowsRetries = 0;
-            if (panel.Rows != rows) { panel.Rows = rows; }
-            // 间距统一在 UpdateAppCardSize 里设置（Spacing = 列距，RowSpacing = 列距×1.5），
-            // 这里不要再写死 Spacing，否则会盖掉行距设置。
-            UpdateAppCardSize();
+            _lastCardRows = -1;   // 行数变了，强制重算
+            _lastCardAvailable = -1;
+            QueueAppCardSizeUpdate();
             return;
         }
 
@@ -2529,62 +2529,89 @@ public sealed partial class MainWindow : Window
         DispatcherQueue.TryEnqueue(ApplyAppCardRows);
     }
 
-    private void UpdateAppCardSize()
+    /// <summary>合并多次 SizeChanged，并推到 Low 优先级：改尺寸不在同一次布局递归里执行，避免 LayoutCycle。</summary>
+    private void QueueAppCardSizeUpdate()
     {
-        // 1.1.53 起一直用 HostPage 整页高度（配合 0.86 系数），实测大小正常；
-        // 之前换成 AppScroll / 精确反推都会偏大或触发布局循环，这里回退。
-        var available = HostPage.ActualHeight;
-        if (available < 200)
+        if (_cardUpdateQueued)
         {
-            // 切「应用卡片行数」时 HostPage 是隐藏的（高度 0），用窗口内容区兜底
-            available = RootGrid.ActualHeight;
-            if (available < 200)
-            {
-                return;
-            }
+            return;
         }
 
-        // 两行：卡片（含标题和 12px 下边距）合计约占页面高度的 86%，再扣掉行距
-        var rows = _settings.AppCardRows == 1 ? 1 : 2;
+        _cardUpdateQueued = true;
+        if (!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                _cardUpdateQueued = false;
+                UpdateAppCardSize();
+            }))
+        {
+            _cardUpdateQueued = false;
+        }
+    }
 
-        // 收敛判断：改卡片尺寸会改变布局 → 又触发 SizeChanged → 再调本方法。
-        // 高度/行数没有实质变化就直接返回，否则会 LayoutCycleException 崩溃。
-        if (rows == _lastCardRows && Math.Abs(available - _lastCardAvailable) < 2.0)
+    private void UpdateAppCardSize()
+    {
+        // ---- 输入：AppScroll 在 Grid 行里 Stretch，视口高只由窗口决定（不受卡片尺寸影响）----
+        var scrollerH = AppScroll.ActualHeight;
+        if (scrollerH <= 0)
+        {
+            return;   // 首次 Loaded 前无尺寸，等下一次 SizeChanged
+        }
+
+        var rows = _settings.AppCardRows == 1 ? 1 : 2;
+        var columnSpacing = rows == 1 ? 32 : 20;
+        var rowSpacing = columnSpacing * 1.5;
+        const double aspect = 170.0 / 240.0;
+        var chrome = AppEntry.CardCaptionHeight;
+
+        // 视口内可用高度：扣掉 ItemsControl Padding(16*2) 和横向滚动条（Hidden 不占位 = 0）
+        const double listPadding = 32;
+        var availH = scrollerH - listPadding - 1;   // 1 epx 取整余量，保证绝不溢出
+
+        var slotH = (availH - (rows - 1) * rowSpacing) / rows;
+        var coverH = (double)(int)Math.Floor(slotH - chrome);   // 向下取整：宁可小 1px
+        coverH = Math.Clamp(coverH, 90, 320);
+        var finalSlotH = coverH + chrome;
+        var coverW = Math.Round(coverH * aspect);
+
+        // 校验：两行 + 行距必须放得下，否则保持上次尺寸（避免振荡）
+        var panelH = rows * finalSlotH + (rows - 1) * rowSpacing;
+        if (panelH > availH + 0.5)
+        {
+            LogDiag($"app cards: 放不下 availH={availH:F0} panelH={panelH:F0} rows={rows}");
+            return;
+        }
+
+        // 死区：尺寸没有实质变化就不动（切断抖动/循环）
+        if (rows == _lastCardRows && Math.Abs(finalSlotH - _lastCardAvailable) < 1.0)
         {
             return;
         }
 
         _lastCardRows = rows;
-        _lastCardAvailable = available;
+        _lastCardAvailable = finalSlotH;
 
-        // 顺便同步面板行数/间距：列距保持原值（双行 20 / 单行 32），行距 = 列距 × 1.5
-        if (AppList.ItemsPanelRoot is HorizontalGridPanel rowsPanel)
+        // ---- 输出：只写 DP / 绑定属性，不读任何 Actual* ----
+        if (AppList.ItemsPanelRoot is HorizontalGridPanel panel)
         {
-            if (rowsPanel.Rows != rows)
+            var viewportW = AppScroll.ActualWidth - listPadding;
+            if (viewportW > 0 && Math.Abs(panel.ViewportWidth - viewportW) > 0.5)
             {
-                rowsPanel.Rows = rows;
+                panel.ViewportWidth = viewportW;
             }
 
-            var colGap = rows == 1 ? 32 : 20;
-            rowsPanel.Spacing = colGap;           // 列间距（保持原设计）
-            rowsPanel.RowSpacing = colGap * 1.5;  // 行间距 = 列间距 × 1.5
+            panel.Rows = rows;
+            panel.ColumnSpacing = columnSpacing;
+            panel.ItemWidth = coverW;
+            panel.ItemHeight = finalSlotH;
         }
-
-        // 恢复 1.1.53 的尺寸公式（实测卡片大小正常）；行距仍按列距的 1.5 倍单独设置。
-        var height = Math.Clamp((available * 0.86 - (rows - 1) * 20) / rows / 1.05 - 40, 110, 300);
-        if (rows == 1)
-        {
-            height *= 0.8;   // 单行时卡片缩到 80%
-        }
-        var width = height * 170.0 / 240.0;
-
-        LogDiag($"app cards: available={available:F0} (appScroll={AppScroll.ActualHeight:F0} hostPage={HostPage.ActualHeight:F0}) " +
-                $"rows={rows} cardH={height:F0} cardW={width:F0} slotH={height + AppEntry.CardCaptionHeight:F0}");
 
         foreach (var app in AppList.Items.OfType<AppEntry>())
         {
-            app.CardHeight = height;
-            app.CardWidth = width;
+            app.CardHeight = coverH;
+            app.CardWidth = coverW;
         }
+
+        LogDiag($"app cards: availH={availH:F0} rowGap={rowSpacing:F0} rows={rows} " +
+                $"coverH={coverH:F0} coverW={coverW:F0} slotH={finalSlotH:F0} panelH={panelH:F0}");
     }
 }

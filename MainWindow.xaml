@@ -122,28 +122,37 @@
                                    TextWrapping="Wrap" VerticalAlignment="Center" />
                     </StackPanel>
 
-                    <!-- 单行横向卡片：垂直居中；滚轮横滚；两侧渐隐见 UpdateEdgeFade -->
+                    <!-- 单行横向卡片：内容垂直居中；滚轮横滚；两侧渐隐见 UpdateEdgeFade
+                         ScrollViewer 必须 Stretch（视口高度只由窗口决定，不能随内容变化），
+                         垂直居中交给内部 ItemsControl —— 否则卡片尺寸和视口高互相影响会 LayoutCycle -->
                     <ScrollViewer x:Name="AppScroll" Grid.Row="0" Grid.RowSpan="3" Margin="0,44,0,0"
-                                  VerticalAlignment="Center"
+                                  VerticalAlignment="Stretch"
                                   HorizontalScrollBarVisibility="Hidden"
                                   VerticalScrollBarVisibility="Disabled"
                                   HorizontalScrollMode="Enabled"
                                   VerticalScrollMode="Disabled"
                                   HorizontalContentAlignment="Center"
                                   PointerWheelChanged="AppScroll_PointerWheelChanged">
-                        <ItemsControl x:Name="AppList" Padding="16">
+                        <ItemsControl x:Name="AppList" Padding="16" VerticalAlignment="Center">
                             <ItemsControl.ItemsPanel>
                                 <ItemsPanelTemplate>
-                                    <local:HorizontalGridPanel Rows="2" Spacing="8" />
+                                    <local:HorizontalGridPanel Rows="2" ColumnSpacing="20" />
                                 </ItemsPanelTemplate>
                             </ItemsControl.ItemsPanel>
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="local:AppEntry">
-                                    <StackPanel Spacing="4" Padding="0,0,0,4" Margin="0,8,0,8"
-                                                Width="{x:Bind SlotWidth, Mode=OneWay}"
-                                                AutomationProperties.Name="{x:Bind Title}"
-                                                Tapped="AppCard_Tapped">
-                                        <Border Width="{x:Bind CardWidth, Mode=OneWay}" Height="{x:Bind CardHeight, Mode=OneWay}" CornerRadius="8"
+                                    <!-- 固定高度 Grid：封面吃剩余空间，标题行固定 40（高度不再随文字抖动） -->
+                                    <Grid Height="{x:Bind SlotHeight, Mode=OneWay}"
+                                          RowSpacing="4" Padding="0,0,0,4"
+                                          AutomationProperties.Name="{x:Bind Title}"
+                                          Tapped="AppCard_Tapped">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="*" />
+                                            <RowDefinition Height="40" />
+                                        </Grid.RowDefinitions>
+                                        <Border Grid.Row="0"
+                                                Width="{x:Bind CardWidth, Mode=OneWay}" Height="{x:Bind CardHeight, Mode=OneWay}"
+                                                HorizontalAlignment="Center" CornerRadius="8"
                                                 Background="{x:Bind CardBrush, Mode=OneWay}"
                                                 Loaded="AppCard_Loaded">
                                             <Grid>
@@ -165,9 +174,10 @@
                                                 </Grid>
                                             </Grid>
                                         </Border>
-                                        <TextBlock Text="{x:Bind Title}" FontSize="14" MaxLines="1"
-                                                   TextTrimming="CharacterEllipsis" />
-                                    </StackPanel>
+                                        <TextBlock Grid.Row="1" Text="{x:Bind Title}" FontSize="14"
+                                                   MaxLines="1" TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center" />
+                                    </Grid>
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
