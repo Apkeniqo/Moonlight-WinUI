@@ -2550,8 +2550,9 @@ public sealed partial class MainWindow : Window
             rowsPanel.Rows = rows;
             rowsPanel.Spacing = rows == 1 ? 32 : 20;
         }
-        // 双行：尽量用满页面高度（0.92），只扣很少的余量，卡片更大、上下空隙更小
-        var height = Math.Clamp((available * 0.92 - (rows - 1) * 20) / rows / 1.05 - 24, 110, 340);
+        // 每行格子高 = 封面 + 标题区(56)，再 ×1.05 留悬停空间；按页面高度均分
+        var slot = (available * 0.92 - (rows - 1) * 20) / rows;
+        var height = Math.Clamp(slot / 1.05 - AppEntry.CardCaptionHeight, 110, 340);
         if (rows == 1)
         {
             height *= 0.8;   // 单行时卡片缩到 80%
