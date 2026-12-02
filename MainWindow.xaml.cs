@@ -126,6 +126,8 @@ public sealed partial class MainWindow : Window
         // 串流中关闭主窗口 = 退出串流，先确认一下
         AppWindow.Closing += MainWindow_Closing;
 
+        InitSettingsSmoothScroll();
+
         // AppWindow.Resize 收的是物理像素；按工作区留边，别超过屏幕
         RootGrid.Loaded += (_, _) =>
         {
@@ -2028,6 +2030,26 @@ public sealed partial class MainWindow : Window
     /// 用 ChangeView 的动画滚动，旧页/滚动条/命中测试都交给原生。
     /// 触摸板手势（IsTouchpad）不接管，留给框架原生处理，双指滚动才正常。
     /// </summary>
+    // ---------------- 设置页自绘平滑滚动（目标偏移 + 每帧逼近，含惯性） ----------------
+    // 不用 ChangeView 的框架动画：动画被反向滚动打断时会抽搐。
+    // 改为自己维护目标偏移，CompositionTarget.Rendering 每帧把位置逼近目标，
+    // 位置用 ChangeView(disableAnimation: true) 直接设，命中测试/滚动条仍走原生。
+    private double _settingsScrollTarget;
+    private bool _settingsScrollAnimating;
+    private long _settingsLastWheelTick;
+    private double _settingsWheelSpeed;          // px/ms
+    private DispatcherTimer? _settingsWheelStopTimer;
+
+    private void InitSettingsSmoothScroll()
+    {
+        _settingsWheelStopTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
+        _settingsWheelStopTimer.Tick += (_, _) =>
+        {
+            _settingsWheelStopTimer?.Stop();
+            ApplySettingsInertia();
+        };
+    }
+
     private void SettingsPage_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
         var props = e.GetCurrentPoint(SettingsHost).Properties;
@@ -2043,10 +2065,78 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        // 每格约 0.9 个 delta（108px），用 ChangeView 的平移动画滚动
-        var target = Math.Clamp(SettingsHost.VerticalOffset - delta * 0.9, 0, max);
-        SettingsHost.ChangeView(null, target, null, disableAnimation: false);
+        var now = Environment.TickCount64;
+        var dt = Math.Max(8.0, now - _settingsLastWheelTick);
+        _settingsLastWheelTick = now;
+
+        // 每格 1.1 个 delta，滚动更细腻一点
+        var step = delta * 1.1;
+        _settingsWheelSpeed = -step / dt;
+
+        _settingsScrollTarget = Math.Clamp(_settingsScrollTarget - step, 0, max);
+        StartSettingsScrollFrames();
         e.Handled = true;
+
+        _settingsWheelStopTimer?.Stop();
+        _settingsWheelStopTimer?.Start();
+    }
+
+    private void ApplySettingsInertia()
+    {
+        if (SettingsHost.Visibility != Visibility.Visible)
+        {
+            return;
+        }
+
+        if (Math.Abs(_settingsWheelSpeed) < 0.2)
+        {
+            return;
+        }
+
+        var max = Math.Max(0, SettingsHost.ScrollableHeight);
+        var speed = Math.Clamp(_settingsWheelSpeed, -1.5, 1.5);
+        var glide = Math.Clamp(speed * 220.0, -320.0, 320.0);
+
+        _settingsScrollTarget = Math.Clamp(_settingsScrollTarget + glide, 0, max);
+        StartSettingsScrollFrames();
+    }
+
+    private void StartSettingsScrollFrames()
+    {
+        if (_settingsScrollAnimating)
+        {
+            return;
+        }
+
+        _settingsScrollAnimating = true;
+        CompositionTarget.Rendering += SettingsScrollFrame;
+    }
+
+    private void SettingsScrollFrame(object? sender, object e)
+    {
+        if (SettingsHost.Visibility != Visibility.Visible)
+        {
+            CompositionTarget.Rendering -= SettingsScrollFrame;
+            _settingsScrollAnimating = false;
+            return;
+        }
+
+        var max = Math.Max(0, SettingsHost.ScrollableHeight);
+        _settingsScrollTarget = Math.Clamp(_settingsScrollTarget, 0, max);
+
+        var current = SettingsHost.VerticalOffset;
+        var diff = _settingsScrollTarget - current;
+
+        if (Math.Abs(diff) < 0.5)
+        {
+            SettingsHost.ChangeView(null, _settingsScrollTarget, null, true);
+            CompositionTarget.Rendering -= SettingsScrollFrame;
+            _settingsScrollAnimating = false;
+            return;
+        }
+
+        // ease-out：每帧走剩余距离的一部分，越快滚越早到位
+        SettingsHost.ChangeView(null, current + diff * 0.28, null, true);
     }
 
     private void SwitchPage(FrameworkElement? outgoing, FrameworkElement incoming)
