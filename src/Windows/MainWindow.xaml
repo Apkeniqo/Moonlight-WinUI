@@ -183,6 +183,7 @@
                                             </Grid>
                                         </Border>
                                         <TextBlock Grid.Row="1" Text="{x:Bind Title}" FontSize="14"
+                                                   Margin="{x:Bind TitleMargin, Mode=OneWay}"
                                                    MaxLines="1" TextTrimming="CharacterEllipsis"
                                                    VerticalAlignment="Center" />
                                     </Grid>
@@ -200,6 +201,11 @@
                       SizeChanged="SettingsHost_SizeChanged">
                     <Grid x:Name="SettingsViewport"
                           Background="Transparent"
+                          PointerPressed="SettingsViewport_PointerPressed"
+                          PointerMoved="SettingsViewport_PointerMoved"
+                          PointerReleased="SettingsViewport_PointerReleased"
+                          PointerCanceled="SettingsViewport_PointerReleased"
+                          PointerCaptureLost="SettingsViewport_PointerCaptureLost"
                           PointerWheelChanged="SettingsPage_PointerWheelChanged">
                         <Grid.Transitions>
                             <TransitionCollection>

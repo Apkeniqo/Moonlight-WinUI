@@ -310,6 +310,27 @@ SettingsHost(Grid)
 2. `SettingsViewport` 是 `Grid` 且无 `Background` → **不参与命中测试**，滚轮收不到。
    必须 `Background="Transparent"`。
 
+### 1.1.59 —— 设置页滚动/触屏 + 卡片视觉微调
+
+- **窗口缩放不实时**：卡片尺寸更新原来推到 `DispatcherQueue` 的 Low 优先级，拖窗口边框时
+  系统压低会话循环，回调拖到松手才跑。改用 `CompositionTarget.Rendering` 每帧节流（脏标记 +
+  帧回调），拖动中卡片跟手缩放（仍在布局递归之外，不会 LayoutCycle）。
+- **标题与封面没对齐**：封面在槽位里水平居中（左右各留 `封面宽×0.025`），标题却贴槽位左边。
+  `AppEntry.TitleMargin` 补上这段左边距，未悬停时与封面左边缘齐平。
+- **设置页触屏不能滚**：自绘滚动只接了滚轮和滚动条。补 `SettingsViewport` 的
+  `PointerPressed/Moved/Released`（仅 Touch/Pen，8px 阈值防误触），跟手拖动 + 松手惯性滑行。
+- **滚轮太快**：单格 132→102px；惯性速度上限 ±1.5→±1.0、滑行距离 220→130（上限 ±200）。
+- **平滑滚动改用「Storyboard 不设 From」**：
+  - 现象：滚轮快速反向时页面突然跳到上面/下面。
+  - 根因：依赖属性动画不把中间值写回属性，`From = SettingsTranslate.Y` 读到的是上一段
+    动画的终点（本地值）→ 新动画从旧位置起步。
+  - 修法：`DoubleAnimation` 去掉 `From`、只留 `To`，由动画系统从当前值接续（滚动条同理）。
+  - 否决过的方案：帧驱动插值（`CompositionTarget.Rendering`）能精确控制，但属“依赖动画”，
+    官方文档明确会强制 UI 线程每帧跑，已回退。
+- **目录整理**：C# 源码归到 `src/Windows|Net|Streaming|Ui|Interop`（命名空间不变）、
+  文档到 `docs/`、截图到 `docs/screenshots/`；`AGENTS.md` 与 `App.xaml(.cs)` 留在项目根。
+- **验证**：拖窗口边框卡片连续缩放；触屏拖动设置页跟手且有惯性；快速正反滚动不跳。
+
 ### 1.1.58 —— 分辨率有时“改了不生效”
 
 - **现象**：设置页改分辨率，有时看起来没生效；无稳定复现路径。

@@ -47,7 +47,8 @@ public sealed partial class MainWindow : Window
     private int _cardRowsRetries;   // 面板没生成时的有限重试次数
     private double _lastCardAvailable = -1;
     private int _lastCardRows = -1;
-    private bool _cardUpdateQueued;
+    private bool _cardRenderHooked;
+    private bool _cardSizeDirty;
     private long _lastRunningCheckTick;
 
     public MainWindow()
@@ -2168,6 +2169,123 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    // ---------------- 设置页触屏/触控笔拖动 ----------------
+    // 自绘滚动为了平滑手感放弃了 ScrollViewer，于是触屏拖动要自己补：
+    // 拖动直接跟手（无动画），滚轮与滚动条两条路径保持不变。
+
+    private bool _settingsTouchActive;
+    private bool _settingsTouchMoved;
+    private uint _settingsTouchPointerId;
+    private double _settingsTouchStartY;
+    private double _settingsTouchStartOffset;
+    private double _settingsTouchVelocity;   // px/ms，负值 = 手指往下（内容上移）。松手时用它算惯性
+    private double _settingsTouchLastY;
+    private long _settingsTouchLastTick;
+
+    private void SettingsViewport_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        var type = e.Pointer.PointerDeviceType;
+        if (type is not (Microsoft.UI.Input.PointerDeviceType.Touch or Microsoft.UI.Input.PointerDeviceType.Pen))
+        {
+            return;   // 鼠标交给滚轮/滚动条，不抢按下
+        }
+
+        _settingsTouchActive = true;
+        _settingsTouchMoved = false;
+        _settingsTouchPointerId = e.Pointer.PointerId;
+        _settingsTouchStartY = e.GetCurrentPoint(SettingsViewport).Position.Y;
+        _settingsTouchStartOffset = _settingsTarget;
+        _settingsTouchLastY = _settingsTouchStartY;
+        _settingsTouchLastTick = Environment.TickCount64;
+        _settingsTouchVelocity = 0;
+        SettingsViewport.CapturePointer(e.Pointer);
+    }
+
+    private void SettingsViewport_PointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_settingsTouchActive || e.Pointer.PointerId != _settingsTouchPointerId)
+        {
+            return;
+        }
+
+        var y = e.GetCurrentPoint(SettingsViewport).Position.Y;
+        var dy = y - _settingsTouchStartY;
+        if (!_settingsTouchMoved && Math.Abs(dy) < 8)
+        {
+            return;   // 阈值内当点按，避免把下拉/滑块的轻触当成拖动
+        }
+
+        var max = SettingsScrollMax();
+        if (max <= 0)
+        {
+            return;
+        }
+
+        // 采样拖动速度（指数平滑）：拖得越快，松手后惯性滑得越远
+        var now = Environment.TickCount64;
+        var dt = Math.Max(8.0, now - _settingsTouchLastTick);
+        var v = (y - _settingsTouchLastY) / dt;   // px/ms
+        _settingsTouchVelocity = _settingsTouchVelocity * 0.6 + v * 0.4;
+        _settingsTouchLastY = y;
+        _settingsTouchLastTick = now;
+
+        _settingsTouchMoved = true;
+        var offset = Math.Clamp(_settingsTouchStartOffset - dy, 0, max);
+        _settingsTarget = offset;
+        ApplySettingsOffset(offset, animate: false);
+        e.Handled = true;
+    }
+
+    private void SettingsViewport_PointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (e.Pointer.PointerId != _settingsTouchPointerId)
+        {
+            return;
+        }
+
+        var moved = _settingsTouchMoved;
+        var velocity = _settingsTouchVelocity;
+        ResetSettingsTouch();
+        SettingsViewport.ReleasePointerCapture(e.Pointer);
+
+        if (!moved)
+        {
+            return;
+        }
+
+        e.Handled = true;
+
+        // 惯性：松手后按速度再滑一段（离手立刻停会显得发飘）
+        if (Math.Abs(velocity) < 0.02)
+        {
+            return;   // 慢慢松手 = 就地停住
+        }
+
+        var max = SettingsScrollMax();
+        if (max <= 0)
+        {
+            return;
+        }
+
+        var glide = Math.Clamp(-velocity * 300.0, -600.0, 600.0);
+        var target = Math.Clamp(_settingsTarget + glide, 0, max);
+        _settingsTarget = target;
+        ApplySettingsOffset(target, animate: true);
+    }
+
+    private void SettingsViewport_PointerCaptureLost(object sender, PointerRoutedEventArgs e)
+    {
+        ResetSettingsTouch();
+    }
+
+    private void ResetSettingsTouch()
+    {
+        _settingsTouchActive = false;
+        _settingsTouchMoved = false;
+        _settingsTouchPointerId = 0;
+        _settingsTouchVelocity = 0;
+    }
+
     private void SettingsPage_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
         var delta = e.GetCurrentPoint(SettingsHost).Properties.MouseWheelDelta;
@@ -2192,7 +2310,7 @@ public sealed partial class MainWindow : Window
         _settingsLastWheelTick = now;
 
         // 以目标值为基准累加（动画中也能连续加速）
-        var step = delta * 1.1;
+        var step = delta * 0.85;   // 每格 102px（原来 132px）：连续滑动时不会一下子飞过好几项
         _settingsWheelSpeed = -step / dt;
         _settingsTarget = Math.Clamp(_settingsTarget - step, 0, max);
 
@@ -2220,8 +2338,8 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var speed = Math.Clamp(_settingsWheelSpeed, -1.5, 1.5);
-        var glide = Math.Clamp(speed * 220.0, -320.0, 320.0);
+        var speed = Math.Clamp(_settingsWheelSpeed, -1.0, 1.0);   // 连续滚动时别越滚越快
+        var glide = Math.Clamp(speed * 130.0, -200.0, 200.0);
 
         _settingsTarget = Math.Clamp(_settingsTarget + glide, 0, max);
         ApplySettingsOffset(_settingsTarget, animate: true);
@@ -2243,6 +2361,7 @@ public sealed partial class MainWindow : Window
     /// <summary>把偏移应用到内容平移 + 滚动条位置。</summary>
     private void ApplySettingsOffset(double offset, bool animate)
     {
+        _settingsTarget = offset;
         var to = -offset;
 
         if (!animate || Math.Abs(SettingsTranslate.Y - to) < 0.5)
@@ -2266,9 +2385,10 @@ public sealed partial class MainWindow : Window
         var sb = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
 
         // 1) 内容平移
+        // 不设 From：让动画系统从属性当前值接续（动画值不写回属性，
+        // 设 From = SettingsTranslate.Y 拿到的是上一段动画的终点，快速反向时会先跳回去再滑）
         var slide = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
         {
-            From = SettingsTranslate.Y,
             To = to,
             Duration = new Duration(TimeSpan.FromMilliseconds(duration)),
             EasingFunction = easing,
@@ -2284,7 +2404,6 @@ public sealed partial class MainWindow : Window
         {
             var bar = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
             {
-                From = SettingsScrollBar.Value,
                 To = barTo,
                 Duration = new Duration(TimeSpan.FromMilliseconds(duration)),
                 EasingFunction = easing,
@@ -2558,23 +2677,35 @@ public sealed partial class MainWindow : Window
         DispatcherQueue.TryEnqueue(ApplyAppCardRows);
     }
 
-    /// <summary>合并多次 SizeChanged，并推到 Low 优先级：改尺寸不在同一次布局递归里执行，避免 LayoutCycle。</summary>
+    /// <summary>
+    /// 合并多次 SizeChanged，用**每帧渲染**节流更新：窗口拖动缩放时 SizeChanged 每帧都来，
+    /// 立刻在 Rendering 回调里算尺寸 → 卡片跟着窗口实时缩放。
+    /// （之前用 DispatcherQueue 的 Low 优先级：系统拖动窗口时会话循环被压低，回调拖到松手才执行，看起来“不实时”。）
+    /// </summary>
     private void QueueAppCardSizeUpdate()
     {
-        if (_cardUpdateQueued)
+        _cardSizeDirty = true;
+        if (_cardRenderHooked)
         {
             return;
         }
 
-        _cardUpdateQueued = true;
-        if (!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
-            {
-                _cardUpdateQueued = false;
-                UpdateAppCardSize();
-            }))
+        _cardRenderHooked = true;
+        CompositionTarget.Rendering += OnCardSizeRenderFrame;
+    }
+
+    private void OnCardSizeRenderFrame(object? sender, object e)
+    {
+        CompositionTarget.Rendering -= OnCardSizeRenderFrame;
+        _cardRenderHooked = false;
+
+        if (!_cardSizeDirty)
         {
-            _cardUpdateQueued = false;
+            return;
         }
+
+        _cardSizeDirty = false;
+        UpdateAppCardSize();   // 在渲染前执行，不在布局递归里 → 不会 LayoutCycle
     }
 
     private void UpdateAppCardSize()
