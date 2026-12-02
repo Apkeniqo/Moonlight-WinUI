@@ -2550,14 +2550,20 @@ public sealed partial class MainWindow : Window
             rowsPanel.Rows = rows;
             rowsPanel.Spacing = rows == 1 ? 32 : 20;
         }
-        // 每行格子高 = 封面 + 标题区(56)，再 ×1.05 留悬停空间；按页面高度均分
-        var slot = (available * 0.92 - (rows - 1) * 20) / rows;
-        var height = Math.Clamp(slot / 1.05 - AppEntry.CardCaptionHeight, 110, 340);
+        // 面板行高 = 卡片实测高度 = 封面 + 标题区(56)，行距 = Spacing(20)。
+        // 两行总高 = rows*(h+56) + (rows-1)*20，这里反推封面高度 h，让两行刚好用满 92% 页面高。
+        // 注意不能除 1.05：HorizontalGridPanel 取的是子元素实测高度，没有放大系数。
+        var height = Math.Clamp(
+            (available * 0.92 - (rows - 1) * 20) / rows - AppEntry.CardCaptionHeight,
+            110, 340);
         if (rows == 1)
         {
             height *= 0.8;   // 单行时卡片缩到 80%
         }
         var width = height * 170.0 / 240.0;
+
+        LogDiag($"app cards: available={available:F0} rows={rows} cardH={height:F0} cardW={width:F0} " +
+                $"slotH={height + AppEntry.CardCaptionHeight:F0}");
 
         foreach (var app in AppList.Items.OfType<AppEntry>())
         {
