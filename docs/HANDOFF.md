@@ -4,7 +4,7 @@
 > 当前状态、代码在哪、为什么这么写、别再踩的坑、接下来做什么。
 > 逐日的过程记录见 [PROGRESS.md](PROGRESS.md) 与 `git log`；构建/使用入门见 [README.md](README.md)。
 
-**当前版本：`1.1.56`**（`VERSION` 文件是唯一来源）
+**当前版本：`1.1.57`**（`VERSION` 文件是唯一来源）
 
 ---
 
@@ -261,6 +261,7 @@ HTTP 侧 `/displays`、`/display-scale-options`、`POST /display-scale`、`/api/
 
 | 版本 | 内容 |
 |---|---|
+| 1.1.57 | 单实例：重复启动激活已有窗口（互斥量 + 命名管道） |
 | 1.1.56 | 配对状态检测：已配对主机不再被要求重新配对（证书验真取代明文 PairStatus） |
 | 1.1.55 | 应用卡片定稿：封面 ImageBrush（圆角正确）+ 铺满、列距 12 / 行距 ×1.2、标题区 30、单行卡片 60% 高 |
 | 1.1.54.1 | 应用卡片布局结构性重做（见下节 1.1.52–1.1.54） |
@@ -307,6 +308,17 @@ SettingsHost(Grid)
    指针位置不再属于它 → **只能滚一次**。必须挂在不移动的 `SettingsViewport`。
 2. `SettingsViewport` 是 `Grid` 且无 `Background` → **不参与命中测试**，滚轮收不到。
    必须 `Background="Transparent"`。
+
+### 1.1.57 —— 单实例（重复启动激活已有窗口）
+
+- **需求**：程序只允许一个实例；重复启动时把已运行实例的窗口叫到前台，而不是再开一个。
+- **实现**（`App.xaml.cs`）：
+  - `Local\MoonlightForPC.SingleInstance` 命名互斥量判定；判定在 `InitializeComponent` 之前，
+    重复启动不会初始化 XAML（不闪窗），直接 `Environment.Exit(0)`。
+  - 已有实例在后台线程监听命名管道 `MoonlightForPC.Activate`；第二个实例连上管道发一行 `activate`，
+    收到后在 UI 线程 `SetForegroundWindow`，必要时 `ShowWindow(SW_RESTORE)` 还原最小化窗口。
+  - 管道不可用时退化为按进程找 `MainWindowHandle` 前置。
+- **验证**：第二个实例 167ms 退出、进程数保持 1、已有窗口到前台；窗口最小化时启动第二实例会自动还原。
 
 ### 1.1.56 —— 配对状态检测修复（已配对主机被要求重新配对）
 
