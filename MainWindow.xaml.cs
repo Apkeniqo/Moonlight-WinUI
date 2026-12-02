@@ -126,8 +126,6 @@ public sealed partial class MainWindow : Window
         // 串流中关闭主窗口 = 退出串流，先确认一下
         AppWindow.Closing += MainWindow_Closing;
 
-        InitSettingsSmoothScroll();
-
         // AppWindow.Resize 收的是物理像素；按工作区留边，别超过屏幕
         RootGrid.Loaded += (_, _) =>
         {
@@ -2023,119 +2021,7 @@ public sealed partial class MainWindow : Window
     /// <summary>设置页开关控制的日志总开关（主窗口与串流窗口共享）。</summary>
     internal static bool LoggingEnabled { get; set; } = true;
 
-    // ---------------- 设置页平滑滚动（原生滚动 + 滚轮回退重放 + 惯性） ----------------
-    // 说明：不能用 Composition Translation 平移内容 —— 合成位移不参与 XAML 命中测试，
-    // 会导致"滚动后设置项点不到"。所以保留 ScrollViewer 原生滚动（滚动条/点击都正常），
-    // 只接管滚轮的"按行跳"，改成回退后用 ChangeView 动画平滑滚。
-    private long _settingsLastWheelTick;
-    private double _settingsWheelVelocity;      // px/ms，正值=内容上移
-    private DispatcherTimer? _settingsWheelStopTimer;
-    private DispatcherTimer? _settingsInertiaTimer;
-    private double _settingsInertiaTarget;
-
-    private void InitSettingsSmoothScroll()
-    {
-        RootGrid.AddHandler(UIElement.PointerWheelChangedEvent,
-            new PointerEventHandler(SettingsWheelHandler), handledEventsToo: true);
-
-        // 滚轮停下 45ms 判定停止，按最后速度补一段惯性
-        _settingsWheelStopTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
-        _settingsWheelStopTimer.Tick += (_, _) =>
-        {
-            _settingsWheelStopTimer?.Stop();
-            StartSettingsInertia();
-        };
-
-        _settingsInertiaTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
-        _settingsInertiaTimer.Tick += (_, _) => StepSettingsInertia();
-    }
-
-    private void SettingsWheelHandler(object sender, PointerRoutedEventArgs e)
-    {
-        if (SettingsHost.Visibility != Visibility.Visible)
-        {
-            return;
-        }
-
-        var delta = e.GetCurrentPoint(SettingsHost).Properties.MouseWheelDelta;
-        if (delta == 0)
-        {
-            return;
-        }
-
-        var max = Math.Max(0, SettingsHost.ScrollableHeight);
-        if (max <= 0)
-        {
-            return;
-        }
-
-        _settingsInertiaTimer?.Stop();
-
-        var now = Environment.TickCount64;
-        var dt = Math.Max(8.0, now - _settingsLastWheelTick);
-        _settingsLastWheelTick = now;
-
-        // 供惯性使用
-        var step = delta * 0.55;
-        _settingsWheelVelocity = -step / dt;
-
-        // ScrollViewer 已把滚轮当成"按行跳"处理过了：先无动画退回原位，再用动画平滑滚
-        var back = Math.Clamp(SettingsHost.VerticalOffset + step, 0, max);
-        SettingsHost.ChangeView(null, back, null, disableAnimation: true);
-
-        var target = Math.Clamp(back - step, 0, max);
-        SettingsHost.ChangeView(null, target, null, disableAnimation: false);
-
-        _settingsWheelStopTimer?.Stop();
-        _settingsWheelStopTimer?.Start();
-    }
-
-    /// <summary>滚轮停下后按最后速度继续滑一段并减速。</summary>
-    private void StartSettingsInertia()
-    {
-        if (SettingsHost.Visibility != Visibility.Visible)
-        {
-            return;
-        }
-
-        if (Math.Abs(_settingsWheelVelocity) < 0.25)
-        {
-            return;
-        }
-
-        var max = Math.Max(0, SettingsHost.ScrollableHeight);
-        var speed = Math.Clamp(_settingsWheelVelocity, -1.2, 1.2);
-        var glide = Math.Clamp(speed * 190.0, -270.0, 270.0);
-        var target = Math.Clamp(SettingsHost.VerticalOffset + glide, 0, max);
-
-        if (Math.Abs(target - SettingsHost.VerticalOffset) < 1.0)
-        {
-            return;
-        }
-
-        _settingsInertiaTarget = target;
-        _settingsInertiaTimer?.Start();
-    }
-
-    private void StepSettingsInertia()
-    {
-        if (SettingsHost.Visibility != Visibility.Visible)
-        {
-            _settingsInertiaTimer?.Stop();
-            return;
-        }
-
-        var current = SettingsHost.VerticalOffset;
-        var diff = _settingsInertiaTarget - current;
-        if (Math.Abs(diff) < 0.5)
-        {
-            _settingsInertiaTimer?.Stop();
-            return;
-        }
-
-        // ease-out：越接近目标越慢
-        SettingsHost.ChangeView(null, current + diff * 0.18, null, disableAnimation: true);
-    }
+    // 设置页滚动使用 ScrollViewer 原生行为（自定义平滑会与框架的按行滚轮冲突，导致抽搐）。
 
     private void SwitchPage(FrameworkElement? outgoing, FrameworkElement incoming)
     {
