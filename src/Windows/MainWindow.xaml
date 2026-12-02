@@ -419,6 +419,18 @@
                         </StackPanel>
                         <StackPanel Spacing="8">
                             <TextBlock x:Name="AboutVersionText" FontSize="13" TextWrapping="Wrap" />
+                            <StackPanel Orientation="Horizontal" Spacing="12">
+                                <Button x:Name="CheckUpdateButton" Click="CheckUpdateButton_Click">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon Glyph="&#xE895;" FontSize="14" />
+                                        <TextBlock Text="检查更新" />
+                                    </StackPanel>
+                                </Button>
+                                <ProgressRing x:Name="UpdateCheckRing" Width="16" Height="16" IsActive="False"
+                                              Visibility="Collapsed" VerticalAlignment="Center" />
+                                <TextBlock x:Name="AboutUpdateStatus" FontSize="12" Opacity="0.7"
+                                           VerticalAlignment="Center" TextWrapping="Wrap" />
+                            </StackPanel>
                             <HyperlinkButton Content="GitHub · Apkeniqo/Moonlight-WinUI"
                                              Click="AboutGithubLink_Click" Padding="0" />
                             <TextBlock Text="本软件遵循 GPLv3 许可协议；串流协议基于 Moonlight（GPLv3）。"

@@ -309,6 +309,18 @@ SettingsHost(Grid)
 2. `SettingsViewport` 是 `Grid` 且无 `Background` → **不参与命中测试**，滚轮收不到。
    必须 `Background="Transparent"`。
 
+### 1.1.61 —— 关于页检查更新（应用内下载）
+
+- **新增**：关于页「检查更新」按钮 → 取 GitHub `releases/latest` 比对版本：
+  - 有更新 → 「发现新版本」对话框（更新说明 + **下载并安装** / 打开 GitHub / 取消）；
+  - 无更新 → 「已是最新版本」。
+- **应用内下载**：流式下载安装包 + 百分比进度；下载完自动启动安装程序。
+  - 目录候选：`exe 目录\update` → `%LOCALAPPDATA%\MoonlightForPC\update` → `%TEMP%\MoonlightForPC-update`
+    （实测本机只有 **exe 目录**可写，`%LOCALAPPDATA%` 和 Temp 下建目录会被拒）。
+  - 校验 `Content-Length`：下完字节不足则删掉并提示「下载不完整」
+    （实测经代理下载会被截断到 6.8MB，不校验就会去跑一个坏安装包）。
+- **坑**：`ContentDialog.MaxWidth` 会让 WinUI 3 对话框定位偏左，别设。
+
 ### 1.1.60 —— 串流触控“完全没反应”
 
 - **现象**：串流画面里手指点按/拖动完全没反应。

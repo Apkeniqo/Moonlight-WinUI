@@ -1021,6 +1021,302 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    // ---------------- 检查更新 ----------------
+
+    private bool _updateChecking;
+
+    private sealed record ReleaseAsset(string Name, string Url);
+    private sealed record ReleaseInfo(string Tag, string HtmlUrl, string Body, List<ReleaseAsset> Assets);
+
+    private async void CheckUpdateButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_updateChecking)
+        {
+            return;
+        }
+
+        _updateChecking = true;
+        CheckUpdateButton.IsEnabled = false;
+        UpdateCheckRing.Visibility = Visibility.Visible;
+        UpdateCheckRing.IsActive = true;
+        AboutUpdateStatus.Text = "正在检查更新…";
+
+        try
+        {
+            var rel = await FetchLatestReleaseAsync();
+            if (rel is null)
+            {
+                AboutUpdateStatus.Text = string.Empty;
+                await ShowInfoDialogAsync("检查更新失败", "无法访问 GitHub，请检查网络（或代理）后重试。");
+                return;
+            }
+
+            var remote = ParseVersion(rel.Tag);
+            var local = ParseVersion(AppVersion.Current);
+            var isNewer = remote is not null && local is not null && remote > local;
+            LogDiag($"update check: local={AppVersion.Current} remote={rel.Tag} result={(isNewer ? "new" : "up-to-date")}");
+
+            if (!isNewer)
+            {
+                AboutUpdateStatus.Text = string.Empty;
+                await ShowInfoDialogAsync("已是最新版本", $"当前版本 v{AppVersion.Current}，没有可用更新。");
+                return;
+            }
+
+            AboutUpdateStatus.Text = $"发现新版本 {rel.Tag}";
+            switch (await ShowUpdatePromptAsync(rel))
+            {
+                case "download":
+                    await DownloadInstallerAsync(rel);
+                    break;
+
+                case "github":
+                    await Windows.System.Launcher.LaunchUriAsync(new Uri(rel.HtmlUrl));
+                    AboutUpdateStatus.Text = string.Empty;
+                    break;
+
+                default:
+                    AboutUpdateStatus.Text = string.Empty;
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            LogDiag($"update: failed {ex.Message}");
+            AboutUpdateStatus.Text = string.Empty;
+            await ShowInfoDialogAsync("检查更新失败", ex.Message);
+        }
+        finally
+        {
+            UpdateCheckRing.IsActive = false;
+            UpdateCheckRing.Visibility = Visibility.Collapsed;
+            CheckUpdateButton.IsEnabled = true;
+            _updateChecking = false;
+        }
+    }
+
+    /// <summary>取 GitHub 最新 release（公开仓库，无需 token）。失败返回 null。</summary>
+    private static async Task<ReleaseInfo?> FetchLatestReleaseAsync()
+    {
+        try
+        {
+            using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("MoonlightForPC/" + AppVersion.Current);
+            http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+
+            var json = await http.GetStringAsync("https://api.github.com/repos/Apkeniqo/Moonlight-WinUI/releases/latest");
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            var root = doc.RootElement;
+
+            var tag = root.TryGetProperty("tag_name", out var t) ? (t.GetString() ?? string.Empty) : string.Empty;
+            var htmlUrl = root.TryGetProperty("html_url", out var u) ? (u.GetString() ?? string.Empty) : string.Empty;
+            var body = root.TryGetProperty("body", out var b) ? (b.GetString() ?? string.Empty) : string.Empty;
+
+            var assets = new List<ReleaseAsset>();
+            if (root.TryGetProperty("assets", out var arr) && arr.ValueKind == System.Text.Json.JsonValueKind.Array)
+            {
+                foreach (var a in arr.EnumerateArray())
+                {
+                    var name = a.TryGetProperty("name", out var n) ? (n.GetString() ?? string.Empty) : string.Empty;
+                    var url = a.TryGetProperty("browser_download_url", out var d) ? (d.GetString() ?? string.Empty) : string.Empty;
+                    if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(url))
+                    {
+                        assets.Add(new ReleaseAsset(name, url));
+                    }
+                }
+            }
+
+            return string.IsNullOrEmpty(tag) ? null : new ReleaseInfo(tag, htmlUrl, body, assets);
+        }
+        catch (Exception ex)
+        {
+            LogDiag($"update: fetch failed {ex.Message}");
+            return null;
+        }
+    }
+
+    private static Version? ParseVersion(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        var s = text.Trim().TrimStart('v', 'V');
+        var cut = s.IndexOfAny(new[] { '-', '+' });
+        if (cut > 0)
+        {
+            s = s[..cut];
+        }
+
+        return Version.TryParse(s, out var v) ? v : null;
+    }
+
+    private async Task<string> ShowUpdatePromptAsync(ReleaseInfo rel)
+    {
+        var body = string.IsNullOrWhiteSpace(rel.Body) ? "（该版本未提供更新说明）" : TrimReleaseBody(rel.Body);
+        var dialog = new ContentDialog
+        {
+            Title = $"发现新版本 {rel.Tag}",
+            Content = new ScrollViewer
+            {
+                MaxHeight = 220,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Content = new TextBlock
+                {
+                    Text = body,
+                    TextWrapping = TextWrapping.Wrap,
+                    FontSize = 12,
+                },
+            },
+            PrimaryButtonText = "下载并安装",
+            SecondaryButtonText = "打开 GitHub",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = Content.XamlRoot,
+        };
+
+        return (await dialog.ShowAsync()) switch
+        {
+            ContentDialogResult.Primary => "download",
+            ContentDialogResult.Secondary => "github",
+            _ => "cancel",
+        };
+    }
+
+    private static string TrimReleaseBody(string body)
+    {
+        var text = body.Replace("\r\n", "\n").Trim();
+        return text.Length > 1500 ? text[..1500] + "\n\n…（完整说明见 GitHub）" : text;
+    }
+
+    private async Task ShowInfoDialogAsync(string title, string message)
+    {
+        var dialog = new ContentDialog
+        {
+            Title = title,
+            Content = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap },
+            CloseButtonText = "确定",
+            XamlRoot = Content.XamlRoot,
+        };
+        await dialog.ShowAsync();
+    }
+
+    private async Task<bool> ShowConfirmDialogAsync(string title, string message, string yes, string no)
+    {
+        var dialog = new ContentDialog
+        {
+            Title = title,
+            Content = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap },
+            PrimaryButtonText = yes,
+            CloseButtonText = no,
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = Content.XamlRoot,
+        };
+        return await dialog.ShowAsync() == ContentDialogResult.Primary;
+    }
+
+    /// <summary>下载安装包到临时目录，完成后可立即运行。</summary>
+    private async Task DownloadInstallerAsync(ReleaseInfo rel)
+    {
+        var asset = rel.Assets.FirstOrDefault(a => a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
+        if (asset is null)
+        {
+            AboutUpdateStatus.Text = string.Empty;
+            await ShowInfoDialogAsync("没有可下载的安装包", "该版本未提供安装包，请到 GitHub 页面手动下载。");
+            return;
+        }
+
+        // 每次用独立子目录：同名旧目录可能属于别的账户/被占用，直接写会 Access denied
+        // 优先放应用自己的数据目录（系统临时目录在部分环境会被拦截），失败再退回 Temp。
+        var candidates = new System.Collections.Generic.List<string>
+        {
+            // exe 同目录（便携/开发版可写；这可能是应用唯一确定能写的目录）
+            System.IO.Path.Combine(AppContext.BaseDirectory, "update"),
+            System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MoonlightForPC", "update"),
+            System.IO.Path.Combine(System.IO.Path.GetTempPath(), "MoonlightForPC-update"),
+        };
+
+        string? dir = null;
+        foreach (var baseDir in candidates)
+        {
+            try
+            {
+                dir = System.IO.Path.Combine(baseDir, DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+                System.IO.Directory.CreateDirectory(dir);
+                break;
+            }
+            catch (Exception ex)
+            {
+                LogDiag($"update: prepare dir failed {baseDir}: {ex.Message}");
+                // %LOCALAPPDATA% 的日志可能写不进去，同时往 exe 目录记一份（实测那里可写）
+                try
+                {
+                    System.IO.File.AppendAllText(
+                        System.IO.Path.Combine(AppContext.BaseDirectory, "update.log"),
+                        $"{DateTime.Now:HH:mm:ss.fff} prepare dir failed {baseDir}: {ex.GetType().Name} {ex.Message}{Environment.NewLine}");
+                }
+                catch { }
+                dir = null;
+            }
+        }
+
+        if (dir is null)
+        {
+            AboutUpdateStatus.Text = string.Empty;
+            await ShowInfoDialogAsync("无法准备下载目录", "本地数据目录和临时目录都不可写，请到 GitHub 页面手动下载。");
+            return;
+        }
+        var file = System.IO.Path.Combine(dir, asset.Name);
+
+        try
+        {
+            using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromMinutes(30) };
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("MoonlightForPC/" + AppVersion.Current);
+
+            using var resp = await http.GetAsync(asset.Url, System.Net.Http.HttpCompletionOption.ResponseHeadersRead);
+            resp.EnsureSuccessStatusCode();
+            var total = resp.Content.Headers.ContentLength ?? 0;
+
+            long read = 0;
+            await using (var src = await resp.Content.ReadAsStreamAsync())
+            await using (var dst = System.IO.File.Create(file))
+            {
+                var buf = new byte[81920];
+                int n;
+                while ((n = await src.ReadAsync(buf)) > 0)
+                {
+                    await dst.WriteAsync(buf.AsMemory(0, n));
+                    read += n;
+                    AboutUpdateStatus.Text = total > 0
+                        ? $"正在下载 {read * 100.0 / total:F0}%（{read / 1048576.0:F1} / {total / 1048576.0:F1} MB）"
+                        : $"正在下载 {read / 1048576.0:F1} MB";
+                }
+            }
+
+            // 校验完整性：网络/代理中断时流会提前 EOF，不检查就会把半截安装包当成功
+            if (total > 0 && read != total)
+            {
+                try { System.IO.File.Delete(file); } catch { }
+                AboutUpdateStatus.Text = string.Empty;
+                LogDiag($"update: incomplete {read}/{total} bytes");
+                await ShowInfoDialogAsync("下载不完整",
+                    $"只收到 {read / 1048576.0:F1} MB / {total / 1048576.0:F1} MB，可能网络中断或被代理截断。请重试，或到 GitHub 页面手动下载。");
+                return;
+            }
+
+            AboutUpdateStatus.Text = "下载完成，正在启动安装程序…";
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file) { UseShellExecute = true });
+            AboutUpdateStatus.Text = "安装程序已启动";
+        }
+        catch (Exception ex)
+        {
+            LogDiag($"update: download failed {ex.Message}");
+            AboutUpdateStatus.Text = string.Empty;
+            await ShowInfoDialogAsync("下载失败", ex.Message + "\n\n可到 GitHub 页面手动下载。");
+        }
+    }
+
     private void DeleteResolutionButton_Click(object sender, RoutedEventArgs e)
     {
         if (ResolutionBox.SelectedItem is not ComboBoxItem item ||
