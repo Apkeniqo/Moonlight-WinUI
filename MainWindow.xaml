@@ -69,7 +69,7 @@
                     <!-- 电脑卡片：左侧偏上，横向排列 -->
                     <ItemsControl x:Name="DeviceList" Grid.Row="1" HorizontalContentAlignment="Stretch"
                                   HorizontalAlignment="Stretch" VerticalAlignment="Top"
-                                  Margin="0,56,0,0">
+                                  Margin="0,20,0,0">
                         <!-- 重排动画：位置变化时由系统补间（拖动窗口换行也走这个） -->
                         <ItemsControl.ItemContainerTransitions>
                             <TransitionCollection>
