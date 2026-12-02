@@ -1511,6 +1511,10 @@ static bool IsTouchSimulatedMouse()
 extern "C" int MS_TouchSupported(void);
 extern "C" int MS_SendTouch(int type, unsigned int pointerId, float x, float y);
 
+// 最近一次收到 WM_TOUCH 的时刻：用来判断触摸是否真的走 WM_TOUCH 路径。
+// WinUI 3 进程可能启用 mouse-in-pointer，触摸改走 WM_POINTER*，此时 WM_TOUCH 一次都不来。
+static DWORD g_lastWmTouchTick = 0;
+
 LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     // 触摸屏会同时产生 WM_TOUCH 和"模拟鼠标消息"。主机支持触摸时，
@@ -1522,6 +1526,33 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP;
     if (isMouseMsg && IsTouchSimulatedMouse() && MS_TouchSupported())
     {
+        const DWORD now = GetTickCount();
+        if (g_lastWmTouchTick != 0 && now - g_lastWmTouchTick < 500)
+        {
+            return 0;   // WM_TOUCH 路径在正常工作：丢弃模拟鼠标，避免单击两次
+        }
+
+        // 兜底：近期没收到 WM_TOUCH（触摸被 pointer 消息接管的进程）→ 用鼠标消息合成触摸。
+        // 否则模拟鼠标被丢掉、触摸又没发，画面会完全没反应。
+        POINT pt = {};
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+        RECT rc = {};
+        GetClientRect(hwnd, &rc);
+        const float cw = (float)(rc.right > 0 ? rc.right : 1);
+        const float ch = (float)(rc.bottom > 0 ? rc.bottom : 1);
+        const float x = (float)pt.x / cw;
+        const float y = (float)pt.y / ch;
+
+        static bool synthDown = false;
+        int type = 3;
+        if (msg == WM_LBUTTONDOWN) { type = 1; synthDown = true; }
+        else if (msg == WM_LBUTTONUP) { type = 2; synthDown = false; }
+        else if (!synthDown) { return 0; }
+
+        SLogTouch("synth touch from mouse msg=0x%x type=%d at %.4f,%.4f client=%dx%d",
+                  (unsigned)msg, type, x, y, (int)cw, (int)ch);
+        MS_SendTouch(type, 9001u, x, y);
         return 0;
     }
     switch (msg)
@@ -1576,6 +1607,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         const UINT count = rawCount < 10 ? rawCount : 10;
         if (GetTouchInputInfo((HTOUCHINPUT)lp, count, inputs, sizeof(TOUCHINPUT)))
         {
+            g_lastWmTouchTick = GetTickCount();
             SLogTouch("WM_TOUCH count=%u rawCount=%u hwnd=%p", count, rawCount, (void*)hwnd);
             RECT rc = {};
             GetClientRect(hwnd, &rc);
@@ -1652,6 +1684,61 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
             CloseTouchInputHandle((HTOUCHINPUT)lp);
             return 0;
+        }
+        break;
+    }
+
+    case WM_POINTERDOWN:
+    case WM_POINTERUPDATE:
+    case WM_POINTERUP:
+    {
+        // 部分 WinUI 3 进程启用 mouse-in-pointer：触摸只发 WM_POINTER*，不再发 WM_TOUCH。
+        // 这里把触摸/笔转给主机；鼠标类型交给原有鼠标路径（DefWindowProc 会合成鼠标消息）。
+        const bool hostTouch = MS_TouchSupported() != 0;
+        const UINT32 pid = GET_POINTERID_WPARAM(wp);
+        POINTER_INFO pi = {};
+        if (!GetPointerInfo(pid, &pi))
+        {
+            break;
+        }
+
+        if (pi.pointerType != PT_TOUCH && pi.pointerType != PT_PEN)
+        {
+            break;
+        }
+
+        if (msg == WM_POINTERUPDATE && (pi.pointerFlags & POINTER_FLAG_INCONTACT) == 0)
+        {
+            break;   // 悬停的笔不当作拖动
+        }
+
+        RECT rc = {};
+        GetClientRect(hwnd, &rc);
+        const float cw = (float)(rc.right > 0 ? rc.right : 1);
+        const float ch = (float)(rc.bottom > 0 ? rc.bottom : 1);
+        POINT pt = pi.ptPixelLocation;
+        ScreenToClient(hwnd, &pt);
+        float x = (float)pt.x / cw;
+        float y = (float)pt.y / ch;
+        if (x < 0.0f) { x = 0.0f; } else if (x > 1.0f) { x = 1.0f; }
+        if (y < 0.0f) { y = 0.0f; } else if (y > 1.0f) { y = 1.0f; }
+
+        int type = 3;
+        if (msg == WM_POINTERDOWN) { type = 1; }
+        else if (msg == WM_POINTERUP) { type = 2; }
+
+        static std::atomic<int> pointerLogTick{ 0 };
+        if (type != 3 || (++pointerLogTick % 20) == 0)
+        {
+            SLogTouch("WM_POINTER msg=0x%x type=%d pid=%u raw=%ld,%ld norm=%.4f,%.4f client=%dx%d hostTouch=%d",
+                      (unsigned)msg, type, (unsigned)pid, (long)pi.ptPixelLocation.x, (long)pi.ptPixelLocation.y,
+                      x, y, (int)cw, (int)ch, (int)hostTouch);
+        }
+
+        if (hostTouch)
+        {
+            MS_SendTouch(type, (unsigned)pid, x, y);
+            return 0;   // 触摸已发送，别再让系统合成鼠标（否则单击两次）
         }
         break;
     }

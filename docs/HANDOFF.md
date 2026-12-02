@@ -22,7 +22,7 @@ Windows 上能用的 Moonlight 客户端：WinUI 3 界面 + 独立 Win32 串流�
 | 独立 Win32 串流窗口（标题栏、全屏、比例适配、材质） | ✅ |
 | D3D11VA 解码 + NV12 上屏（H.264 / HEVC / AV1） | ✅ |
 | Opus → WASAPI 音频 | ✅ |
-| 键鼠 / 指针锁定 / 多点触控 | ✅（触控受输入源限制，见 §5） |
+| 键鼠 / 指针锁定 / 多点触控 | ✅ 双路径（`WM_TOUCH` + `WM_POINTER*`），受输入源限制见 §5 |
 | 控制面板（分辨率 / 码率 / 全屏 / 主机缩放） | ✅ |
 | 性能浮窗（位置 / 透明度 / 前台置顶） | ✅ |
 | 剪贴板（文本 + 图片） | ✅ |
@@ -133,10 +133,10 @@ C# 立即重算面板位置。早期用 120ms 轮询，拖动时明显滞后。
 不能用 `GetSystemMetrics × RasterizationScale`：进程是 per-monitor v2 DPI-aware，
 `GetSystemMetrics` 已经是物理像素，再乘缩放会放大 1.5 倍。
 
-**触摸**：`RegisterTouchWindow(TWF_FINETOUCH)` + `WM_TOUCH` → `LiSendTouchEvent`（每指一个 `pointerId`）。
+**触摸**：双路径 —— `RegisterTouchWindow(TWF_FINETOUCH)` + `WM_TOUCH`，以及 `WM_POINTER*`（部分 WinUI 3 进程启用 mouse-in-pointer，触摸只发 pointer 消息、`WM_TOUCH` 一次都不来），两条都归一化后走 `LiSendTouchEvent`（每指一个 `pointerId`）。
 坐标要判别"屏幕坐标 / 窗口坐标"（实测 `TOUCHINPUT` 给的是屏幕坐标），减去 `ClientToScreen` 原点；
 主机支持触摸时吞掉触摸模拟出来的鼠标消息（`GetMessageExtraInfo() & 0xFFFFFF00 == 0xFF515700`），
-**但只能过滤鼠标消息** —— 把 `WM_TOUCH` 也过滤掉会退化成单点。
+但**必须先确认 500ms 内真的收到过 `WM_TOUCH`**：否则鼠标被丢、触摸又没发，画面会完全没反应 —— 这时用模拟鼠标消息合成触摸兜底（见 §4 #12）。
 
 **配对身份**：客户端证书 + `creds/uniqueid.txt` 是全局的一份，与主机地址无关。
 Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
@@ -169,7 +169,7 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 | 9 | 控制面板拖动时跟不上 | 120ms 轮询 | native `WM_MOVE/WM_SIZE` 回调 |
 | 10 | 触控位置漂移 | `TOUCHINPUT` 给的是屏幕坐标，却按窗口尺寸归一化 | 判别后减去 `ClientToScreen` 原点 |
 | 11 | 双指只剩单点 | 用了 `TWF_WANTPALM`（要求手掌拒绝） | 改 `TWF_FINETOUCH` |
-| 12 | 单击触发两次 | 触摸同时产生 `WM_TOUCH` 和模拟鼠标消息 | 过滤带 `0xFF5157xx` 签名的**鼠标**消息 |
+| 12 | 单击触发两次 / 触控完全没反应 | 触摸同时产生 `WM_TOUCH` 和模拟鼠标消息；只丢鼠标、不看 `WM_TOUCH` 是否真到过，pointer 路径下会两边都丢 | 过滤带 `0xFF5157xx` 签名的鼠标消息，但仅限 500ms 内收到过 `WM_TOUCH`；否则用鼠标消息合成触摸 |
 | 13 | 长按出现两个指示标 | 系统触摸反馈（长按圆环）叠在远程光标上 | `SetWindowFeedbackSetting` 关掉全套触摸反馈 |
 | 14 | 150% 缩放下本机分辨率变 3840×2400 | `GetSystemMetrics × RasterizationScale` 重复放大 | `ScreenInfo.PrimaryPixels()` |
 | 15 | 最外侧应用卡片悬停被裁 | `FluentCard` 的 slot 等于卡片尺寸，放大 5% 溢出 | slot = 卡片 × 1.05，模板宽度用 `SlotWidth` |
@@ -219,7 +219,6 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 **P2（打磨）**
 - 关于页 / 应用图标 / 暗色标题栏一致性
 - 性能浮窗更多指标（解码耗时、丢帧率）
-- 真实多点触控设备上的回归测试
 
 ---
 
@@ -309,6 +308,23 @@ SettingsHost(Grid)
    指针位置不再属于它 → **只能滚一次**。必须挂在不移动的 `SettingsViewport`。
 2. `SettingsViewport` 是 `Grid` 且无 `Background` → **不参与命中测试**，滚轮收不到。
    必须 `Background="Transparent"`。
+
+### 1.1.60 —— 串流触控“完全没反应”
+
+- **现象**：串流画面里手指点按/拖动完全没反应。
+- **日志证据**：12-01 17:24–17:33 触摸正常（`WM_TOUCH count=1` + `touch type=1 … norm=…`）；
+  之后每次串流只剩 `RegisterTouchWindow=1`，再没有 `WM_TOUCH`。
+- **根因**：两条路都断了 ——
+  1. 主机支持触摸时，代码无条件丢弃“触摸模拟的鼠标消息”（防单击两次）；
+  2. 但部分 WinUI 3 进程触摸只走 `WM_POINTER*`，`WM_TOUCH` 一次都不来。
+  于是触摸没发到主机、模拟鼠标又被丢 → 画面完全没反应。
+- **修法**（`native/mlrender.cpp`）：
+  - 新增 `WM_POINTERDOWN/UPDATE/UP` 处理：`GetPointerInfo` 取触摸/笔，归一化后 `MS_SendTouch`；
+    鼠标类型仍走原鼠标路径（`break` 交给 DefWindowProc）。
+  - 丢弃模拟鼠标前检查 `g_lastWmTouchTick`：500ms 内收到过 `WM_TOUCH` 才丢；
+    否则用模拟鼠标消息合成触摸（`synth touch from mouse`），杜绝“两边都没有”。
+  - 日志补 `WM_POINTER …` / `synth touch from mouse …`，一眼看出走哪条路径。
+- **验证**：用户实测串流触控正常（点按/拖动）。
 
 ### 1.1.59 —— 设置页滚动/触屏 + 卡片视觉微调
 
