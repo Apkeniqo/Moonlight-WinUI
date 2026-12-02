@@ -4,7 +4,7 @@
 > 当前状态、代码在哪、为什么这么写、别再踩的坑、接下来做什么。
 > 逐日的过程记录见 [PROGRESS.md](PROGRESS.md) 与 `git log`；构建/使用入门见 [README.md](README.md)。
 
-**当前版本：`1.0.50`**（`VERSION` 文件是唯一来源）
+**当前版本：`1.1.54.1`**（`VERSION` 文件是唯一来源；未发版，等待卡片布局视觉确认）
 
 ---
 
@@ -150,6 +150,12 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 | 1 | 构建报 `MSB4062` | `dotnet` SDK 缺 PriGen 任务 | 用 VS 的 `MSBuild.exe` |
 | 2 | 首次调用 SDL 卡死 | `SDL2.dll` 是 sdl2-compat，内部要 `SDL3.dll` | 两个 DLL 必须同时存在 |
 | 3 | 启动即卡死 | `ApplyAppCardRows()` 在 ItemsPanel 未生成时无限重排 | 只在有应用时重试，最多 3 次 |
+| 4 | 设置页滚轮**只能滚一次** | 滚轮处理挂在被平移的 `SettingsPage` 上，命中区域跟着移走 | 挂到不移动的 `SettingsViewport` |
+| 5 | 设置页滚轮完全没反应 | `Grid` 无 `Background` 不参与命中测试 | `Background="Transparent"` |
+| 6 | 设置页滚动反向抽搐 | `ChangeView` 的框架动画被打断 + 框架仍在处理滚轮（`handledEventsToo`） | 放弃 `ScrollViewer`，自绘 `Grid + ScrollBar + TranslateTransform` |
+| 7 | 设置页刷新循环（8ms 一次） | `SettingsPage_SizeChanged` → 改 `ScrollBar` → 又触发 `SizeChanged` | 防重入标志 + 只在内容高度真变时刷新 |
+| 8 | 应用卡片尺寸反复算不准 | 输入用 `AppScroll.ActualHeight`，而它由 `VerticalAlignment="Center"` 变成内容高度 → 依赖环 | `Stretch` + 面板 DP 注入尺寸 + 四件套防循环 |
+| 9 | 切单行闪退 `LayoutCycleException` | 改卡片尺寸在 `SizeChanged` 同一次布局递归里立即再 measure | 改动推到 `DispatcherQueuePriority.Low`，并加 1epx 死区 |
 | 4 | 启动偶发崩溃（XAML `E_POINTER`） | 设置加载期间设置 `SelectedIndex` 触发了 `SelectionChanged` | 处理函数加 `_settingsReady` 守卫，材质在加载后延迟应用 |
 | 5 | 全屏只见上半屏 / 下面露桌面 | `g_fullscreen` 在 `SetWindowPos` 之后才置位 | 先置位再改窗口样式 |
 | 6 | 切「本机分辨率」串流卡死 | 控制面板把 `(0,0)` 直接下发，`LiSendDynamicResolution` 返回 -1 | 先解析成真实像素再发 |
@@ -186,6 +192,10 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 ---
 
 ## 6. 待办（按建议优先级）
+
+**立刻**
+- 人工确认 1.1.54.1 的双行卡片视觉（两行完整、行距≈列距×1.5），确认后主版本 +1 发版；
+- 远端机器 `DESKTOP-M9RGVD3` 复测「重复配对 / 已配对设备卡片不显示」（1.1.51 起的数据目录迁移 + 证书校验修复）。
 
 **P0（体验缺口）**
 - 手柄输入（SDL3 手柄子系统或 XInput），含热插拔
@@ -242,6 +252,11 @@ HTTP 侧 `/displays`、`/display-scale-options`、`POST /display-scale`、`/api/
 
 | 版本 | 内容 |
 |---|---|
+| 1.1.54.1 | 应用卡片布局结构性重做（见下节 1.1.52–1.1.54） |
+| 1.1.54.x | 双行卡片：行距 = 列距 × 1.5；卡片尺寸失准/裁切/LayoutCycle 修复 |
+| 1.1.53 | 电脑卡片上边距 56 → 20 |
+| 1.1.52 | 设置页自绘平滑滚动（见下节） |
+| 1.1.55 | 安装器静默安装沿用注册表里的已安装路径 |
 | 1.0.50 | 换 IP 判定改用本地 hostname（`PairStatus` 不可靠） |
 | 1.0.49 | 换 IP 不再强制重新配对（首版，判据有误） |
 | 1.0.48 | 应用卡片悬停放大不再被裁切 |
@@ -250,7 +265,82 @@ HTTP 侧 `/displays`、`/display-scale-options`、`POST /display-scale`、`/api/
 | 1.0.45 | 多点触控、触摸反馈关闭、单双击去重 |
 | 1.0.44–1.0.31 | 断线重连、性能浮窗层级、控制面板跟随、刷新按钮等 |
 
-### 1.0.51 —— 游戏鼠标支持（相对捕获）
+### 1.1.52 —— 设置页自绘平滑滚动（已定稿）
+
+**需求**：滚轮要跟手、连续、有惯性，同时不能破坏点击和滚动条。
+
+**为什么不能用 `ScrollViewer`**：框架内部是 `ScrollPresenter` 在滚轮，且它以
+`handledEventsToo` 订阅 —— 在内容元素上 `e.Handled = true` **拦不住**。结果是框架按行滚一次、
+我们逐帧 `ChangeView` 又滚一次，方向/距离不一致 → **反向抽搐**。
+改成 `VerticalScrollMode="Disabled"` 让框架不动也不行：此时 `ChangeView` 失效，
+只能用 Composition `Translation`，而 `Translation` **不参与命中测试**（设置项点不到）。
+
+**最终结构**（`MainWindow.xaml` + `MainWindow.xaml.cs`）：
+
+```
+SettingsHost(Grid)
+├─ SettingsViewport(Grid, Background=Transparent, PointerWheelChanged=…)
+│   └─ SettingsPage(StackPanel, RenderTransform=TranslateTransform)
+└─ SettingsScrollBar(ScrollBar, ValueChanged=…)
+```
+
+- 唯一状态：`_settingsTarget` ↔ `ScrollBar.Value` ↔ `Translate.Y`；
+- 滚轮只改目标值；动画用 `Storyboard + DoubleAnimation`（CubicEase EaseOut，160–300ms），
+  内容平移和滚动条**同一个 Storyboard 两条动画**，避免滚动条滞后；
+- 停滚 45ms 后按最后速度追加惯性（最多 320px）；
+- `RefreshSettingsScrollRange()` 有防重入标志：它会改 `ScrollBar.Maximum/Visibility`，
+  否则又会触发 `SizeChanged` 形成刷新循环（曾导致每 8ms 一次 `apply offset`）。
+
+**踩的坑**：
+1. 滚轮处理挂在 `SettingsPage` 上 → 它是被 `TranslateTransform` 平移的元素，滚动后命中区域跟着移走，
+   指针位置不再属于它 → **只能滚一次**。必须挂在不移动的 `SettingsViewport`。
+2. `SettingsViewport` 是 `Grid` 且无 `Background` → **不参与命中测试**，滚轮收不到。
+   必须 `Background="Transparent"`。
+
+### 1.1.54 —— 应用卡片布局结构性重做
+
+**症状链**：卡片过大/过小 → 第二行被裁 → 调数值反反复复 → 切单行直接闪退。
+
+**根因（三个叠加）**：
+
+1. `AppScroll` 是 `Grid.RowSpan="3"` + `VerticalAlignment="Center"`
+   → 高度 = 内容 `DesiredSize`，**会随卡片尺寸变化**。用它当输入算卡片尺寸 = 依赖环，
+   进而 `Microsoft.UI.Xaml.LayoutCycleException`（日志 `startup-error.txt` 可见）。
+2. 面板从 `children[i].DesiredSize` 反推槽位尺寸：`DesiredSize` **含 Margin**、
+   首帧还是 0、标题文本高度会抖 → 公式永远对不上。
+3. 卡片模板 `StackPanel` 高度由内容决定（标题换行/字体不同就变），与"固定行高"假设冲突。
+
+**最终实现**：
+
+- `HorizontalGridPanel`：槽位尺寸全部改 **DP 注入**
+  （`ItemWidth` / `ItemHeight` / `ColumnSpacing` / `RowSpacingRatio` / `ViewportWidth`）。
+  `MeasureOverride` 用 `ItemWidth/ItemHeight` measure 子元素，
+  列数 = `floor((ViewportWidth + cs + 0.5) / (iw + cs))`（横滚时 `availableSize.Width` 是 Infinity，必须外部注入），
+  高度 = `rows*ItemHeight + (rows-1)*RowSpacing`，**列数只影响宽度**（不形成垂直反馈）。
+- 卡片模板改固定高度 `Grid`：`Height = SlotHeight = CardHeight + 48`，
+  两行 `<RowDefinition Height="*"/>`（封面）+ `Height="40"`（标题），无上下 `Margin`。
+- `AppScroll` 改 `VerticalAlignment="Stretch"`，垂直居中交给内部 `ItemsControl`。
+- 公式（`UpdateAppCardSize`）：
+  ```
+  availH = AppScroll.ActualHeight - 32(ItemsControl Padding) - 1
+  rowSpacing = columnSpacing * 1.5
+  slotH  = (availH - (rows-1)*rowSpacing) / rows
+  coverH = floor(slotH - 48)          // 向下取整，宁可小 1px
+  coverW = round(coverH * 170/240)
+  校验：rows*slotH + (rows-1)*rowSpacing <= availH，否则保持上次尺寸
+  ```
+- 防循环四件套：请求合并（`_cardUpdateQueued`）+ `DispatcherQueuePriority.Low` 异步 +
+  1epx 死区（`_lastCardAvailable`）+ 重入保护。
+
+**验证日志**（`%LOCALAPPDATA%\MoonlightForPC\app.log`）：
+```
+app cards: availH=333 rowGap=30 rows=2 coverH=103 coverW=73 slotH=151 panelH=332
+```
+`panelH(332) ≤ availH(333)`、只重排 2 次 → 无循环、无裁切。
+
+**遗留**：视觉确认（两行是否完整、行距是否明显大于列距）仍需人工看一眼。
+
+### 1.1.54 —— 游戏鼠标支持（相对捕获）
 
 - **现象**：进入 3D 游戏后光标不隐藏、视角不随鼠标转动。
 - **原因**：`TryEnterPointerLock()` 在 `AbsoluteMouse == true`（默认）时直接 `return false`，
