@@ -5,7 +5,7 @@
 **Windows 上的 Moonlight / Sunshine 串流客户端**
 WinUI 3 界面 + 原生 Win32 渲染窗口
 
-![version](https://img.shields.io/badge/version-1.1.42-blue)
+![version](https://img.shields.io/badge/version-1.1.60-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
@@ -53,7 +53,7 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 | 输入 | 键盘、鼠标（绝对 / 相对两种模式、自动指针锁定、滚轮、灵敏度、左右键交换） |
 | 光标 | 本地光标模式（主机推送形状）与视频内合成两种方式 |
 | 剪贴板 | 文本与图片双向同步（`0x5508`） |
-| 触控 | 多点触控上报（坐标按视频区归一化） |
+| 触控 | 多点触控：`WM_TOUCH` + `WM_POINTER*` 双路径上报（坐标按视频区归一化） |
 | 性能浮窗 | FPS / 码率 / 网络延迟 / 丢包 / 解码耗时，位置与透明度可调 |
 | 断线重连 | 主机退出或网络中断后自动重连（5 次），带遮罩进度提示 |
 
@@ -64,6 +64,9 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 - 开屏过渡、页面切换动画（按 Windows 官方 Page Refresh 规范实现）；
 - 电脑页与应用页统一的刷新按钮与在线状态探测；
 - 配对流程（PIN + 客户端证书）、应用列表与封面、远程结束运行中的应用；
+- 已配对主机再次添加时直接更换地址，不再重复配对；
+- 单实例启动：重复启动直接激活已运行窗口；
+- 设置页支持鼠标滚轮、拖条与触屏拖动（带惯性）；
 - Wake-on-LAN 远程唤醒。
 
 ### 安装与维护
@@ -85,10 +88,10 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 
 ```powershell
 # 静默安装到默认路径
-MoonlightForPC-Setup-1.1.42.exe /silent
+MoonlightForPC-Setup-1.1.60.exe /silent
 
 # 静默安装到指定路径
-MoonlightForPC-Setup-1.1.42.exe /silent /dir="D:\Apps\Moonlight For PC"
+MoonlightForPC-Setup-1.1.60.exe /silent /dir="D:\Apps\Moonlight For PC"
 
 # 卸载
 & "C:\Program Files\Moonlight For PC\Uninstall.exe" /uninstall
@@ -132,6 +135,8 @@ build-pairtls.bat     :: pairtls.dll（OpenSSL HTTPS 客户端）
 
 ### 2. 编译主程序
 
+也可以直接跑仓库根的 `build.bat`（自动查找 VS 的 MSBuild，`-restore` 全量编译）。
+
 > 必须使用 Visual Studio 自带的 MSBuild；`dotnet build` 缺少 PriGen 任务，会报 `MSB4062`。
 
 ```powershell
@@ -152,21 +157,23 @@ powershell -ExecutionPolicy Bypass -File tools\package-release.ps1
 
 ```
 MoonlightWinUI (C# / WinUI 3)
-├── MainWindow            主窗口：电脑列表、应用列表、设置、配对
-├── StreamWindow          串流窗口：视频承载、HUD、控制面板
-├── ControlWindow         无边框控制面板
-├── VideoSurface          native 层互操作封装（P/Invoke）
-├── HostApi / Pairing     主机 HTTP 接口与配对流程
-├── HostStore             电脑列表持久化
+├── App.xaml(.cs)          应用入口、单实例互斥、Splash 与窗口启动
+├── src/
+│   ├── Windows/           主窗口、串流窗口、控制面板
+│   ├── Net/               主机 HTTP 与配对（HostApi / Pairing / NativeTls / HostStore / WakeOnLan）
+│   ├── Streaming/         串流封装与设置（VideoSurface / StreamSettings / GamepadInput / ScreenInfo）
+│   ├── Ui/                应用卡片与布局面板（FluentCard / HorizontalGridPanel / AdaptiveWrapPanel）
+│   └── Interop/           Win32 输入与窗口子类化
+├── docs/                  开发文档（HANDOFF / CARD-LAYOUT / PROGRESS）与截图
 └── native/
-    ├── mlrender.cpp      D3D11 解码、纹理上屏、子窗口与输入
-    ├── mlsession.cpp     moonlight-common-c 会话封装、扩展消息
-    ├── mlaudio.cpp       Opus 解码 + WASAPI 播放
-    ├── streamwin.cpp     Win32 串流窗口（标题栏、全屏、比例、材质、重连遮罩）
-    ├── hud.cpp           性能浮层
-    ├── perfcard.cpp      性能卡片浮窗
-    ├── pairtls.cpp       OpenSSL HTTPS 请求（配对 / 剪贴板）
-    └── third_party/      第三方依赖（moonlight-common-c、FFmpeg 头文件等）
+    ├── mlrender.cpp       D3D11 解码、纹理上屏、子窗口与输入（含触控/鼠标转发）
+    ├── mlsession.cpp      moonlight-common-c 会话封装、扩展消息
+    ├── mlaudio.cpp        Opus 解码 + WASAPI 播放
+    ├── streamwin.cpp      Win32 串流窗口（标题栏、全屏、比例、材质、重连遮罩）
+    ├── hud.cpp            性能浮层
+    ├── perfcard.cpp       性能卡片浮窗
+    ├── pairtls.cpp        OpenSSL HTTPS 请求（配对 / 剪贴板）
+    └── third_party/       第三方依赖（moonlight-common-c、FFmpeg 头文件等）
 ```
 
 ## 协议扩展
@@ -192,7 +199,7 @@ HTTP 侧接口：
 - **仅支持 Windows x64**；
 - **无手柄输入**（XInput / DInput 尚未实现）；
 - **无 mDNS 自动发现**，主机需手动添加；
-- **多点触控依赖输入源**：客户端支持多点上报，但触摸设备或转发层只产生单点时，系统侧只会派发一个触点；
+- **多点触控依赖输入源**：客户端同时处理 `WM_TOUCH` 与 `WM_POINTER*` 两条上报路径，但触摸设备或转发层只产生单点时，系统侧只会派发一个触点；
 - **HDR 与麦克风**尚未支持。
 
 ## 路线图
@@ -200,7 +207,6 @@ HTTP 侧接口：
 | 功能 | 状态 |
 |---|---|
 | 手柄支持（XInput / DInput） | 规划中 |
-| 多点触控完善 | 规划中 |
 | HDR 支持 | 规划中 |
 | 麦克风支持 | 规划中 |
 
