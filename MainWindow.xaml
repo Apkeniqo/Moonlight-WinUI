@@ -175,18 +175,22 @@
                 </Grid>
 
                 <!-- ================= 设置页 ================= -->
-                <ScrollViewer x:Name="SettingsHost" Visibility="Collapsed"
-                              VerticalScrollBarVisibility="Auto"
-                              VerticalScrollMode="Enabled"
-                              HorizontalScrollBarVisibility="Disabled"
-                              HorizontalScrollMode="Disabled">
-
-                    <ScrollViewer.Transitions>
-                        <TransitionCollection>
-                            <EntranceThemeTransition FromVerticalOffset="24" IsStaggeringEnabled="False" />
-                        </TransitionCollection>
-                    </ScrollViewer.Transitions>
-                    <StackPanel x:Name="SettingsPage" Spacing="16">
+                <!-- 自绘滚动：Grid + 原生 ScrollBar + TranslateTransform 平移内容
+                     （参考 Ghost-Downloader 的平滑滚动：唯一状态是滚动条的值，
+                       滚轮只改目标值，动画负责插值；不用 ScrollViewer 避免滚轮双处理） -->
+                <Grid x:Name="SettingsHost" Visibility="Collapsed"
+                      SizeChanged="SettingsHost_SizeChanged">
+                    <Grid x:Name="SettingsViewport">
+                        <Grid.Transitions>
+                            <TransitionCollection>
+                                <EntranceThemeTransition FromVerticalOffset="24" IsStaggeringEnabled="False" />
+                            </TransitionCollection>
+                        </Grid.Transitions>
+                        <StackPanel x:Name="SettingsPage" Spacing="16"
+                                    PointerWheelChanged="SettingsPage_PointerWheelChanged">
+                            <StackPanel.RenderTransform>
+                                <TranslateTransform x:Name="SettingsTranslate" />
+                            </StackPanel.RenderTransform>
                     <StackPanel Spacing="4">
                         <TextBlock Text="串流设置" FontSize="20" FontWeight="SemiBold" />
                         <TextBlock Text="下一次连接生效。主机会按自己的能力调整实际编码参数。"
@@ -361,8 +365,15 @@
                     <TextBlock x:Name="SettingsPathText" Opacity="0.45" FontSize="12"
                                TextWrapping="Wrap" />
 
-                </StackPanel>
-                </ScrollViewer>
+                        </StackPanel>
+                    </Grid>
+
+                    <ScrollBar x:Name="SettingsScrollBar" Orientation="Vertical"
+                               HorizontalAlignment="Right" VerticalAlignment="Stretch"
+                               Width="12" Margin="0,4,2,4"
+                               IndicatorMode="MouseIndicator"
+                               ValueChanged="SettingsScrollBar_ValueChanged" />
+                </Grid>
 
                 <!-- ================= 关于页 ================= -->
                 <ScrollViewer x:Name="AboutHost" Visibility="Collapsed"

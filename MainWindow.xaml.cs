@@ -126,6 +126,8 @@ public sealed partial class MainWindow : Window
         // 串流中关闭主窗口 = 退出串流，先确认一下
         AppWindow.Closing += MainWindow_Closing;
 
+        InitSettingsSmoothScroll();
+
         // AppWindow.Resize 收的是物理像素；按工作区留边，别超过屏幕
         RootGrid.Loaded += (_, _) =>
         {
@@ -2023,6 +2025,199 @@ public sealed partial class MainWindow : Window
 
     // 设置页滚动：保持 ScrollViewer 原生行为（框架内部 ScrollPresenter 会用 handledEventsToo
     // 处理滚轮，自定义接管会与它叠加，出现反向跳动/抽搐）。
+
+    // ---------------- 设置页自绘滚动（参考 Ghost-Downloader 的平滑滚动） ----------------
+    // 唯一状态是"滚动条的值 + 内容平移"，滚轮只改目标值，动画负责插值。
+    // 用 TranslateTransform 平移（参与命中测试），不用 ScrollViewer（避免滚轮被框架重复处理）。
+    private double _settingsTarget;
+    private bool _settingsAnimating;
+    private long _settingsLastWheelTick;
+    private double _settingsWheelSpeed;
+    private DispatcherTimer? _settingsWheelStopTimer;
+    private DispatcherTimer? _settingsAnimTimer;
+    private double _settingsAnimFrom;
+    private double _settingsAnimTo;
+    private long _settingsAnimStartMs;
+
+    private void InitSettingsSmoothScroll()
+    {
+        _settingsWheelStopTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
+        _settingsWheelStopTimer.Tick += (_, _) =>
+        {
+            _settingsWheelStopTimer?.Stop();
+            ApplySettingsInertia();
+        };
+
+        _settingsAnimTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
+        _settingsAnimTimer.Tick += (_, _) => SettingsAnimStep();
+    }
+
+    private double SettingsScrollMax()
+    {
+        var viewport = SettingsViewport.ActualHeight;
+        var content = SettingsPage.ActualHeight;
+        if (double.IsNaN(viewport) || double.IsNaN(content) || viewport <= 0 || content <= viewport)
+        {
+            return 0;
+        }
+
+        return content - viewport;
+    }
+
+    private void SettingsHost_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        // 视口裁剪：内容超出时只显示可见部分
+        try
+        {
+            SettingsViewport.Clip = new Microsoft.UI.Xaml.Media.RectangleGeometry
+            {
+                Rect = new Windows.Foundation.Rect(0, 0, SettingsHost.ActualWidth, SettingsHost.ActualHeight),
+            };
+        }
+        catch
+        {
+        }
+
+        var max = SettingsScrollMax();
+        SettingsScrollBar.Maximum = Math.Max(0, max);
+        SettingsScrollBar.ViewportSize = Math.Max(1, SettingsHost.ActualHeight);
+        SettingsScrollBar.Visibility = max > 0.5 ? Visibility.Visible : Visibility.Collapsed;
+
+        // 内容变短时把偏移收回来
+        if (_settingsTarget > max)
+        {
+            _settingsTarget = max;
+        }
+
+        ApplySettingsOffset(_settingsTarget, animate: false);
+    }
+
+    private void SettingsPage_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        var delta = e.GetCurrentPoint(SettingsHost).Properties.MouseWheelDelta;
+        if (delta == 0)
+        {
+            return;
+        }
+
+        e.Handled = true;
+
+        var max = SettingsScrollMax();
+        if (max <= 0)
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        var dt = Math.Max(8.0, now - _settingsLastWheelTick);
+        _settingsLastWheelTick = now;
+
+        // 以目标值为基准累加（动画中也能连续加速）
+        var step = delta * 1.1;
+        _settingsWheelSpeed = -step / dt;
+        _settingsTarget = Math.Clamp(_settingsTarget - step, 0, max);
+
+        ApplySettingsOffset(_settingsTarget, animate: true);
+
+        _settingsWheelStopTimer?.Stop();
+        _settingsWheelStopTimer?.Start();
+    }
+
+    private void ApplySettingsInertia()
+    {
+        if (SettingsHost.Visibility != Visibility.Visible)
+        {
+            return;
+        }
+
+        if (Math.Abs(_settingsWheelSpeed) < 0.2)
+        {
+            return;
+        }
+
+        var max = SettingsScrollMax();
+        if (max <= 0)
+        {
+            return;
+        }
+
+        var speed = Math.Clamp(_settingsWheelSpeed, -1.5, 1.5);
+        var glide = Math.Clamp(speed * 220.0, -320.0, 320.0);
+
+        _settingsTarget = Math.Clamp(_settingsTarget + glide, 0, max);
+        ApplySettingsOffset(_settingsTarget, animate: true);
+    }
+
+    /// <summary>拖动滚动条：直接跟手，不做动画。</summary>
+    private void SettingsScrollBar_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_settingsAnimating)
+        {
+            return;   // 动画自己驱动的值变化，不回灌
+        }
+
+        var max = SettingsScrollMax();
+        _settingsTarget = Math.Clamp(e.NewValue, 0, Math.Max(0, max));
+        ApplySettingsOffset(_settingsTarget, animate: false);
+    }
+
+    /// <summary>把偏移应用到内容平移 + 滚动条位置。</summary>
+    private void ApplySettingsOffset(double offset, bool animate)
+    {
+        if (!animate || Math.Abs(SettingsTranslate.Y - (-offset)) < 0.5)
+        {
+            _settingsAnimTimer?.Stop();
+            _settingsAnimating = false;
+            SettingsTranslate.Y = -offset;
+            SyncSettingsScrollBar(offset);
+            return;
+        }
+
+        _settingsAnimFrom = SettingsTranslate.Y;
+        _settingsAnimTo = -offset;
+        _settingsAnimStartMs = Environment.TickCount64;
+        _settingsAnimating = true;
+
+        // 距离越远动画越久一点（180~320ms），ease-out 由 step 里的曲线完成
+        _settingsAnimTimer?.Stop();
+        _settingsAnimTimer?.Start();
+    }
+
+    private void SettingsAnimStep()
+    {
+        var elapsed = Environment.TickCount64 - _settingsAnimStartMs;
+        var duration = Math.Clamp(180.0 + Math.Abs(_settingsAnimTo - _settingsAnimFrom) * 0.4, 180, 320);
+        var t = Math.Clamp(elapsed / duration, 0, 1);
+
+        // ease-out cubic
+        var inv = 1.0 - t;
+        var ease = 1.0 - inv * inv * inv;
+
+        SettingsTranslate.Y = _settingsAnimFrom + (_settingsAnimTo - _settingsAnimFrom) * ease;
+        SyncSettingsScrollBar(-SettingsTranslate.Y);
+
+        if (t >= 1)
+        {
+            _settingsAnimTimer?.Stop();
+            _settingsAnimating = false;
+        }
+    }
+
+    private void SyncSettingsScrollBar(double offset)
+    {
+        try
+        {
+            _settingsAnimating = true;   // 防止 ValueChanged 回灌
+            SettingsScrollBar.Value = Math.Clamp(offset, 0, Math.Max(0, SettingsScrollBar.Maximum));
+        }
+        catch
+        {
+        }
+        finally
+        {
+            _settingsAnimating = _settingsAnimTimer?.IsEnabled == true;
+        }
+    }
 
     private void SwitchPage(FrameworkElement? outgoing, FrameworkElement incoming)
     {
