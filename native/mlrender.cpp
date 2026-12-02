@@ -1514,6 +1514,10 @@ extern "C" int MS_SendTouch(int type, unsigned int pointerId, float x, float y);
 // 最近一次收到 WM_TOUCH 的时刻：用来判断触摸是否真的走 WM_TOUCH 路径。
 // WinUI 3 进程可能启用 mouse-in-pointer，触摸改走 WM_POINTER*，此时 WM_TOUCH 一次都不来。
 static DWORD g_lastWmTouchTick = 0;
+// 进入串流时刻：预热窗口内丢弃系统为“第一次触摸”合成的鼠标（不合成触摸），
+// 让串流从第一次接触就是纯触控，不会先拖出一个远程光标。
+static DWORD g_touchPrewarmTick = 0;
+static bool g_touchPrewarmArmed = false;
 
 LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -1530,6 +1534,19 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (g_lastWmTouchTick != 0 && now - g_lastWmTouchTick < 500)
         {
             return 0;   // WM_TOUCH 路径在正常工作：丢弃模拟鼠标，避免单击两次
+        }
+
+        // 刚进串流：系统对第一次触摸还会先合成一次鼠标（拖动会把远程光标带出来）。
+        // 这里直接丢弃且不合成触摸 —— 让首个触摸只走 WM_TOUCH / WM_POINTER。
+        if (g_touchPrewarmArmed && now - g_touchPrewarmTick < 3000)
+        {
+            if (msg == WM_LBUTTONDOWN)
+            {
+                g_touchPrewarmArmed = false;   // 第一次点击过后不再预暖
+            }
+
+            SLogTouch("prewarm: drop synthetic mouse msg=0x%x", (unsigned)msg);
+            return 0;
         }
 
         // 兜底：近期没收到 WM_TOUCH（触摸被 pointer 消息接管的进程）→ 用鼠标消息合成触摸。
@@ -2159,6 +2176,9 @@ extern "C" __declspec(dllexport) int ML_HostChildWin32(void* parent, int w, int 
             SetWindowFeedbackSetting(g_host.child, type, 0, sizeof(off), &off);
         }
     }
+    // 记录进入串流时刻：第一次触摸系统会先合成鼠标，预热窗口内丢弃它（见 HostWndProc）
+    g_touchPrewarmTick = GetTickCount();
+    g_touchPrewarmArmed = true;
     SLogTouch("RegisterTouchWindow=%d IsTouchWindow=%d hwnd=%p", (int)touchOk, (int)IsTouchWindow(g_host.child, nullptr), (void*)g_host.child);
     SetTimer(g_host.child, 1, 200, nullptr);
 

@@ -309,6 +309,15 @@ SettingsHost(Grid)
 2. `SettingsViewport` 是 `Grid` 且无 `Background` → **不参与命中测试**，滚轮收不到。
    必须 `Background="Transparent"`。
 
+### 1.1.62 —— 串流首次触摸被当成鼠标（拖动带出光标）
+
+- **现象**：刚进串流时第一次触摸被当作模拟鼠标，拖动会带出远程光标；点一次桌面后才进入纯触控。
+- **原因**：系统对触摸的第一次接触总会先合成一次鼠标消息再派发 `WM_TOUCH`；
+  之前的兜底逻辑（近期没收到 `WM_TOUCH` 就用鼠标合成触摸）把这次合成鼠标也发了出去。
+- **修法**（`native/mlrender.cpp`）：进入串流时记 `g_touchPrewarmTick`，3 秒预热窗口内把触摸模拟的鼠标
+  直接丢弃（不转发、不合成），首个触摸只走 `WM_TOUCH`/`WM_POINTER`；第一次点击后解除预热。
+  日志：`prewarm: drop synthetic mouse`。
+
 ### 1.1.61 —— 关于页检查更新（应用内下载）
 
 - **新增**：关于页「检查更新」按钮 → 取 GitHub `releases/latest` 比对版本：
