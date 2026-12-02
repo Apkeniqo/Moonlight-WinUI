@@ -2226,24 +2226,42 @@ public sealed partial class MainWindow : Window
 
         // 用 XAML 的 DoubleAnimation（渲染层插值）代替 UI 线程定时器逐帧 set
         var duration = Math.Clamp(160.0 + Math.Abs(to - SettingsTranslate.Y) * 0.35, 160, 300);
+        var easing = new Microsoft.UI.Xaml.Media.Animation.CubicEase
+        {
+            EasingMode = Microsoft.UI.Xaml.Media.Animation.EasingMode.EaseOut,
+        };
 
-        var anim = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
+        var sb = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
+
+        // 1) 内容平移
+        var slide = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
         {
             From = SettingsTranslate.Y,
             To = to,
             Duration = new Duration(TimeSpan.FromMilliseconds(duration)),
-            EasingFunction = new Microsoft.UI.Xaml.Media.Animation.CubicEase
-            {
-                EasingMode = Microsoft.UI.Xaml.Media.Animation.EasingMode.EaseOut,
-            },
-            // TranslateTransform.Y 属于依赖动画，必须显式允许
-            EnableDependentAnimation = true,
+            EasingFunction = easing,
+            EnableDependentAnimation = true,     // TranslateTransform.Y 属于依赖动画
         };
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(slide, SettingsTranslate);
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(slide, "Y");
+        sb.Children.Add(slide);
 
-        var sb = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
-        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(anim, SettingsTranslate);
-        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(anim, "Y");
-        sb.Children.Add(anim);
+        // 2) 滚动条滑块同步动画（否则滚动条只在收尾时跳一下）
+        var barTo = Math.Clamp(offset, 0, Math.Max(0, SettingsScrollBar.Maximum));
+        if (Math.Abs(SettingsScrollBar.Value - barTo) > 0.5)
+        {
+            var bar = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
+            {
+                From = SettingsScrollBar.Value,
+                To = barTo,
+                Duration = new Duration(TimeSpan.FromMilliseconds(duration)),
+                EasingFunction = easing,
+                EnableDependentAnimation = true,   // RangeBase.Value 也是依赖属性
+            };
+            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(bar, SettingsScrollBar);
+            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(bar, "Value");
+            sb.Children.Add(bar);
+        }
 
         _settingsAnimating = true;
         sb.Completed += (_, _) =>
