@@ -2031,6 +2031,8 @@ public sealed partial class MainWindow : Window
     // 用 TranslateTransform 平移（参与命中测试），不用 ScrollViewer（避免滚轮被框架重复处理）。
     private double _settingsTarget;
     private bool _settingsAnimating;
+    private bool _refreshingSettingsRange;
+    private double _lastSettingsPageHeight;
     private long _settingsLastWheelTick;
     private double _settingsWheelSpeed;
     private DispatcherTimer? _settingsWheelStopTimer;
@@ -2072,42 +2074,66 @@ public sealed partial class MainWindow : Window
     /// <summary>内容高度变化（展开提示、换主机等）时刷新可滚范围。</summary>
     private void SettingsPage_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (SettingsHost.Visibility == Visibility.Visible)
+        if (SettingsHost.Visibility != Visibility.Visible)
         {
-            RefreshSettingsScrollRange();
+            return;
         }
+
+        // 高度没变就别刷（否则会和自己改滚动条/裁剪形成循环）
+        if (Math.Abs(SettingsPage.ActualHeight - _lastSettingsPageHeight) < 1.0)
+        {
+            return;
+        }
+
+        _lastSettingsPageHeight = SettingsPage.ActualHeight;
+        RefreshSettingsScrollRange();
     }
 
     /// <summary>重算可滚范围/滚动条/裁剪。设置页是先 Collapsed 后显示的，首次 SizeChanged
     /// 时内容还没测量出来，必须另找时机刷新，否则 Maximum 一直是 0（滚一次就再也滚不动）。</summary>
     private void RefreshSettingsScrollRange()
     {
+        // 防重入：本方法会改 ScrollBar.Maximum/Visibility，可能再次触发 SizeChanged
+        if (_refreshingSettingsRange)
+        {
+            return;
+        }
+
+        _refreshingSettingsRange = true;
         try
         {
             SettingsViewport.Clip = new Microsoft.UI.Xaml.Media.RectangleGeometry
             {
                 Rect = new Windows.Foundation.Rect(0, 0, SettingsHost.ActualWidth, SettingsHost.ActualHeight),
             };
+
+            var max = SettingsScrollMax();
+            SettingsScrollBar.Maximum = Math.Max(0, max);
+            SettingsScrollBar.ViewportSize = Math.Max(1, SettingsHost.ActualHeight);
+            SettingsScrollBar.Visibility = max > 0.5 ? Visibility.Visible : Visibility.Collapsed;
+
+            LogDiag($"scroll range: host={SettingsHost.ActualWidth:F0}x{SettingsHost.ActualHeight:F0} " +
+                    $"page={SettingsPage.ActualWidth:F0}x{SettingsPage.ActualHeight:F0} max={max:F0} " +
+                    $"barVis={SettingsScrollBar.Visibility}");
+
+            if (_settingsTarget > max)
+            {
+                _settingsTarget = max;
+            }
+
+            // 直接落位，不走 ApplySettingsOffset（避免再触发刷新链）
+            _settingsAnimTimer?.Stop();
+            _settingsAnimating = false;
+            SettingsTranslate.Y = -_settingsTarget;
+
+            _settingsAnimating = true;
+            SettingsScrollBar.Value = Math.Clamp(_settingsTarget, 0, Math.Max(0, SettingsScrollBar.Maximum));
+            _settingsAnimating = false;
         }
-        catch
+        finally
         {
+            _refreshingSettingsRange = false;
         }
-
-        var max = SettingsScrollMax();
-        SettingsScrollBar.Maximum = Math.Max(0, max);
-        SettingsScrollBar.ViewportSize = Math.Max(1, SettingsHost.ActualHeight);
-        SettingsScrollBar.Visibility = max > 0.5 ? Visibility.Visible : Visibility.Collapsed;
-
-        LogDiag($"scroll range: host={SettingsHost.ActualWidth:F0}x{SettingsHost.ActualHeight:F0} " +
-                $"page={SettingsPage.ActualWidth:F0}x{SettingsPage.ActualHeight:F0} max={max:F0} " +
-                $"barVis={SettingsScrollBar.Visibility}");
-
-        if (_settingsTarget > max)
-        {
-            _settingsTarget = max;
-        }
-
-        ApplySettingsOffset(_settingsTarget, animate: false);
     }
 
     private void SettingsPage_PointerWheelChanged(object sender, PointerRoutedEventArgs e)

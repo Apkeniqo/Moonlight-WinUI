@@ -180,15 +180,16 @@
                        滚轮只改目标值，动画负责插值；不用 ScrollViewer 避免滚轮双处理） -->
                 <Grid x:Name="SettingsHost" Visibility="Collapsed"
                       SizeChanged="SettingsHost_SizeChanged">
-                    <Grid x:Name="SettingsViewport">
+                    <Grid x:Name="SettingsViewport"
+                          Background="Transparent"
+                          PointerWheelChanged="SettingsPage_PointerWheelChanged">
                         <Grid.Transitions>
                             <TransitionCollection>
                                 <EntranceThemeTransition FromVerticalOffset="24" IsStaggeringEnabled="False" />
                             </TransitionCollection>
                         </Grid.Transitions>
                         <StackPanel x:Name="SettingsPage" Spacing="16"
-                                    SizeChanged="SettingsPage_SizeChanged"
-                                    PointerWheelChanged="SettingsPage_PointerWheelChanged">
+                                    SizeChanged="SettingsPage_SizeChanged">
                             <StackPanel.RenderTransform>
                                 <TranslateTransform x:Name="SettingsTranslate" />
                             </StackPanel.RenderTransform>
