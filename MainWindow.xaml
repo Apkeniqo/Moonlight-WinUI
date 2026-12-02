@@ -187,6 +187,7 @@
                             </TransitionCollection>
                         </Grid.Transitions>
                         <StackPanel x:Name="SettingsPage" Spacing="16"
+                                    SizeChanged="SettingsPage_SizeChanged"
                                     PointerWheelChanged="SettingsPage_PointerWheelChanged">
                             <StackPanel.RenderTransform>
                                 <TranslateTransform x:Name="SettingsTranslate" />

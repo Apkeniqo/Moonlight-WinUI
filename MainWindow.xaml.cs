@@ -2066,7 +2066,22 @@ public sealed partial class MainWindow : Window
 
     private void SettingsHost_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        // 视口裁剪：内容超出时只显示可见部分
+        RefreshSettingsScrollRange();
+    }
+
+    /// <summary>内容高度变化（展开提示、换主机等）时刷新可滚范围。</summary>
+    private void SettingsPage_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (SettingsHost.Visibility == Visibility.Visible)
+        {
+            RefreshSettingsScrollRange();
+        }
+    }
+
+    /// <summary>重算可滚范围/滚动条/裁剪。设置页是先 Collapsed 后显示的，首次 SizeChanged
+    /// 时内容还没测量出来，必须另找时机刷新，否则 Maximum 一直是 0（滚一次就再也滚不动）。</summary>
+    private void RefreshSettingsScrollRange()
+    {
         try
         {
             SettingsViewport.Clip = new Microsoft.UI.Xaml.Media.RectangleGeometry
@@ -2083,7 +2098,6 @@ public sealed partial class MainWindow : Window
         SettingsScrollBar.ViewportSize = Math.Max(1, SettingsHost.ActualHeight);
         SettingsScrollBar.Visibility = max > 0.5 ? Visibility.Visible : Visibility.Collapsed;
 
-        // 内容变短时把偏移收回来
         if (_settingsTarget > max)
         {
             _settingsTarget = max;
@@ -2194,12 +2208,13 @@ public sealed partial class MainWindow : Window
         var ease = 1.0 - inv * inv * inv;
 
         SettingsTranslate.Y = _settingsAnimFrom + (_settingsAnimTo - _settingsAnimFrom) * ease;
-        SyncSettingsScrollBar(-SettingsTranslate.Y);
 
+        // 滚动条只在动画结束时同步一次：每帧改 ScrollBar.Value 会触发它自己的重绘/布局
         if (t >= 1)
         {
             _settingsAnimTimer?.Stop();
             _settingsAnimating = false;
+            SyncSettingsScrollBar(-SettingsTranslate.Y);
         }
     }
 
@@ -2234,6 +2249,12 @@ public sealed partial class MainWindow : Window
         RefreshHostsPanel.Visibility = ReferenceEquals(incoming, ComputersPage) ? Visibility.Visible : Visibility.Collapsed;
         incoming.Visibility = Visibility.Visible;
         AnimatePageIn(incoming);
+
+        // 设置页是延后测量的：等布局跑完一帧再刷新滚动范围
+        if (ReferenceEquals(incoming, SettingsHost))
+        {
+            DispatcherQueue.TryEnqueue(RefreshSettingsScrollRange);
+        }
     }
     /// <summary>串流中关闭主窗口：提示会退出串流。</summary>
     private async void MainWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
