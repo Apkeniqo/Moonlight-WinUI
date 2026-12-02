@@ -2531,18 +2531,17 @@ public sealed partial class MainWindow : Window
 
     private void UpdateAppCardSize()
     {
-        // 用 HostPage 高度推算列表可视高度（减掉标题行/状态行/间距）。
-        // 不能用 AppScroll.ActualHeight：它会被内容撑大 → 改卡片尺寸又改变它 → 布局循环（LayoutCycle）。
-        var available = HostPage.ActualHeight - 96;
+        // 1.1.53 起一直用 HostPage 整页高度（配合 0.86 系数），实测大小正常；
+        // 之前换成 AppScroll / 精确反推都会偏大或触发布局循环，这里回退。
+        var available = HostPage.ActualHeight;
         if (available < 200)
         {
             // 切「应用卡片行数」时 HostPage 是隐藏的（高度 0），用窗口内容区兜底
-            available = RootGrid.ActualHeight - 180;
-        }
-
-        if (available < 200)
-        {
-            return;
+            available = RootGrid.ActualHeight;
+            if (available < 200)
+            {
+                return;
+            }
         }
 
         // 两行：卡片（含标题和 12px 下边距）合计约占页面高度的 86%，再扣掉行距
@@ -2570,14 +2569,9 @@ public sealed partial class MainWindow : Window
             rowsPanel.Spacing = colGap;           // 列间距（保持原设计）
             rowsPanel.RowSpacing = colGap * 1.5;  // 行间距 = 列间距 × 1.5
         }
-        var rowGap = (rows == 1 ? 32 : 20) * 1.5;
 
-        // 行高 = 卡片(封面 + 标题区 46)，行距 = 列距×1.5。
-        // 两行刚好填满可用高度：rows*(h + 46) + (rows-1)*rowGap = available，反推 h。
-        // 上限压到 240：大窗口/高 DPI 下按比例算会把卡片撑得过大（第二行被挤出可视区）。
-        var height = Math.Clamp(
-            (available - (rows - 1) * rowGap) / rows - AppEntry.CardCaptionHeight,
-            90, 240);
+        // 恢复 1.1.53 的尺寸公式（实测卡片大小正常）；行距仍按列距的 1.5 倍单独设置。
+        var height = Math.Clamp((available * 0.86 - (rows - 1) * 20) / rows / 1.05 - 40, 110, 300);
         if (rows == 1)
         {
             height *= 0.8;   // 单行时卡片缩到 80%
