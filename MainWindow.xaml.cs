@@ -45,6 +45,8 @@ public sealed partial class MainWindow : Window
     private bool _settingsReady;
     private long _lastAppLoadTick;
     private int _cardRowsRetries;   // 面板没生成时的有限重试次数
+    private double _lastCardAvailable = -1;
+    private int _lastCardRows = -1;
     private long _lastRunningCheckTick;
 
     public MainWindow()
@@ -2511,7 +2513,8 @@ public sealed partial class MainWindow : Window
         {
             _cardRowsRetries = 0;
             if (panel.Rows != rows) { panel.Rows = rows; }
-            panel.Spacing = rows == 1 ? 32 : 20;   // 单行时间距放大
+            // 间距统一在 UpdateAppCardSize 里设置（Spacing = 列距，RowSpacing = 列距×1.5），
+            // 这里不要再写死 Spacing，否则会盖掉行距设置。
             UpdateAppCardSize();
             return;
         }
@@ -2549,10 +2552,24 @@ public sealed partial class MainWindow : Window
         // 两行：卡片（含标题和 12px 下边距）合计约占页面高度的 86%，再扣掉行距
         var rows = _settings.AppCardRows == 1 ? 1 : 2;
 
-        // 顺手同步面板行数：UpdateAppCardSize 在 SizeChanged / 卡片加载后都会调用，时机可靠
-        if (AppList.ItemsPanelRoot is HorizontalGridPanel rowsPanel && rowsPanel.Rows != rows)
+        // 收敛判断：改卡片尺寸会改变布局 → 又触发 SizeChanged → 再调本方法。
+        // 高度/行数没有实质变化就直接返回，否则会 LayoutCycleException 崩溃。
+        if (rows == _lastCardRows && Math.Abs(available - _lastCardAvailable) < 2.0)
         {
-            rowsPanel.Rows = rows;
+            return;
+        }
+
+        _lastCardRows = rows;
+        _lastCardAvailable = available;
+
+        // 顺便同步面板行数/间距：UpdateAppCardSize 在 SizeChanged / 卡片加载后都会调用，时机可靠
+        if (AppList.ItemsPanelRoot is HorizontalGridPanel rowsPanel)
+        {
+            if (rowsPanel.Rows != rows)
+            {
+                rowsPanel.Rows = rows;
+            }
+
             var colGap = rows == 1 ? 24 : 8;
             rowsPanel.Spacing = colGap;           // 列间距
             rowsPanel.RowSpacing = colGap * 1.5;  // 行间距 = 列间距 × 1.5
