@@ -1636,21 +1636,14 @@ public sealed partial class MainWindow : Window
                 ipBox.IsEnabled = false;
                 portBox.IsEnabled = false;
 
-                // 只有主机真的接受我们的客户端证书，才算"已配对"。
-                // /serverinfo 的 PairStatus 只看 uniqueid，重装/换证书后会残留为 1，
-                // 所以再用当前证书访问一次需要证书的接口（/applist）来验真。
+                // 真配对状态 = 主机是否接受本机的客户端证书。明文 HTTP 的 <PairStatus> 不可靠：
+                // 同一台主机会在证书 HTTPS 请求里返回 1、在明文请求里返回 0（按 uniqueid 查不到就报 0），
+                // 所以直接拿证书访问需要认证的 /applist 来验真。
                 status.Text = "正在检查配对状态…";
-                var alreadyPaired = await HostApi.IsPairedAsync(host, port);
-
-                if (alreadyPaired)
-                {
-                    var probe = await Task.Run(() => HostApi.GetAppList(host, port));
-                    if (!probe.Success)
-                    {
-                        PairingLog($"pair: PairStatus=1 但证书校验失败（{probe.Message}），改走重新配对");
-                        alreadyPaired = false;
-                    }
-                }
+                var httpsPort = port > 5 ? port - 5 : 47984;   // 用户在对话框里填的是 HTTP 端口（47989）
+                var probe = await Task.Run(() => HostApi.GetAppList(host, httpsPort));
+                var alreadyPaired = probe.Success;
+                PairingLog($"pair: 证书验真 success={probe.Success} https={httpsPort} msg={probe.Message}");
 
                 if (alreadyPaired)
                 {

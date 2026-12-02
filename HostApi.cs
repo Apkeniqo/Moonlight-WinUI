@@ -127,9 +127,10 @@ internal static class HostApi
     /// 配对成功后用来当卡片显示名；拿不到就返回 null（界面用地址）。
     /// </summary>
     /// <summary>
-    /// 用本机真实的客户端 uniqueid 询问主机：这台电脑是否已经和我们配对过。
-    /// Sunshine 的配对状态按客户端证书 + uniqueid 记，与 IP 无关，所以主机换 IP 后这里依然为 true，
-    /// 可以直接把新地址加进列表，不需要再走一次 PIN 配对。
+    /// 用本机 uniqueid 走**明文** HTTP 读 &lt;PairStatus&gt;。
+    /// 注意：这个字段不可靠 —— 实测同一台主机“证书 HTTPS 请求返回 1、明文请求返回 0”，
+    /// 不能拿它当“已配对”判据；判配对请用客户端证书访问 <see cref="GetAppList"/>。
+    /// 保留仅供快速探测（主机离线/端口不同时能更早失败）。
     /// </summary>
     public static async Task<bool> IsPairedAsync(string host, int httpPort = 47989, int timeoutMs = 2500)
     {

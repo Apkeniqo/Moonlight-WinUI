@@ -4,7 +4,7 @@
 > 当前状态、代码在哪、为什么这么写、别再踩的坑、接下来做什么。
 > 逐日的过程记录见 [PROGRESS.md](PROGRESS.md) 与 `git log`；构建/使用入门见 [README.md](README.md)。
 
-**当前版本：`1.1.55`**（`VERSION` 文件是唯一来源）
+**当前版本：`1.1.56`**（`VERSION` 文件是唯一来源）
 
 ---
 
@@ -169,7 +169,7 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 | 14 | 150% 缩放下本机分辨率变 3840×2400 | `GetSystemMetrics × RasterizationScale` 重复放大 | `ScreenInfo.PrimaryPixels()` |
 | 15 | 最外侧应用卡片悬停被裁 | `FluentCard` 的 slot 等于卡片尺寸，放大 5% 溢出 | slot = 卡片 × 1.05，模板宽度用 `SlotWidth` |
 | 16 | 主机换 IP 就要求重新配对 | 添加主机的唯一入口就是配对流程 | 先按 hostname 判断是否已有该主机，直接换地址 |
-| 17 | `PairStatus` 判断"未配对"但实际能连 | `PairStatus` 按 `uniqueid` 判，与证书是否被接受无关（实测 `/applist` 200、`PairStatus` 0） | 不要用它做判据 |
+| 17 | `PairStatus` 判断“未配对”但实际能连 | `PairStatus` 按 uniqueid 判，与证书是否被接受无关；同一台主机同一时刻：证书 HTTPS 返回 1、**明文 HTTP 返回 0** | 判配对只用客户端证书访问 `/applist`，明文 `PairStatus` 不可作判据 |
 | 18 | MLC 编译以 `LNK2019` 失败退出 | 自带测试工程 `ControllerHandoffQueueTest.c` 没有 `main` | `build-mlc.bat` 加 `-DBUILD_TESTING=OFF` |
 | 19 | 新克隆第一次构建报 `NETSDK1004` | 没有 `project.assets.json` | MSBuild 加 `-restore` |
 | 20 | 串流退出后主机仍认为在运行 | 没调 `LiStopConnection` | 退出路径统一 `MS_StopStream` |
@@ -256,6 +256,7 @@ HTTP 侧 `/displays`、`/display-scale-options`、`POST /display-scale`、`/api/
 
 | 版本 | 内容 |
 |---|---|
+| 1.1.56 | 配对状态检测：已配对主机不再被要求重新配对（证书验真取代明文 PairStatus） |
 | 1.1.55 | 应用卡片定稿：封面 ImageBrush（圆角正确）+ 铺满、列距 12 / 行距 ×1.2、标题区 30、单行卡片 60% 高 |
 | 1.1.54.1 | 应用卡片布局结构性重做（见下节 1.1.52–1.1.54） |
 | 1.1.54.x | 双行卡片：行距 = 列距 × 1.5；卡片尺寸失准/裁切/LayoutCycle 修复 |
@@ -301,6 +302,16 @@ SettingsHost(Grid)
    指针位置不再属于它 → **只能滚一次**。必须挂在不移动的 `SettingsViewport`。
 2. `SettingsViewport` 是 `Grid` 且无 `Background` → **不参与命中测试**，滚轮收不到。
    必须 `Background="Transparent"`。
+
+### 1.1.56 —— 配对状态检测修复（已配对主机被要求重新配对）
+
+- **现象**：已配对的主机在「配对电脑」里重新添加，提示“这台电脑在列表里但未配对（可能主机端取消过配对）”并弹 PIN。
+- **根因**：判据用了明文 HTTP `/serverinfo?uniqueid=…` 的 `<PairStatus>`。实测同一台主机同一时刻：
+  客户端证书 HTTPS 请求返回 `pairStatus=1`、明文请求返回 `PairStatus=0`（Sunshine 按 uniqueid 查不到就报 0）。
+  另外 `GetAppList(host, port)` 把用户填的 HTTP 端口（47989）当成了 HTTPS 端口传进去，验真必然失败。
+- **修法**：只以“客户端证书能访问 `/applist`”作为已配对判据（HTTPS 端口 = 填的端口 − 5）；
+  明文 `PairStatus` 不再参与判定，`HostApi.IsPairedAsync` 注释标明不可作为判据。
+- **验证**：配对对话框点「连接」→ `pair: 证书验真 success=True https=47984 msg=8 个应用` → 直接更新地址、不弹 PIN。
 
 ### 1.1.55 —— 应用卡片视觉定稿（1.1.54.x 收口）
 
