@@ -2023,6 +2023,32 @@ public sealed partial class MainWindow : Window
 
     // 设置页滚动使用 ScrollViewer 原生行为（自定义平滑会与框架的按行滚轮冲突，导致抽搐）。
 
+    /// <summary>
+    /// 鼠标滚轮平滑滚动：处理挂在内容元素上（子元素先于 ScrollViewer 收到冒泡事件），
+    /// 用 ChangeView 的动画滚动，旧页/滚动条/命中测试都交给原生。
+    /// 触摸板手势（IsTouchpad）不接管，留给框架原生处理，双指滚动才正常。
+    /// </summary>
+    private void SettingsPage_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        var props = e.GetCurrentPoint(SettingsHost).Properties;
+        var delta = props.MouseWheelDelta;
+        if (delta == 0)
+        {
+            return;
+        }
+
+        var max = Math.Max(0, SettingsHost.ScrollableHeight);
+        if (max <= 0)
+        {
+            return;
+        }
+
+        // 每格约 0.9 个 delta（108px），用 ChangeView 的平移动画滚动
+        var target = Math.Clamp(SettingsHost.VerticalOffset - delta * 0.9, 0, max);
+        SettingsHost.ChangeView(null, target, null, disableAnimation: false);
+        e.Handled = true;
+    }
+
     private void SwitchPage(FrameworkElement? outgoing, FrameworkElement incoming)
     {
         // 出页立即隐藏：两页不会重叠；入场动画交给 XAML 的 EntranceThemeTransition
