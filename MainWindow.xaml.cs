@@ -2098,6 +2098,10 @@ public sealed partial class MainWindow : Window
         SettingsScrollBar.ViewportSize = Math.Max(1, SettingsHost.ActualHeight);
         SettingsScrollBar.Visibility = max > 0.5 ? Visibility.Visible : Visibility.Collapsed;
 
+        LogDiag($"scroll range: host={SettingsHost.ActualWidth:F0}x{SettingsHost.ActualHeight:F0} " +
+                $"page={SettingsPage.ActualWidth:F0}x{SettingsPage.ActualHeight:F0} max={max:F0} " +
+                $"barVis={SettingsScrollBar.Visibility}");
+
         if (_settingsTarget > max)
         {
             _settingsTarget = max;
@@ -2117,6 +2121,9 @@ public sealed partial class MainWindow : Window
         e.Handled = true;
 
         var max = SettingsScrollMax();
+        LogDiag($"scroll wheel: delta={delta} max={max:F0} target={_settingsTarget:F0} " +
+                $"page={SettingsPage.ActualHeight:F0} host={SettingsHost.ActualHeight:F0}");
+
         if (max <= 0)
         {
             return;
@@ -2178,6 +2185,8 @@ public sealed partial class MainWindow : Window
     /// <summary>把偏移应用到内容平移 + 滚动条位置。</summary>
     private void ApplySettingsOffset(double offset, bool animate)
     {
+        LogDiag($"apply offset: {offset:F0} animate={animate} currentY={SettingsTranslate.Y:F0}");
+
         if (!animate || Math.Abs(SettingsTranslate.Y - (-offset)) < 0.5)
         {
             _settingsAnimTimer?.Stop();
@@ -2215,6 +2224,7 @@ public sealed partial class MainWindow : Window
             _settingsAnimTimer?.Stop();
             _settingsAnimating = false;
             SyncSettingsScrollBar(-SettingsTranslate.Y);
+            LogDiag($"anim done: Y={SettingsTranslate.Y:F0} elapsed={elapsed}ms");
         }
     }
 
