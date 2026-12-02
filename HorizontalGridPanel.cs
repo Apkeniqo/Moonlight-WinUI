@@ -19,6 +19,10 @@ public sealed class HorizontalGridPanel : Panel
         nameof(Spacing), typeof(double), typeof(HorizontalGridPanel),
         new PropertyMetadata(20.0, OnLayoutPropertyChanged));
 
+    public static readonly DependencyProperty RowSpacingProperty = DependencyProperty.Register(
+        nameof(RowSpacing), typeof(double), typeof(HorizontalGridPanel),
+        new PropertyMetadata(-1.0, OnLayoutPropertyChanged));
+
     public int Rows
     {
         get => (int)GetValue(RowsProperty);
@@ -29,6 +33,13 @@ public sealed class HorizontalGridPanel : Panel
     {
         get => (double)GetValue(SpacingProperty);
         set => SetValue(SpacingProperty, value);
+    }
+
+    /// <summary>行间距；负值表示跟 Spacing 相同（默认）。</summary>
+    public double RowSpacing
+    {
+        get => (double)GetValue(RowSpacingProperty);
+        set => SetValue(RowSpacingProperty, value);
     }
 
     private static void OnLayoutPropertyChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
@@ -46,6 +57,7 @@ public sealed class HorizontalGridPanel : Panel
 
         var rows = Math.Max(1, Rows);
         var spacing = Math.Max(0, Spacing);
+        var rowSpacing = RowSpacing >= 0 ? Math.Max(0, RowSpacing) : spacing;
         var itemWidth = 0.0;
         var itemHeight = 0.0;
 
@@ -58,7 +70,7 @@ public sealed class HorizontalGridPanel : Panel
 
         var columns = (int)Math.Ceiling(children.Count / (double)rows);
         var width = columns * itemWidth + Math.Max(0, columns - 1) * spacing;
-        var height = rows * itemHeight + (rows - 1) * spacing;
+        var height = rows * itemHeight + (rows - 1) * rowSpacing;
         return new Size(width, height);
     }
 
@@ -72,6 +84,7 @@ public sealed class HorizontalGridPanel : Panel
 
         var rows = Math.Max(1, Rows);
         var spacing = Math.Max(0, Spacing);
+        var rowSpacing = RowSpacing >= 0 ? Math.Max(0, RowSpacing) : spacing;
         var itemWidth = 0.0;
         var itemHeight = 0.0;
 
@@ -86,7 +99,7 @@ public sealed class HorizontalGridPanel : Panel
             var column = i / rows;
             var row = i % rows;
             var x = column * (itemWidth + spacing);
-            var y = row * (itemHeight + spacing);
+            var y = row * (itemHeight + rowSpacing);
             children[i].Arrange(new Rect(x, y, itemWidth, itemHeight));
         }
 
