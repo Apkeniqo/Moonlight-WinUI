@@ -1634,10 +1634,20 @@ public sealed partial class MainWindow : Window
                 portBox.IsEnabled = false;
 
                 // 只有主机真的接受我们的客户端证书，才算"已配对"。
-                // 不能只看本地列表里有没有这台电脑：主机端取消配对后记录仍在，
-                // 那样会一直判定"已添加过"而跳过配对，导致再也连不上（死循环）。
+                // /serverinfo 的 PairStatus 只看 uniqueid，重装/换证书后会残留为 1，
+                // 所以再用当前证书访问一次需要证书的接口（/applist）来验真。
                 status.Text = "正在检查配对状态…";
                 var alreadyPaired = await HostApi.IsPairedAsync(host, port);
+
+                if (alreadyPaired)
+                {
+                    var probe = await Task.Run(() => HostApi.GetAppList(host, port));
+                    if (!probe.Success)
+                    {
+                        PairingLog($"pair: PairStatus=1 但证书校验失败（{probe.Message}），改走重新配对");
+                        alreadyPaired = false;
+                    }
+                }
 
                 if (alreadyPaired)
                 {
@@ -2013,122 +2023,118 @@ public sealed partial class MainWindow : Window
     /// <summary>设置页开关控制的日志总开关（主窗口与串流窗口共享）。</summary>
     internal static bool LoggingEnabled { get; set; } = true;
 
-    // ---------------- 设置页平滑滚动（Composition 动画 + 惯性） ----------------
-    private double _settingsTargetOffset;
-    private double _settingsAnimOffset;
-    private long _lastWheelTick;
-    private double _wheelVelocity;          // px/ms，正值=向下滚（内容上移）
-    private DispatcherTimer? _wheelStopTimer;
+    // ---------------- 设置页平滑滚动（原生滚动 + 滚轮回退重放 + 惯性） ----------------
+    // 说明：不能用 Composition Translation 平移内容 —— 合成位移不参与 XAML 命中测试，
+    // 会导致"滚动后设置项点不到"。所以保留 ScrollViewer 原生滚动（滚动条/点击都正常），
+    // 只接管滚轮的"按行跳"，改成回退后用 ChangeView 动画平滑滚。
+    private long _settingsLastWheelTick;
+    private double _settingsWheelVelocity;      // px/ms，正值=内容上移
+    private DispatcherTimer? _settingsWheelStopTimer;
+    private DispatcherTimer? _settingsInertiaTimer;
+    private double _settingsInertiaTarget;
 
     private void InitSettingsSmoothScroll()
     {
-        ElementCompositionPreview.SetIsTranslationEnabled(SettingsPage, true);
+        RootGrid.AddHandler(UIElement.PointerWheelChangedEvent,
+            new PointerEventHandler(SettingsWheelHandler), handledEventsToo: true);
 
-        // 滚轮停下 45ms 后按最后速度补一段惯性（太短会误触发、太长会先顿一下）
-        _wheelStopTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
-        _wheelStopTimer.Tick += (_, _) =>
+        // 滚轮停下 45ms 判定停止，按最后速度补一段惯性
+        _settingsWheelStopTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
+        _settingsWheelStopTimer.Tick += (_, _) =>
         {
-            _wheelStopTimer?.Stop();
-            ApplyScrollInertia();
+            _settingsWheelStopTimer?.Stop();
+            StartSettingsInertia();
         };
+
+        _settingsInertiaTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
+        _settingsInertiaTimer.Tick += (_, _) => StepSettingsInertia();
     }
 
-    private void SettingsHost_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
-    {
-        var delta = e.GetCurrentPoint(SettingsHost).Properties.MouseWheelDelta;
-        if (delta == 0)
-        {
-            return;
-        }
-
-        var now = Environment.TickCount64;
-        var dt = Math.Max(8.0, now - _lastWheelTick);
-        _lastWheelTick = now;
-
-        // 每格滚 delta*0.55（约 66px），并记录速度用于惯性
-        var step = delta * 0.55;
-        _wheelVelocity = -step / dt;          // 内容位移方向：向上滚时为负
-
-        var max = Math.Max(0, SettingsPage.ActualHeight - SettingsHost.ActualHeight);
-        _settingsTargetOffset = Math.Clamp(_settingsTargetOffset - step, 0, max);
-        e.Handled = true;
-
-        StartSettingsScrollAnimation();
-
-        _wheelStopTimer?.Stop();
-        _wheelStopTimer?.Start();
-    }
-
-    /// <summary>滚轮停止后按最后速度继续滑动一小段，并逐渐减速（惯性）。</summary>
-    private void ApplyScrollInertia()
+    private void SettingsWheelHandler(object sender, PointerRoutedEventArgs e)
     {
         if (SettingsHost.Visibility != Visibility.Visible)
         {
             return;
         }
 
-        if (Math.Abs(_wheelVelocity) < 0.25)
-        {
-            return;   // 滚得太慢，不需要惯性
-        }
-
-        var max = Math.Max(0, SettingsPage.ActualHeight - SettingsHost.ActualHeight);
-
-        // 惯性距离按速度算，但夹住速度和总距离：之前速度×260 能到上千像素，
-        // 停下后突然冲出去再减速，看着像"加速后急停"。
-        var speed = Math.Clamp(_wheelVelocity, -1.2, 1.2);   // px/ms
-        var glide = Math.Clamp(speed * 190.0, -270.0, 270.0);
-        var target = Math.Clamp(_settingsTargetOffset + glide, 0, max);
-
-        if (Math.Abs(target - _settingsTargetOffset) < 1.0)
+        var delta = e.GetCurrentPoint(SettingsHost).Properties.MouseWheelDelta;
+        if (delta == 0)
         {
             return;
         }
 
-        _settingsTargetOffset = target;
-        StartSettingsScrollAnimation(inertia: true);
+        var max = Math.Max(0, SettingsHost.ScrollableHeight);
+        if (max <= 0)
+        {
+            return;
+        }
+
+        _settingsInertiaTimer?.Stop();
+
+        var now = Environment.TickCount64;
+        var dt = Math.Max(8.0, now - _settingsLastWheelTick);
+        _settingsLastWheelTick = now;
+
+        // 供惯性使用
+        var step = delta * 0.55;
+        _settingsWheelVelocity = -step / dt;
+
+        // ScrollViewer 已把滚轮当成"按行跳"处理过了：先无动画退回原位，再用动画平滑滚
+        var back = Math.Clamp(SettingsHost.VerticalOffset + step, 0, max);
+        SettingsHost.ChangeView(null, back, null, disableAnimation: true);
+
+        var target = Math.Clamp(back - step, 0, max);
+        SettingsHost.ChangeView(null, target, null, disableAnimation: false);
+
+        _settingsWheelStopTimer?.Stop();
+        _settingsWheelStopTimer?.Start();
     }
 
-    /// <summary>
-    /// 用合成动画从当前位移过渡到目标位移：由合成线程驱动，60fps+，
-    /// 不走 UI 线程定时器（那正是之前"刷新率低"的原因）。
-    /// </summary>
-    private void StartSettingsScrollAnimation(bool inertia = false)
+    /// <summary>滚轮停下后按最后速度继续滑一段并减速。</summary>
+    private void StartSettingsInertia()
     {
-        try
+        if (SettingsHost.Visibility != Visibility.Visible)
         {
-            var visual = ElementCompositionPreview.GetElementVisual(SettingsPage);
-            var compositor = visual.Compositor;
-
-            var from = _settingsAnimOffset;
-            var to = _settingsTargetOffset;
-            if (Math.Abs(to - from) < 0.5)
-            {
-                return;
-            }
-
-            _settingsAnimOffset = to;
-
-            var easing = compositor.CreateCubicBezierEasingFunction(
-                new Vector2(0.25f, 0.9f),
-                new Vector2(0.3f, 1f));
-
-            // 只给终点关键帧：起点自动取"当前实际位置"，
-            // 连续滚轮时动画被打断也能从半路平滑续上，不会跳
-            var anim = compositor.CreateVector3KeyFrameAnimation();
-            anim.InsertKeyFrame(1f, new Vector3(0f, (float)-to, 0f), easing);
-
-            var distance = Math.Abs(to - from);
-            anim.Duration = inertia
-                ? TimeSpan.FromMilliseconds(Math.Clamp(280 + distance * 1.2, 280, 560))
-                : TimeSpan.FromMilliseconds(Math.Clamp(170 + distance * 0.5, 170, 280));
-
-            visual.StartAnimation("Translation", anim);
+            return;
         }
-        catch (Exception ex)
+
+        if (Math.Abs(_settingsWheelVelocity) < 0.25)
         {
-            LogDiag($"settings scroll anim failed: {ex.Message}");
+            return;
         }
+
+        var max = Math.Max(0, SettingsHost.ScrollableHeight);
+        var speed = Math.Clamp(_settingsWheelVelocity, -1.2, 1.2);
+        var glide = Math.Clamp(speed * 190.0, -270.0, 270.0);
+        var target = Math.Clamp(SettingsHost.VerticalOffset + glide, 0, max);
+
+        if (Math.Abs(target - SettingsHost.VerticalOffset) < 1.0)
+        {
+            return;
+        }
+
+        _settingsInertiaTarget = target;
+        _settingsInertiaTimer?.Start();
+    }
+
+    private void StepSettingsInertia()
+    {
+        if (SettingsHost.Visibility != Visibility.Visible)
+        {
+            _settingsInertiaTimer?.Stop();
+            return;
+        }
+
+        var current = SettingsHost.VerticalOffset;
+        var diff = _settingsInertiaTarget - current;
+        if (Math.Abs(diff) < 0.5)
+        {
+            _settingsInertiaTimer?.Stop();
+            return;
+        }
+
+        // ease-out：越接近目标越慢
+        SettingsHost.ChangeView(null, current + diff * 0.18, null, disableAnimation: true);
     }
 
     private void SwitchPage(FrameworkElement? outgoing, FrameworkElement incoming)
