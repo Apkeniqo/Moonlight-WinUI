@@ -2050,16 +2050,29 @@ public sealed partial class MainWindow : Window
         };
     }
 
+    /// <summary>可滚动范围：ScrollableHeight 是权威值，只在异常时兜底。</summary>
+    private double SettingsScrollMax()
+    {
+        var max = SettingsHost.ScrollableHeight;
+        if (double.IsNaN(max) || double.IsInfinity(max) || max < 0)
+        {
+            return 0;
+        }
+
+        return max;
+    }
+
     private void SettingsPage_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
-        var props = e.GetCurrentPoint(SettingsHost).Properties;
-        var delta = props.MouseWheelDelta;
+        var delta = e.GetCurrentPoint(SettingsHost).Properties.MouseWheelDelta;
         if (delta == 0)
         {
             return;
         }
 
-        var max = Math.Max(0, SettingsHost.ScrollableHeight);
+        e.Handled = true;   // 无论能不能滚，都别再让框架按行跳
+
+        var max = SettingsScrollMax();
         if (max <= 0)
         {
             return;
@@ -2069,13 +2082,19 @@ public sealed partial class MainWindow : Window
         var dt = Math.Max(8.0, now - _settingsLastWheelTick);
         _settingsLastWheelTick = now;
 
-        // 每格 1.1 个 delta，滚动更细腻一点
+        // 基准取"实际位置"：动画中取当前目标，否则取真实 offset。
+        // 之前用独立 target 当基准，一旦和真实 offset 不一致（拖滚动条、贴边）就会跳。
+        var basis = _settingsScrollAnimating ? _settingsScrollTarget : SettingsHost.VerticalOffset;
+        if (double.IsNaN(basis))
+        {
+            basis = 0;
+        }
+
         var step = delta * 1.1;
         _settingsWheelSpeed = -step / dt;
 
-        _settingsScrollTarget = Math.Clamp(_settingsScrollTarget - step, 0, max);
+        _settingsScrollTarget = Math.Clamp(basis - step, 0, max);
         StartSettingsScrollFrames();
-        e.Handled = true;
 
         _settingsWheelStopTimer?.Stop();
         _settingsWheelStopTimer?.Start();
@@ -2093,11 +2112,17 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var max = Math.Max(0, SettingsHost.ScrollableHeight);
+        var max = SettingsScrollMax();
+        if (max <= 0)
+        {
+            return;
+        }
+
         var speed = Math.Clamp(_settingsWheelSpeed, -1.5, 1.5);
         var glide = Math.Clamp(speed * 220.0, -320.0, 320.0);
 
-        _settingsScrollTarget = Math.Clamp(_settingsScrollTarget + glide, 0, max);
+        var basis = _settingsScrollAnimating ? _settingsScrollTarget : SettingsHost.VerticalOffset;
+        _settingsScrollTarget = Math.Clamp(basis + glide, 0, max);
         StartSettingsScrollFrames();
     }
 
@@ -2112,31 +2137,51 @@ public sealed partial class MainWindow : Window
         CompositionTarget.Rendering += SettingsScrollFrame;
     }
 
+    private void StopSettingsScrollFrames()
+    {
+        if (!_settingsScrollAnimating)
+        {
+            return;
+        }
+
+        _settingsScrollAnimating = false;
+        CompositionTarget.Rendering -= SettingsScrollFrame;
+    }
+
     private void SettingsScrollFrame(object? sender, object e)
     {
         if (SettingsHost.Visibility != Visibility.Visible)
         {
-            CompositionTarget.Rendering -= SettingsScrollFrame;
-            _settingsScrollAnimating = false;
+            StopSettingsScrollFrames();
             return;
         }
 
-        var max = Math.Max(0, SettingsHost.ScrollableHeight);
+        var max = SettingsScrollMax();
+        if (max <= 0)
+        {
+            StopSettingsScrollFrames();
+            return;
+        }
+
         _settingsScrollTarget = Math.Clamp(_settingsScrollTarget, 0, max);
 
         var current = SettingsHost.VerticalOffset;
-        var diff = _settingsScrollTarget - current;
+        if (double.IsNaN(current) || double.IsInfinity(current))
+        {
+            current = 0;
+        }
 
+        var diff = _settingsScrollTarget - current;
         if (Math.Abs(diff) < 0.5)
         {
             SettingsHost.ChangeView(null, _settingsScrollTarget, null, true);
-            CompositionTarget.Rendering -= SettingsScrollFrame;
-            _settingsScrollAnimating = false;
+            StopSettingsScrollFrames();
             return;
         }
 
-        // ease-out：每帧走剩余距离的一部分，越快滚越早到位
-        SettingsHost.ChangeView(null, current + diff * 0.28, null, true);
+        // ease-out：每帧走剩余距离的一部分
+        var next = Math.Clamp(current + diff * 0.28, 0, max);
+        SettingsHost.ChangeView(null, next, null, true);
     }
 
     private void SwitchPage(FrameworkElement? outgoing, FrameworkElement incoming)
