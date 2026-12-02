@@ -4,7 +4,7 @@
 > 当前状态、代码在哪、为什么这么写、别再踩的坑、接下来做什么。
 > 逐日的过程记录见 [PROGRESS.md](PROGRESS.md) 与 `git log`；构建/使用入门见 [README.md](README.md)。
 
-**当前版本：`1.0.50`**（`VERSION` 文件是唯一来源）
+**当前版本：`1.1.56`**（`VERSION` 文件是唯一来源）
 
 ---
 
@@ -150,6 +150,12 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 | 1 | 构建报 `MSB4062` | `dotnet` SDK 缺 PriGen 任务 | 用 VS 的 `MSBuild.exe` |
 | 2 | 首次调用 SDL 卡死 | `SDL2.dll` 是 sdl2-compat，内部要 `SDL3.dll` | 两个 DLL 必须同时存在 |
 | 3 | 启动即卡死 | `ApplyAppCardRows()` 在 ItemsPanel 未生成时无限重排 | 只在有应用时重试，最多 3 次 |
+| 4 | 设置页滚轮**只能滚一次** | 滚轮处理挂在被平移的 `SettingsPage` 上，命中区域跟着移走 | 挂到不移动的 `SettingsViewport` |
+| 5 | 设置页滚轮完全没反应 | `Grid` 无 `Background` 不参与命中测试 | `Background="Transparent"` |
+| 6 | 设置页滚动反向抽搐 | `ChangeView` 的框架动画被打断 + 框架仍在处理滚轮（`handledEventsToo`） | 放弃 `ScrollViewer`，自绘 `Grid + ScrollBar + TranslateTransform` |
+| 7 | 设置页刷新循环（8ms 一次） | `SettingsPage_SizeChanged` → 改 `ScrollBar` → 又触发 `SizeChanged` | 防重入标志 + 只在内容高度真变时刷新 |
+| 8 | 应用卡片尺寸反复算不准 | 输入用 `AppScroll.ActualHeight`，而它由 `VerticalAlignment="Center"` 变成内容高度 → 依赖环 | `Stretch` + 面板 DP 注入尺寸 + 四件套防循环 |
+| 9 | 切单行闪退 `LayoutCycleException` | 改卡片尺寸在 `SizeChanged` 同一次布局递归里立即再 measure | 改动推到 `DispatcherQueuePriority.Low`，并加 1epx 死区 |
 | 4 | 启动偶发崩溃（XAML `E_POINTER`） | 设置加载期间设置 `SelectedIndex` 触发了 `SelectionChanged` | 处理函数加 `_settingsReady` 守卫，材质在加载后延迟应用 |
 | 5 | 全屏只见上半屏 / 下面露桌面 | `g_fullscreen` 在 `SetWindowPos` 之后才置位 | 先置位再改窗口样式 |
 | 6 | 切「本机分辨率」串流卡死 | 控制面板把 `(0,0)` 直接下发，`LiSendDynamicResolution` 返回 -1 | 先解析成真实像素再发 |
@@ -163,10 +169,13 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 | 14 | 150% 缩放下本机分辨率变 3840×2400 | `GetSystemMetrics × RasterizationScale` 重复放大 | `ScreenInfo.PrimaryPixels()` |
 | 15 | 最外侧应用卡片悬停被裁 | `FluentCard` 的 slot 等于卡片尺寸，放大 5% 溢出 | slot = 卡片 × 1.05，模板宽度用 `SlotWidth` |
 | 16 | 主机换 IP 就要求重新配对 | 添加主机的唯一入口就是配对流程 | 先按 hostname 判断是否已有该主机，直接换地址 |
-| 17 | `PairStatus` 判断"未配对"但实际能连 | `PairStatus` 按 `uniqueid` 判，与证书是否被接受无关（实测 `/applist` 200、`PairStatus` 0） | 不要用它做判据 |
+| 17 | `PairStatus` 判断“未配对”但实际能连 | `PairStatus` 按 uniqueid 判，与证书是否被接受无关；同一台主机同一时刻：证书 HTTPS 返回 1、**明文 HTTP 返回 0** | 判配对只用客户端证书访问 `/applist`，明文 `PairStatus` 不可作判据 |
 | 18 | MLC 编译以 `LNK2019` 失败退出 | 自带测试工程 `ControllerHandoffQueueTest.c` 没有 `main` | `build-mlc.bat` 加 `-DBUILD_TESTING=OFF` |
 | 19 | 新克隆第一次构建报 `NETSDK1004` | 没有 `project.assets.json` | MSBuild 加 `-restore` |
 | 20 | 串流退出后主机仍认为在运行 | 没调 `LiStopConnection` | 退出路径统一 `MS_StopStream` |
+| 21 | 改完代码构建却“没生效” | 编辑工具保留原文件时间戳，MSBuild 增量判定无变化 | 改完先 `touch` 目标文件再 build |
+| 22 | 应用卡片四角不圆（图直角盖住圆角） | WinUI `Border.CornerRadius` **不裁剪子元素** | 封面用 `ImageBrush` 作 Border 背景（Background 遵守圆角） |
+| 23 | 内容比视口多但横向滚不动 | 面板宽度按“视口能放几列”算 → extent 停在视口宽 | 宽度按内容实际所需列数（`ceil(items/rows)`） |
 
 ---
 
@@ -179,13 +188,18 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 4. **HDR / HEVC Main10**：需要 P010 上屏，尚未实现。
 5. **换 IP 判定依赖 hostname**：如果主机名也改了，仍会走一次配对（可用 `PairStatus` 兜底，
    但那个字段不可靠，只能当第三备选）。
-6. **卡片悬停倍数与 slot 挂钩**：改 `FluentCard.HoverScale` 时必须同步 `AppEntry.SlotWidth/SlotHeight`，
-   否则边缘卡片又会被裁。
+6. **卡片悬停倍数与 slot 挂钩**：`FluentCard.HoverScale` 被 `AppEntry.SlotWidth/SlotHeight` 和
+   `UpdateAppCardSize`（`ItemWidth = ceil(封面宽×HoverScale)`）共同引用；不要再把槽位尺寸写成卡片尺寸，
+   否则悬停放大又会被裁。
 7. **演示模式**需要自备 `test-1080p60.mp4`（未入库）。
 
 ---
 
 ## 6. 待办（按建议优先级）
+
+**立刻**
+- （已完成）卡片视觉确认 → 1.1.55 定稿：封面铺满 + 圆角修复 + 密度收紧（见 §9）。
+- 远端机器 `DESKTOP-M9RGVD3` 复测「重复配对 / 已配对设备卡片不显示」（1.1.51 起的数据目录迁移 + 证书校验修复）。
 
 **P0（体验缺口）**
 - 手柄输入（SDL3 手柄子系统或 XInput），含热插拔
@@ -242,6 +256,13 @@ HTTP 侧 `/displays`、`/display-scale-options`、`POST /display-scale`、`/api/
 
 | 版本 | 内容 |
 |---|---|
+| 1.1.56 | 配对状态检测：已配对主机不再被要求重新配对（证书验真取代明文 PairStatus） |
+| 1.1.55 | 应用卡片定稿：封面 ImageBrush（圆角正确）+ 铺满、列距 12 / 行距 ×1.2、标题区 30、单行卡片 60% 高 |
+| 1.1.54.1 | 应用卡片布局结构性重做（见下节 1.1.52–1.1.54） |
+| 1.1.54.x | 双行卡片：行距 = 列距 × 1.5；卡片尺寸失准/裁切/LayoutCycle 修复 |
+| 1.1.53 | 电脑卡片上边距 56 → 20 |
+| 1.1.52 | 设置页自绘平滑滚动（见下节） |
+| 1.1.55 | 安装器静默安装沿用注册表里的已安装路径 |
 | 1.0.50 | 换 IP 判定改用本地 hostname（`PairStatus` 不可靠） |
 | 1.0.49 | 换 IP 不再强制重新配对（首版，判据有误） |
 | 1.0.48 | 应用卡片悬停放大不再被裁切 |
@@ -250,7 +271,118 @@ HTTP 侧 `/displays`、`/display-scale-options`、`POST /display-scale`、`/api/
 | 1.0.45 | 多点触控、触摸反馈关闭、单双击去重 |
 | 1.0.44–1.0.31 | 断线重连、性能浮窗层级、控制面板跟随、刷新按钮等 |
 
-### 1.0.51 —— 游戏鼠标支持（相对捕获）
+### 1.1.52 —— 设置页自绘平滑滚动（已定稿）
+
+**需求**：滚轮要跟手、连续、有惯性，同时不能破坏点击和滚动条。
+
+**为什么不能用 `ScrollViewer`**：框架内部是 `ScrollPresenter` 在滚轮，且它以
+`handledEventsToo` 订阅 —— 在内容元素上 `e.Handled = true` **拦不住**。结果是框架按行滚一次、
+我们逐帧 `ChangeView` 又滚一次，方向/距离不一致 → **反向抽搐**。
+改成 `VerticalScrollMode="Disabled"` 让框架不动也不行：此时 `ChangeView` 失效，
+只能用 Composition `Translation`，而 `Translation` **不参与命中测试**（设置项点不到）。
+
+**最终结构**（`MainWindow.xaml` + `MainWindow.xaml.cs`）：
+
+```
+SettingsHost(Grid)
+├─ SettingsViewport(Grid, Background=Transparent, PointerWheelChanged=…)
+│   └─ SettingsPage(StackPanel, RenderTransform=TranslateTransform)
+└─ SettingsScrollBar(ScrollBar, ValueChanged=…)
+```
+
+- 唯一状态：`_settingsTarget` ↔ `ScrollBar.Value` ↔ `Translate.Y`；
+- 滚轮只改目标值；动画用 `Storyboard + DoubleAnimation`（CubicEase EaseOut，160–300ms），
+  内容平移和滚动条**同一个 Storyboard 两条动画**，避免滚动条滞后；
+- 停滚 45ms 后按最后速度追加惯性（最多 320px）；
+- `RefreshSettingsScrollRange()` 有防重入标志：它会改 `ScrollBar.Maximum/Visibility`，
+  否则又会触发 `SizeChanged` 形成刷新循环（曾导致每 8ms 一次 `apply offset`）。
+
+**踩的坑**：
+1. 滚轮处理挂在 `SettingsPage` 上 → 它是被 `TranslateTransform` 平移的元素，滚动后命中区域跟着移走，
+   指针位置不再属于它 → **只能滚一次**。必须挂在不移动的 `SettingsViewport`。
+2. `SettingsViewport` 是 `Grid` 且无 `Background` → **不参与命中测试**，滚轮收不到。
+   必须 `Background="Transparent"`。
+
+### 1.1.56 —— 配对状态检测修复（已配对主机被要求重新配对）
+
+- **现象**：已配对的主机在「配对电脑」里重新添加，提示“这台电脑在列表里但未配对（可能主机端取消过配对）”并弹 PIN。
+- **根因**：判据用了明文 HTTP `/serverinfo?uniqueid=…` 的 `<PairStatus>`。实测同一台主机同一时刻：
+  客户端证书 HTTPS 请求返回 `pairStatus=1`、明文请求返回 `PairStatus=0`（Sunshine 按 uniqueid 查不到就报 0）。
+  另外 `GetAppList(host, port)` 把用户填的 HTTP 端口（47989）当成了 HTTPS 端口传进去，验真必然失败。
+- **修法**：只以“客户端证书能访问 `/applist`”作为已配对判据（HTTPS 端口 = 填的端口 − 5）；
+  明文 `PairStatus` 不再参与判定，`HostApi.IsPairedAsync` 注释标明不可作为判据。
+- **验证**：配对对话框点「连接」→ `pair: 证书验真 success=True https=47984 msg=8 个应用` → 直接更新地址、不弹 PIN。
+
+### 1.1.55 —— 应用卡片视觉定稿（1.1.54.x 收口）
+
+**需求**：封面铺满卡片且四角圆角完整；行距/列距太松显空；单行卡片太大。
+
+**改动**：
+- 封面从 `<Image Stretch="UniformToFill">` 改成 **`<ImageBrush>` 作卡片 Border 的背景**：
+  `Border.CornerRadius` 只裁 Background、不裁子元素——直接放 Image 时图片直角盖掉四角，
+  这才是“卡片四角被裁”的真因（之前误判成图片比例问题，改成 `Uniform` 发现图片不铺满了）。
+- 封面统一 `UniformToFill`：竖图铺满（少量裁边可接受），横图（桌面壁纸）取中间部分。
+- 密度：列距 20→12、行距 = 列距×1.2、标题区 48→30（标题行 26 + 间距 2 + 内边距 2）、
+  列表上下内边距 16→10 → 双行卡片 79×112 → 91×128。
+- 单行：卡片高度取可用高度的 60%（`coverH = floor((slotH - chrome) * 0.6 / 1.05)`），
+  不再一张卡占满整屏，一屏约 3.7 张。
+- `HorizontalGridPanel.MeasureOverride` 宽度改为**内容实际所需列数**（原来按视口算）：
+  内容比视口多时面板宽不够，ScrollViewer 的 extent 停在视口宽 → 后面的卡片滚不到（“滚动消失”）。
+  仍然从左排列，**不居中**（用户明确不要居中）。
+- 槽位尺寸纳入悬停余量：`panel.ItemWidth = ceil(封面宽×HoverScale)`、`ItemHeight = 封面高×1.05 + 标题区`，
+  `AppEntry.SlotWidth/SlotHeight` 同步，悬停放大正好填满槽位。
+
+**踩的坑**：
+1. 封面“被裁”第一反应是 `UniformToFill` 裁图，主因其实是 Border 圆角不裁子元素；换 ImageBrush 后
+   `UniformToFill` 才是对的选择。
+2. `Math.Abs(NaN - x) > 0.5` 恒为 false——DP 默认 `NaN` 时“变化了才写”的判断永远不成立，
+   要么先判 `double.IsNaN`，要么别拿 NaN 当默认值。
+3. 编辑工具保留文件时间戳 → 增量构建空转（见 §4 #21）。
+
+### 1.1.54 —— 应用卡片布局结构性重做
+
+**症状链**：卡片过大/过小 → 第二行被裁 → 调数值反反复复 → 切单行直接闪退。
+
+**根因（三个叠加）**：
+
+1. `AppScroll` 是 `Grid.RowSpan="3"` + `VerticalAlignment="Center"`
+   → 高度 = 内容 `DesiredSize`，**会随卡片尺寸变化**。用它当输入算卡片尺寸 = 依赖环，
+   进而 `Microsoft.UI.Xaml.LayoutCycleException`（日志 `startup-error.txt` 可见）。
+2. 面板从 `children[i].DesiredSize` 反推槽位尺寸：`DesiredSize` **含 Margin**、
+   首帧还是 0、标题文本高度会抖 → 公式永远对不上。
+3. 卡片模板 `StackPanel` 高度由内容决定（标题换行/字体不同就变），与"固定行高"假设冲突。
+
+**最终实现**：
+
+- `HorizontalGridPanel`：槽位尺寸全部改 **DP 注入**
+  （`ItemWidth` / `ItemHeight` / `ColumnSpacing` / `RowSpacingRatio` / `ViewportWidth`）。
+  `MeasureOverride` 用 `ItemWidth/ItemHeight` measure 子元素，
+  列数 = `floor((ViewportWidth + cs + 0.5) / (iw + cs))`（横滚时 `availableSize.Width` 是 Infinity，必须外部注入），
+  高度 = `rows*ItemHeight + (rows-1)*RowSpacing`，**列数只影响宽度**（不形成垂直反馈）。
+- 卡片模板改固定高度 `Grid`：`Height = SlotHeight = CardHeight + 48`，
+  两行 `<RowDefinition Height="*"/>`（封面）+ `Height="40"`（标题），无上下 `Margin`。
+- `AppScroll` 改 `VerticalAlignment="Stretch"`，垂直居中交给内部 `ItemsControl`。
+- 公式（`UpdateAppCardSize`）：
+  ```
+  availH = AppScroll.ActualHeight - 32(ItemsControl Padding) - 1
+  rowSpacing = columnSpacing * 1.5
+  slotH  = (availH - (rows-1)*rowSpacing) / rows
+  coverH = floor(slotH - 48)          // 向下取整，宁可小 1px
+  coverW = round(coverH * 170/240)
+  校验：rows*slotH + (rows-1)*rowSpacing <= availH，否则保持上次尺寸
+  ```
+- 防循环四件套：请求合并（`_cardUpdateQueued`）+ `DispatcherQueuePriority.Low` 异步 +
+  1epx 死区（`_lastCardAvailable`）+ 重入保护。
+
+**验证日志**（`%LOCALAPPDATA%\MoonlightForPC\app.log`）：
+```
+app cards: availH=333 rowGap=30 rows=2 coverH=103 coverW=73 slotH=151 panelH=332
+```
+`panelH(332) ≤ availH(333)`、只重排 2 次 → 无循环、无裁切。
+
+**遗留**：视觉确认（两行是否完整、行距是否明显大于列距）仍需人工看一眼。
+
+### 1.1.54 —— 游戏鼠标支持（相对捕获）
 
 - **现象**：进入 3D 游戏后光标不隐藏、视角不随鼠标转动。
 - **原因**：`TryEnterPointerLock()` 在 `AbsoluteMouse == true`（默认）时直接 `return false`，

@@ -6,18 +6,38 @@ using Windows.Foundation;
 namespace MoonlightWinUI;
 
 /// <summary>
-/// 横向滚动、固定行数（默认 2 行）的网格面板：先按行填满一列，再向右开下一列。
-/// 用在外层横向 ScrollViewer 里 —— 两行排列、仍然横着滚。
+/// 横向滚动、固定行数（默认 2 行）的网格面板：列优先填充，再向右开下一列。
+///
+/// 槽位尺寸由外部通过 ItemWidth/ItemHeight/ColumnSpacing/RowSpacingRatio 注入，
+/// 不从子元素 DesiredSize 反推 —— DesiredSize 含 Margin、首帧还是 0、标题文本高度会抖。
 /// </summary>
 public sealed class HorizontalGridPanel : Panel
 {
     public static readonly DependencyProperty RowsProperty = DependencyProperty.Register(
         nameof(Rows), typeof(int), typeof(HorizontalGridPanel),
-        new PropertyMetadata(2, OnLayoutPropertyChanged));
+        new PropertyMetadata(2, OnLayoutChanged));
 
-    public static readonly DependencyProperty SpacingProperty = DependencyProperty.Register(
-        nameof(Spacing), typeof(double), typeof(HorizontalGridPanel),
-        new PropertyMetadata(20.0, OnLayoutPropertyChanged));
+    public static readonly DependencyProperty ItemWidthProperty = DependencyProperty.Register(
+        nameof(ItemWidth), typeof(double), typeof(HorizontalGridPanel),
+        new PropertyMetadata(0d, OnLayoutChanged));
+
+    public static readonly DependencyProperty ItemHeightProperty = DependencyProperty.Register(
+        nameof(ItemHeight), typeof(double), typeof(HorizontalGridPanel),
+        new PropertyMetadata(0d, OnLayoutChanged));
+
+    public static readonly DependencyProperty ColumnSpacingProperty = DependencyProperty.Register(
+        nameof(ColumnSpacing), typeof(double), typeof(HorizontalGridPanel),
+        new PropertyMetadata(0d, OnLayoutChanged));
+
+    /// <summary>行距 = 列距 × 本比例（默认 1.5）。</summary>
+    public static readonly DependencyProperty RowSpacingRatioProperty = DependencyProperty.Register(
+        nameof(RowSpacingRatio), typeof(double), typeof(HorizontalGridPanel),
+        new PropertyMetadata(1.5, OnLayoutChanged));
+
+    /// <summary>可视宽度：横向滚动时 MeasureOverride 拿到的宽度是 Infinity，必须外部注入。</summary>
+    public static readonly DependencyProperty ViewportWidthProperty = DependencyProperty.Register(
+        nameof(ViewportWidth), typeof(double), typeof(HorizontalGridPanel),
+        new PropertyMetadata(double.NaN, OnLayoutChanged));
 
     public int Rows
     {
@@ -25,69 +45,84 @@ public sealed class HorizontalGridPanel : Panel
         set => SetValue(RowsProperty, value);
     }
 
-    public double Spacing
+    public double ItemWidth
     {
-        get => (double)GetValue(SpacingProperty);
-        set => SetValue(SpacingProperty, value);
+        get => (double)GetValue(ItemWidthProperty);
+        set => SetValue(ItemWidthProperty, value);
     }
 
-    private static void OnLayoutPropertyChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    public double ItemHeight
     {
-        ((HorizontalGridPanel)d).InvalidateMeasure();
+        get => (double)GetValue(ItemHeightProperty);
+        set => SetValue(ItemHeightProperty, value);
     }
+
+    public double ColumnSpacing
+    {
+        get => (double)GetValue(ColumnSpacingProperty);
+        set => SetValue(ColumnSpacingProperty, value);
+    }
+
+    public double RowSpacingRatio
+    {
+        get => (double)GetValue(RowSpacingRatioProperty);
+        set => SetValue(RowSpacingRatioProperty, value);
+    }
+
+    public double ViewportWidth
+    {
+        get => (double)GetValue(ViewportWidthProperty);
+        set => SetValue(ViewportWidthProperty, value);
+    }
+
+    public double RowSpacing => ColumnSpacing * RowSpacingRatio;
+
+    private static void OnLayoutChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+        => ((HorizontalGridPanel)d).InvalidateMeasure();
 
     protected override Size MeasureOverride(Size availableSize)
     {
-        var children = Children;
-        if (children.Count == 0)
+        var rows = Math.Max(1, Rows);
+        var cs = Math.Max(0, ColumnSpacing);
+        var rs = Math.Max(0, RowSpacing);
+        var iw = Math.Max(0, ItemWidth);
+        var ih = Math.Max(0, ItemHeight);
+
+        if (iw <= 0 || ih <= 0)
         {
             return new Size(0, 0);
         }
 
-        var rows = Math.Max(1, Rows);
-        var spacing = Math.Max(0, Spacing);
-        var itemWidth = 0.0;
-        var itemHeight = 0.0;
-
-        for (var i = 0; i < children.Count; i++)
+        // 用槽位尺寸 measure 子元素（不给 Infinity，也不拿 DesiredSize 回推槽位）
+        var slot = new Size(iw, ih);
+        for (var i = 0; i < Children.Count; i++)
         {
-            children[i].Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-            itemWidth = Math.Max(itemWidth, children[i].DesiredSize.Width);
-            itemHeight = Math.Max(itemHeight, children[i].DesiredSize.Height);
+            Children[i].Measure(slot);
         }
 
-        var columns = (int)Math.Ceiling(children.Count / (double)rows);
-        var width = columns * itemWidth + Math.Max(0, columns - 1) * spacing;
-        var height = rows * itemHeight + (rows - 1) * spacing;
+        // 宽度必须等于内容实际需要的列数。按可视宽算列数的话，内容比视口多时面板宽不够，
+        // ScrollViewer 的 extent 就停在视口宽 → 后面的卡片滚不到（横向滚动“消失”）。
+        var neededCols = Math.Max(1, (Children.Count + rows - 1) / rows);
+
+        // 高度严格 = rows 行（列数只影响宽度 → 不影响垂直布局 → 不会形成反馈环）
+        var width = neededCols * iw + Math.Max(0, neededCols - 1) * cs;
+        var height = rows * ih + (rows - 1) * rs;
         return new Size(width, height);
     }
 
     protected override Size ArrangeOverride(Size finalSize)
     {
-        var children = Children;
-        if (children.Count == 0)
-        {
-            return finalSize;
-        }
-
         var rows = Math.Max(1, Rows);
-        var spacing = Math.Max(0, Spacing);
-        var itemWidth = 0.0;
-        var itemHeight = 0.0;
+        var cs = Math.Max(0, ColumnSpacing);
+        var rs = Math.Max(0, RowSpacing);
+        var iw = Math.Max(0, ItemWidth);
+        var ih = Math.Max(0, ItemHeight);
 
-        for (var i = 0; i < children.Count; i++)
+        for (var i = 0; i < Children.Count; i++)
         {
-            itemWidth = Math.Max(itemWidth, children[i].DesiredSize.Width);
-            itemHeight = Math.Max(itemHeight, children[i].DesiredSize.Height);
-        }
-
-        for (var i = 0; i < children.Count; i++)
-        {
-            var column = i / rows;
-            var row = i % rows;
-            var x = column * (itemWidth + spacing);
-            var y = row * (itemHeight + spacing);
-            children[i].Arrange(new Rect(x, y, itemWidth, itemHeight));
+            var row = i % rows;     // 列优先：先填满一列
+            var col = i / rows;
+            Children[i].Arrange(new Rect(col * (iw + cs), row * (ih + rs), iw, ih));
         }
 
         return finalSize;

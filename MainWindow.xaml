@@ -69,7 +69,7 @@
                     <!-- 电脑卡片：左侧偏上，横向排列 -->
                     <ItemsControl x:Name="DeviceList" Grid.Row="1" HorizontalContentAlignment="Stretch"
                                   HorizontalAlignment="Stretch" VerticalAlignment="Top"
-                                  Margin="0,56,0,0">
+                                  Margin="0,20,0,0">
                         <!-- 重排动画：位置变化时由系统补间（拖动窗口换行也走这个） -->
                         <ItemsControl.ItemContainerTransitions>
                             <TransitionCollection>
@@ -122,36 +122,53 @@
                                    TextWrapping="Wrap" VerticalAlignment="Center" />
                     </StackPanel>
 
-                    <!-- 单行横向卡片：垂直居中；滚轮横滚；两侧渐隐见 UpdateEdgeFade -->
+                    <!-- 单行横向卡片：内容垂直居中；滚轮横滚；两侧渐隐见 UpdateEdgeFade
+                         ScrollViewer 必须 Stretch（视口高度只由窗口决定，不能随内容变化），
+                         垂直居中交给内部 ItemsControl —— 否则卡片尺寸和视口高互相影响会 LayoutCycle -->
                     <ScrollViewer x:Name="AppScroll" Grid.Row="0" Grid.RowSpan="3" Margin="0,44,0,0"
-                                  VerticalAlignment="Center"
+                                  VerticalAlignment="Stretch"
                                   HorizontalScrollBarVisibility="Hidden"
                                   VerticalScrollBarVisibility="Disabled"
                                   HorizontalScrollMode="Enabled"
                                   VerticalScrollMode="Disabled"
                                   HorizontalContentAlignment="Center"
                                   PointerWheelChanged="AppScroll_PointerWheelChanged">
-                        <ItemsControl x:Name="AppList" Padding="16">
+                        <ItemsControl x:Name="AppList" Padding="16,10,16,10" VerticalAlignment="Center"
+                                      HorizontalContentAlignment="Left">
                             <ItemsControl.ItemsPanel>
                                 <ItemsPanelTemplate>
-                                    <local:HorizontalGridPanel Rows="2" Spacing="8" />
+                                    <local:HorizontalGridPanel Rows="2" ColumnSpacing="20" />
                                 </ItemsPanelTemplate>
                             </ItemsControl.ItemsPanel>
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="local:AppEntry">
-                                    <StackPanel Spacing="6" Padding="0,0,0,12" Margin="0,8,0,8"
-                                                Width="{x:Bind SlotWidth, Mode=OneWay}"
-                                                AutomationProperties.Name="{x:Bind Title}"
-                                                Tapped="AppCard_Tapped">
-                                        <Border Width="{x:Bind CardWidth, Mode=OneWay}" Height="{x:Bind CardHeight, Mode=OneWay}" CornerRadius="8"
+                                    <!-- 固定高度 Grid：封面吃剩余空间，标题行固定 32（高度不再随文字抖动）。
+                                         封面用 Uniform（完整显示，不裁图），空出的部分露卡片底色 -->
+                                    <Grid Height="{x:Bind SlotHeight, Mode=OneWay}"
+                                          RowSpacing="2" Padding="0,0,0,2"
+                                          AutomationProperties.Name="{x:Bind Title}"
+                                          Tapped="AppCard_Tapped">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="*" />
+                                            <RowDefinition Height="26" />
+                                        </Grid.RowDefinitions>
+                                        <Border Grid.Row="0"
+                                                Width="{x:Bind CardWidth, Mode=OneWay}" Height="{x:Bind CardHeight, Mode=OneWay}"
+                                                HorizontalAlignment="Center" CornerRadius="8"
                                                 Background="{x:Bind CardBrush, Mode=OneWay}"
                                                 Loaded="AppCard_Loaded">
                                             <Grid>
                                                 <!-- 默认图：主机没给封面时显示首字 -->
                                                 <TextBlock Text="{x:Bind Initial}" FontSize="56" Opacity="0.22"
                                                            HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                                <Image Source="{x:Bind BoxArt, Mode=OneWay}"
-                                                       Stretch="UniformToFill" />
+                                                <!-- 图用 ImageBrush 做 Border 背景：Border 的圆角会被 Background 遵守，
+                                                     直接放 Image 子元素的话直角会盖掉四个圆角 -->
+                                                <Border CornerRadius="8">
+                                                    <Border.Background>
+                                                        <ImageBrush ImageSource="{x:Bind BoxArt, Mode=OneWay}"
+                                                                    Stretch="UniformToFill" />
+                                                    </Border.Background>
+                                                </Border>
 
                                                 <!-- 运行中：整张封面压暗 + 居中深灰三角 -->
                                                 <Grid Visibility="{x:Bind BadgeVisibility, Mode=OneWay}">
@@ -165,9 +182,10 @@
                                                 </Grid>
                                             </Grid>
                                         </Border>
-                                        <TextBlock Text="{x:Bind Title}" FontSize="14" MaxLines="1"
-                                                   TextTrimming="CharacterEllipsis" />
-                                    </StackPanel>
+                                        <TextBlock Grid.Row="1" Text="{x:Bind Title}" FontSize="14"
+                                                   MaxLines="1" TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center" />
+                                    </Grid>
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
@@ -175,19 +193,24 @@
                 </Grid>
 
                 <!-- ================= 设置页 ================= -->
-                <ScrollViewer x:Name="SettingsHost" Visibility="Collapsed"
-                              VerticalScrollBarVisibility="Hidden"
-                              VerticalScrollMode="Disabled"
-                              HorizontalScrollBarVisibility="Disabled"
-                              HorizontalScrollMode="Disabled"
-                              PointerWheelChanged="SettingsHost_PointerWheelChanged">
-
-                    <ScrollViewer.Transitions>
-                        <TransitionCollection>
-                            <EntranceThemeTransition FromVerticalOffset="24" IsStaggeringEnabled="False" />
-                        </TransitionCollection>
-                    </ScrollViewer.Transitions>
-                    <StackPanel x:Name="SettingsPage" Spacing="16" CacheMode="BitmapCache">
+                <!-- 自绘滚动：Grid + 原生 ScrollBar + TranslateTransform 平移内容
+                     （参考 Ghost-Downloader 的平滑滚动：唯一状态是滚动条的值，
+                       滚轮只改目标值，动画负责插值；不用 ScrollViewer 避免滚轮双处理） -->
+                <Grid x:Name="SettingsHost" Visibility="Collapsed"
+                      SizeChanged="SettingsHost_SizeChanged">
+                    <Grid x:Name="SettingsViewport"
+                          Background="Transparent"
+                          PointerWheelChanged="SettingsPage_PointerWheelChanged">
+                        <Grid.Transitions>
+                            <TransitionCollection>
+                                <EntranceThemeTransition FromVerticalOffset="24" IsStaggeringEnabled="False" />
+                            </TransitionCollection>
+                        </Grid.Transitions>
+                        <StackPanel x:Name="SettingsPage" Spacing="16"
+                                    SizeChanged="SettingsPage_SizeChanged">
+                            <StackPanel.RenderTransform>
+                                <TranslateTransform x:Name="SettingsTranslate" />
+                            </StackPanel.RenderTransform>
                     <StackPanel Spacing="4">
                         <TextBlock Text="串流设置" FontSize="20" FontWeight="SemiBold" />
                         <TextBlock Text="下一次连接生效。主机会按自己的能力调整实际编码参数。"
@@ -362,8 +385,15 @@
                     <TextBlock x:Name="SettingsPathText" Opacity="0.45" FontSize="12"
                                TextWrapping="Wrap" />
 
-                </StackPanel>
-                </ScrollViewer>
+                        </StackPanel>
+                    </Grid>
+
+                    <ScrollBar x:Name="SettingsScrollBar" Orientation="Vertical"
+                               HorizontalAlignment="Right" VerticalAlignment="Stretch"
+                               Width="12" Margin="0,4,2,4"
+                               IndicatorMode="MouseIndicator"
+                               ValueChanged="SettingsScrollBar_ValueChanged" />
+                </Grid>
 
                 <!-- ================= 关于页 ================= -->
                 <ScrollViewer x:Name="AboutHost" Visibility="Collapsed"

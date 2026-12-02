@@ -95,7 +95,8 @@ public sealed class StreamSettings
 
     public static readonly int[] RefreshRates = { 30, 60, 90, 120, 144 };
 
-    public static string FilePath => Path.Combine(AppContext.BaseDirectory, "settings.json");
+    // 和 hosts.json 一样放到 %LOCALAPPDATA%：Program Files 下写不进去
+    public static string FilePath => HostStore.ResolveDataPath("settings.json");
 
     public static StreamSettings Load()
     {

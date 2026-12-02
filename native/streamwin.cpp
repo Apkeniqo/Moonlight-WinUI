@@ -7,11 +7,13 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <gdiplus.h>
 #include <cstdarg>
 #include <cstdio>
 #include <string>
 
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "gdiplus.lib")
 
 extern "C" {
 int  ML_HostChildWin32(void* parent, int w, int h);
@@ -96,8 +98,20 @@ LONG_PTR g_prevStyle = 0;
 // ---------------- 诊断 ----------------
 
 // 记到 exe 目录的 decoder.log，用来判断"闪退"到底发生在点菜单之前还是之后
+static bool g_loggingEnabled = true;
+
+extern "C" __declspec(dllexport) void SUI_SetLoggingEnabled(int enabled)
+{
+    g_loggingEnabled = (enabled != 0);
+}
+
 void Diag(const char* fmt, ...)
 {
+    if (!g_loggingEnabled)
+    {
+        return;
+    }
+
     static char path[MAX_PATH] = {};
     if (path[0] == 0)
     {
@@ -313,26 +327,25 @@ void HideMenuToEdge()
     }
     const int size = g_menuSize;
 
+    // 起点必须是当前位置：先记下来，不能先改 g_menuX/g_menuY（否则动画零位移）
+    const int startX = g_menuX;
+    const int startY = g_menuY;
+
+    int targetX = startX;
+    int targetY = startY;
     switch (g_menuEdge)
     {
-    case 1:  g_menuX = rc.left - size / 2 + 2; break;          // 左
-    case 2:  g_menuY = rc.top - size / 2 + 2; break;           // 上
-    case 3:  g_menuY = rc.bottom - size / 2; break;            // 下
-    default: g_menuX = rc.right - size / 2; break;             // 右
+    case 1:  targetX = rc.left - size / 2 + 2; break;     // 左
+    case 2:  targetY = rc.top - size / 2 + 2; break;      // 上
+    case 3:  targetY = rc.bottom - size / 2; break;       // 下
+    default: targetX = rc.right - size / 2; break;        // 右
     }
 
-    g_snapTargetX = g_menuX;
-    g_snapTargetY = g_menuY;
-    switch (g_menuEdge)
-    {
-    case 1:  g_snapTargetX = rc.left - size / 2 + 2; break;    // 左
-    case 2:  g_snapTargetY = rc.top - size / 2 + 2; break;     // 上
-    case 3:  g_snapTargetY = rc.bottom - size / 2; break;      // 下
-    default: g_snapTargetX = rc.right - size / 2; break;       // 右
-    }
+    g_snapTargetX = targetX;
+    g_snapTargetY = targetY;
 
-    Diag("menu hide animate: edge=%d from=%d,%d to=%d,%d", g_menuEdge, g_menuX, g_menuY, g_snapTargetX, g_snapTargetY);
-    SetupSnapPath(g_menuX, g_menuY, g_snapTargetX, g_snapTargetY);
+    Diag("menu hide animate: edge=%d from=%d,%d to=%d,%d", g_menuEdge, startX, startY, targetX, targetY);
+    SetupSnapPath(startX, startY, targetX, targetY);
     g_snapToHide = true;
     g_snapAnimating = true;
     SetTimer(g_win, kMenuTimerId, 16, nullptr);
@@ -593,6 +606,307 @@ void ToggleFullscreen(HWND hwnd)
 
 // ---------------- 窗口过程 ----------------
 
+// ---------------- 重连/状态遮罩（原生 layered 窗口，盖在视频之上） ----------------
+static HWND g_statusWin = nullptr;
+static std::wstring g_statusText;
+static int g_spinAngle = 0;
+static const UINT_PTR kStatusSpinTimerId = 9;
+static const UINT kStatusSpinTimerMs = 16;
+
+// ---------------- GDI+（画抗锯齿转圈） ----------------
+static ULONG_PTR g_gdiplusToken = 0;
+static bool g_gdiplusReady = false;
+
+static void EnsureGdiplus()
+{
+    if (g_gdiplusReady)
+    {
+        return;
+    }
+
+    Gdiplus::GdiplusStartupInput input;
+    if (Gdiplus::GdiplusStartup(&g_gdiplusToken, &input, nullptr) == Gdiplus::Ok)
+    {
+        g_gdiplusReady = true;
+    }
+}
+
+// ---------------- Win11 开机转圈字体（Segoe Boot Semilight） ----------------
+// 字体里 U+E100..U+E176 是 119 帧旋转环，逐帧切换就是系统同款转圈动画
+static bool g_bootFontChecked = false;
+static bool g_bootFontOk = false;
+static HFONT g_bootFont = nullptr;
+static int g_spinTick = 0;
+
+static void EnsureBootFont()
+{
+    if (g_bootFontChecked)
+    {
+        return;
+    }
+
+    g_bootFontChecked = true;
+
+    WCHAR exePath[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0)
+    {
+        return;
+    }
+
+    WCHAR* slash = wcsrchr(exePath, L'\\');
+    if (!slash)
+    {
+        return;
+    }
+
+    *slash = 0;
+    std::wstring fontPath = std::wstring(exePath) + L"\\segoe_slboot.ttf";
+
+    if (GetFileAttributesW(fontPath.c_str()) == INVALID_FILE_ATTRIBUTES)
+    {
+        return;
+    }
+
+    // FR_PRIVATE：只对本进程生效，不写系统字体目录
+    if (AddFontResourceExW(fontPath.c_str(), FR_PRIVATE, nullptr) > 0)
+    {
+        g_bootFontOk = true;
+        g_bootFont = CreateFontW(-44, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe Boot Semilight");
+    }
+}
+
+/// <summary>GDI+ 抗锯齿渐变弧（字体不可用时的后备）。</summary>
+static void PaintSpinner(HDC dc, int cx, int cy, int r)
+{
+    if (!g_gdiplusReady)
+    {
+        return;
+    }
+
+    Gdiplus::Graphics g(dc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+    const int segs = 40;
+    const float totalSweep = 280.0f;
+    const float step = totalSweep / segs;
+
+    for (int i = 0; i < segs; i++)
+    {
+        // t: 0 = 拖尾（几乎透明） → 1 = 头部（全亮）
+        const float t = (float)i / (segs - 1);
+        const int alpha = 30 + (int)(225.0f * t);
+
+        Gdiplus::Pen pen(Gdiplus::Color((BYTE)alpha, 235, 238, 245), 3.0f);
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+
+        const float start = (float)g_spinAngle + i * step;
+        g.DrawArc(&pen, (Gdiplus::REAL)(cx - r), (Gdiplus::REAL)(cy - r),
+                  (Gdiplus::REAL)(r * 2), (Gdiplus::REAL)(r * 2), start, step);
+    }
+}
+
+static void PaintStatus()
+{
+    if (!g_statusWin) { return; }
+
+    PAINTSTRUCT ps = {};
+    HDC target = BeginPaint(g_statusWin, &ps);
+
+    RECT rc = {};
+    GetClientRect(g_statusWin, &rc);
+
+    // 双缓冲：DC/位图缓存复用（每帧重建位图会明显掉帧）
+    static HDC s_bufDc = nullptr;
+    static HBITMAP s_bufBmp = nullptr;
+    static HGDIOBJ s_bufOld = nullptr;
+    static int s_bufW = 0;
+    static int s_bufH = 0;
+
+    if (!s_bufDc || s_bufW != rc.right || s_bufH != rc.bottom)
+    {
+        if (s_bufDc)
+        {
+            SelectObject(s_bufDc, s_bufOld);
+            DeleteObject(s_bufBmp);
+            DeleteDC(s_bufDc);
+        }
+
+        s_bufDc = CreateCompatibleDC(target);
+        s_bufBmp = CreateCompatibleBitmap(target, rc.right > 0 ? rc.right : 1, rc.bottom > 0 ? rc.bottom : 1);
+        s_bufOld = SelectObject(s_bufDc, s_bufBmp);
+        s_bufW = rc.right;
+        s_bufH = rc.bottom;
+    }
+
+    HDC dc = s_bufDc;
+
+    HBRUSH bg = CreateSolidBrush(RGB(12, 14, 20));
+    FillRect(dc, &rc, bg);
+    DeleteObject(bg);
+
+    if (!g_statusText.empty())
+    {
+        EnsureGdiplus();
+
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(235, 238, 245));
+        HFONT font = CreateFontW(-22, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HGDIOBJ oldFont = SelectObject(dc, font);
+
+        // 多行文本时 DT_VCENTER 不生效：先量出文字高度
+        RECT measure = rc;
+        DrawTextW(dc, g_statusText.c_str(), -1, &measure,
+                  DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
+
+        const int textH = measure.bottom - measure.top;
+        const int ringR = 22;      // 转圈半径
+        const int ringGap = 20;    // 圈与文字间距
+
+        // 圈 + 文字整体垂直居中
+        const int totalH = textH + ringGap + ringR * 2;
+        const int top = (rc.bottom - totalH) / 2;
+        const int cx = rc.right / 2;
+        const int cy = top + ringR;
+
+        // 优先用 Win11 开机转圈字体（逐帧字形），不可用时回退到 GDI+ 弧
+        EnsureBootFont();
+        if (g_bootFontOk && g_bootFont)
+        {
+            HGDIOBJ oldBoot = SelectObject(dc, g_bootFont);
+            SetTextColor(dc, RGB(235, 238, 245));
+
+            // 119 帧；约 60fps，每拍 1 帧 → 约 2 秒一圈（与系统开机观感一致）
+            const int frame = g_spinTick % 119;
+            WCHAR glyph[2] = { (WCHAR)(0xE100 + frame), 0 };
+
+            RECT gr = { cx - ringR * 2, cy - ringR * 2, cx + ringR * 2, cy + ringR * 2 };
+            DrawTextW(dc, glyph, 1, &gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            SelectObject(dc, oldBoot);
+        }
+        else
+        {
+            PaintSpinner(dc, cx, cy, ringR);
+        }
+
+        RECT box = rc;
+        box.top = cy + ringR + ringGap;
+        box.bottom = box.top + textH;
+
+        DrawTextW(dc, g_statusText.c_str(), -1, &box, DT_CENTER | DT_WORDBREAK);
+
+        SelectObject(dc, oldFont);
+        DeleteObject(font);
+    }
+
+    // 一次性提交内存缓冲
+    BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+
+    EndPaint(g_statusWin, &ps);
+}
+
+static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_PAINT:
+        PaintStatus();
+        return 0;
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_TIMER:
+        if (wp == kStatusSpinTimerId)
+        {
+            g_spinAngle = (g_spinAngle + 11) % 360;
+            g_spinTick++;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        break;
+
+    default:
+        break;
+    }
+
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void EnsureStatusWindow()
+{
+    // 遮罩是串流窗口的子窗口，父窗口销毁时会跟着销毁。
+    // 这里必须校验句柄还有效，否则第二次开串流会拿着已销毁的 HWND，遮罩永远不显示。
+    if (g_statusWin)
+    {
+        if (IsWindow(g_statusWin))
+        {
+            return;
+        }
+
+        Diag("EnsureStatusWindow: stale hwnd %p, recreate", (void*)g_statusWin);
+        g_statusWin = nullptr;
+    }
+
+    static bool classRegistered = false;
+    if (!classRegistered)
+    {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = StatusProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"MoonlightStatusOverlay";
+        RegisterClassExW(&wc);
+        classRegistered = true;
+    }
+
+    if (!g_win)
+    {
+        return;
+    }
+
+    // 做成串流窗口的子窗口：父窗口移动/缩放时自动跟随，且始终在客户区内
+    g_statusWin = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+        L"MoonlightStatusOverlay", L"",
+        WS_CHILD | WS_CLIPSIBLINGS,
+        0, 0, 100, 100, g_win, nullptr, GetModuleHandleW(nullptr), nullptr);
+
+    if (g_statusWin)
+    {
+        // 整窗半透明：既能看清下面定格的画面，又能压暗它
+        SetLayeredWindowAttributes(g_statusWin, 0, 170, LWA_ALPHA);
+    }
+}
+
+static void LayoutStatusOverlay()
+{
+    if (!g_statusWin || !g_win) { return; }
+
+    RECT cr = {};
+    GetClientRect(g_win, &cr);
+
+    const int w = cr.right - cr.left;
+    const int h = cr.bottom - cr.top;
+
+    // 窗口最小化/还没布局时客户区为 0：此时别把遮罩缩成 0 尺寸（否则看着就像"没有遮罩"）
+    if (w < 4 || h < 4)
+    {
+        return;
+    }
+
+    // 子窗口坐标相对父客户区；HWND_TOP 遮罩压在视频子窗口之上
+    SetWindowPos(g_statusWin, HWND_TOP, 0, 0, w, h,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_statusWin, nullptr, TRUE);
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
@@ -739,6 +1053,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (g_moveCallback) { g_moveCallback(); }   // 缩放时也让面板实时跟随
         PERF_Reposition();
         PositionMenuButton();
+        if (g_statusWin && IsWindowVisible(g_statusWin)) { LayoutStatusOverlay(); }
         return 0;
 
     case WM_TIMER:
@@ -850,6 +1165,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_DESTROY:
+        Diag("WM_DESTROY: reset status overlay (hwnd=%p)", (void*)g_statusWin);
+        g_statusWin = nullptr;   // 子窗口随父窗口销毁，句柄作废
+        g_statusText.clear();
+        g_spinTick = 0;
         g_win = nullptr;
         return 0;
 
@@ -1059,7 +1378,40 @@ extern "C" __declspec(dllexport) void* SUI_GetHwnd(void)
 
 extern "C" __declspec(dllexport) void SUI_SetStatus(const wchar_t* text)
 {
-    (void)text;
+    const std::wstring next = text ? text : L"";
+
+    // 空串 = 收起遮罩：必须无条件执行，不能被下面"文字没变"的短路吞掉
+    if (next.empty())
+    {
+        g_statusText.clear();
+        if (g_statusWin)
+        {
+            KillTimer(g_statusWin, kStatusSpinTimerId);
+            ShowWindow(g_statusWin, SW_HIDE);
+        }
+        return;
+    }
+
+    // 文字没变就不重排（C# 会每 200ms 轮询一次阶段）
+    if (next == g_statusText && g_statusWin != nullptr && IsWindowVisible(g_statusWin))
+    {
+        return;
+    }
+
+    g_statusText = next;
+    EnsureStatusWindow();
+    LayoutStatusOverlay();
+
+    if (g_statusWin)
+    {
+        SetTimer(g_statusWin, kStatusSpinTimerId, kStatusSpinTimerMs, nullptr);
+        Diag("SUI_SetStatus: overlay hwnd=%p visible=%d text-set",
+             (void*)g_statusWin, (int)IsWindowVisible(g_statusWin));
+    }
+    else
+    {
+        Diag("SUI_SetStatus: overlay hwnd=null (g_win=%p)", (void*)g_win);
+    }
 }
 
 extern "C" __declspec(dllexport) void SUI_SetVideoReady(int ready)

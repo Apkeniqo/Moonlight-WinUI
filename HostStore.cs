@@ -35,7 +35,46 @@ public sealed class HostEntry
 /// </summary>
 public static class HostStore
 {
-    public static string FilePath { get; } = Path.Combine(AppContext.BaseDirectory, "hosts.json");
+    /// <summary>
+    /// 数据文件统一放在 %LOCALAPPDATA%\MoonlightForPC\（安装版目录在 Program Files，写不进去）。
+    /// 首次运行会把 exe 同目录的旧文件迁移过来。
+    /// </summary>
+    internal static string ResolveDataPath(string fileName)
+    {
+        var dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "MoonlightForPC");
+
+        try
+        {
+            Directory.CreateDirectory(dir);
+        }
+        catch
+        {
+            return Path.Combine(AppContext.BaseDirectory, fileName);
+        }
+
+        var target = Path.Combine(dir, fileName);
+
+        try
+        {
+            if (!File.Exists(target))
+            {
+                var legacy = Path.Combine(AppContext.BaseDirectory, fileName);
+                if (File.Exists(legacy))
+                {
+                    File.Copy(legacy, target);
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return target;
+    }
+
+    public static string FilePath { get; } = ResolveDataPath("hosts.json");
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {

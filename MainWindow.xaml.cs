@@ -45,6 +45,9 @@ public sealed partial class MainWindow : Window
     private bool _settingsReady;
     private long _lastAppLoadTick;
     private int _cardRowsRetries;   // 面板没生成时的有限重试次数
+    private double _lastCardAvailable = -1;
+    private int _lastCardRows = -1;
+    private bool _cardUpdateQueued;
     private long _lastRunningCheckTick;
 
     public MainWindow()
@@ -108,8 +111,8 @@ public sealed partial class MainWindow : Window
 
         // 单行卡片的两侧渐隐：滚动/改尺寸时重算每张卡的透明度
         AppScroll.ViewChanged += (_, _) => UpdateEdgeFade();
-        AppScroll.SizeChanged += (_, _) => UpdateAppCardSize();
-        HostPage.SizeChanged += (_, _) => UpdateAppCardSize();
+        AppScroll.SizeChanged += (_, _) => QueueAppCardSizeUpdate();
+        HostPage.SizeChanged += (_, _) => QueueAppCardSizeUpdate();
         AppScroll.SizeChanged += (_, _) => UpdateEdgeFade();
 
         // 任务栏/窗口图标：输出目录里的原版 moonlight 图标
@@ -571,7 +574,7 @@ public sealed partial class MainWindow : Window
         AppList.ItemsSource = result.Success ? result.Apps : previous;
         _cardRowsRetries = 0;
         ApplyAppCardRows();
-        UpdateAppCardSize();
+        QueueAppCardSizeUpdate();
         AppScroll.ChangeView(0, null, null, disableAnimation: true);
         DispatcherQueue.TryEnqueue(UpdateEdgeFade);   // 等布局完成再算位置
 
@@ -1633,11 +1636,14 @@ public sealed partial class MainWindow : Window
                 ipBox.IsEnabled = false;
                 portBox.IsEnabled = false;
 
-                // 只有主机真的接受我们的客户端证书，才算"已配对"。
-                // 不能只看本地列表里有没有这台电脑：主机端取消配对后记录仍在，
-                // 那样会一直判定"已添加过"而跳过配对，导致再也连不上（死循环）。
+                // 真配对状态 = 主机是否接受本机的客户端证书。明文 HTTP 的 <PairStatus> 不可靠：
+                // 同一台主机会在证书 HTTPS 请求里返回 1、在明文请求里返回 0（按 uniqueid 查不到就报 0），
+                // 所以直接拿证书访问需要认证的 /applist 来验真。
                 status.Text = "正在检查配对状态…";
-                var alreadyPaired = await HostApi.IsPairedAsync(host, port);
+                var httpsPort = port > 5 ? port - 5 : 47984;   // 用户在对话框里填的是 HTTP 端口（47989）
+                var probe = await Task.Run(() => HostApi.GetAppList(host, httpsPort));
+                var alreadyPaired = probe.Success;
+                PairingLog($"pair: 证书验真 success={probe.Success} https={httpsPort} msg={probe.Message}");
 
                 if (alreadyPaired)
                 {
@@ -2013,27 +2019,120 @@ public sealed partial class MainWindow : Window
     /// <summary>设置页开关控制的日志总开关（主窗口与串流窗口共享）。</summary>
     internal static bool LoggingEnabled { get; set; } = true;
 
-    // ---------------- 设置页平滑滚动（Composition 动画 + 惯性） ----------------
-    private double _settingsTargetOffset;
-    private double _settingsAnimOffset;
-    private long _lastWheelTick;
-    private double _wheelVelocity;          // px/ms，正值=向下滚（内容上移）
-    private DispatcherTimer? _wheelStopTimer;
+    // 设置页滚动：保持 ScrollViewer 原生行为（框架内部 ScrollPresenter 会用 handledEventsToo
+    // 处理滚轮，自定义接管会与它叠加，出现反向跳动/抽搐）。
+
+    // ---------------- 设置页自绘滚动（参考 Ghost-Downloader 的平滑滚动） ----------------
+    // 唯一状态是"滚动条的值 + 内容平移"，滚轮只改目标值，动画负责插值。
+    // 用 TranslateTransform 平移（参与命中测试），不用 ScrollViewer（避免滚轮被框架重复处理）。
+    private double _settingsTarget;
+    private bool _settingsAnimating;
+    private bool _refreshingSettingsRange;
+    private double _lastSettingsPageHeight;
+    private long _settingsLastWheelTick;
+    private double _settingsWheelSpeed;
+    private DispatcherTimer? _settingsWheelStopTimer;
+    private DispatcherTimer? _settingsAnimTimer;
+    private double _settingsAnimFrom;
+    private double _settingsAnimTo;
+    private long _settingsAnimStartMs;
 
     private void InitSettingsSmoothScroll()
     {
-        ElementCompositionPreview.SetIsTranslationEnabled(SettingsPage, true);
-
-        // 滚轮停下 45ms 后按最后速度补一段惯性（太短会误触发、太长会先顿一下）
-        _wheelStopTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
-        _wheelStopTimer.Tick += (_, _) =>
+        _settingsWheelStopTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
+        _settingsWheelStopTimer.Tick += (_, _) =>
         {
-            _wheelStopTimer?.Stop();
-            ApplyScrollInertia();
+            _settingsWheelStopTimer?.Stop();
+            ApplySettingsInertia();
         };
+
+        _settingsAnimTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
+        _settingsAnimTimer.Tick += (_, _) => SettingsAnimStep();
     }
 
-    private void SettingsHost_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    private double SettingsScrollMax()
+    {
+        var viewport = SettingsViewport.ActualHeight;
+        var content = SettingsPage.ActualHeight;
+        if (double.IsNaN(viewport) || double.IsNaN(content) || viewport <= 0 || content <= viewport)
+        {
+            return 0;
+        }
+
+        return content - viewport;
+    }
+
+    private void SettingsHost_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        RefreshSettingsScrollRange();
+    }
+
+    /// <summary>内容高度变化（展开提示、换主机等）时刷新可滚范围。</summary>
+    private void SettingsPage_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (SettingsHost.Visibility != Visibility.Visible)
+        {
+            return;
+        }
+
+        // 高度没变就别刷（否则会和自己改滚动条/裁剪形成循环）
+        if (Math.Abs(SettingsPage.ActualHeight - _lastSettingsPageHeight) < 1.0)
+        {
+            return;
+        }
+
+        _lastSettingsPageHeight = SettingsPage.ActualHeight;
+        RefreshSettingsScrollRange();
+    }
+
+    /// <summary>重算可滚范围/滚动条/裁剪。设置页是先 Collapsed 后显示的，首次 SizeChanged
+    /// 时内容还没测量出来，必须另找时机刷新，否则 Maximum 一直是 0（滚一次就再也滚不动）。</summary>
+    private void RefreshSettingsScrollRange()
+    {
+        // 防重入：本方法会改 ScrollBar.Maximum/Visibility，可能再次触发 SizeChanged
+        if (_refreshingSettingsRange)
+        {
+            return;
+        }
+
+        _refreshingSettingsRange = true;
+        try
+        {
+            SettingsViewport.Clip = new Microsoft.UI.Xaml.Media.RectangleGeometry
+            {
+                Rect = new Windows.Foundation.Rect(0, 0, SettingsHost.ActualWidth, SettingsHost.ActualHeight),
+            };
+
+            var max = SettingsScrollMax();
+            SettingsScrollBar.Maximum = Math.Max(0, max);
+            SettingsScrollBar.ViewportSize = Math.Max(1, SettingsHost.ActualHeight);
+            SettingsScrollBar.Visibility = max > 0.5 ? Visibility.Visible : Visibility.Collapsed;
+
+            LogDiag($"scroll range: host={SettingsHost.ActualWidth:F0}x{SettingsHost.ActualHeight:F0} " +
+                    $"page={SettingsPage.ActualWidth:F0}x{SettingsPage.ActualHeight:F0} max={max:F0} " +
+                    $"barVis={SettingsScrollBar.Visibility}");
+
+            if (_settingsTarget > max)
+            {
+                _settingsTarget = max;
+            }
+
+            // 直接落位，不走 ApplySettingsOffset（避免再触发刷新链）
+            _settingsAnimTimer?.Stop();
+            _settingsAnimating = false;
+            SettingsTranslate.Y = -_settingsTarget;
+
+            _settingsAnimating = true;
+            SettingsScrollBar.Value = Math.Clamp(_settingsTarget, 0, Math.Max(0, SettingsScrollBar.Maximum));
+            _settingsAnimating = false;
+        }
+        finally
+        {
+            _refreshingSettingsRange = false;
+        }
+    }
+
+    private void SettingsPage_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
         var delta = e.GetCurrentPoint(SettingsHost).Properties.MouseWheelDelta;
         if (delta == 0)
@@ -2041,93 +2140,153 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var now = Environment.TickCount64;
-        var dt = Math.Max(8.0, now - _lastWheelTick);
-        _lastWheelTick = now;
-
-        // 每格滚 delta*0.55（约 66px），并记录速度用于惯性
-        var step = delta * 0.55;
-        _wheelVelocity = -step / dt;          // 内容位移方向：向上滚时为负
-
-        var max = Math.Max(0, SettingsPage.ActualHeight - SettingsHost.ActualHeight);
-        _settingsTargetOffset = Math.Clamp(_settingsTargetOffset - step, 0, max);
         e.Handled = true;
 
-        StartSettingsScrollAnimation();
+        var max = SettingsScrollMax();
+        LogDiag($"scroll wheel: delta={delta} max={max:F0} target={_settingsTarget:F0} " +
+                $"page={SettingsPage.ActualHeight:F0} host={SettingsHost.ActualHeight:F0}");
 
-        _wheelStopTimer?.Stop();
-        _wheelStopTimer?.Start();
+        if (max <= 0)
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        var dt = Math.Max(8.0, now - _settingsLastWheelTick);
+        _settingsLastWheelTick = now;
+
+        // 以目标值为基准累加（动画中也能连续加速）
+        var step = delta * 1.1;
+        _settingsWheelSpeed = -step / dt;
+        _settingsTarget = Math.Clamp(_settingsTarget - step, 0, max);
+
+        ApplySettingsOffset(_settingsTarget, animate: true);
+
+        _settingsWheelStopTimer?.Stop();
+        _settingsWheelStopTimer?.Start();
     }
 
-    /// <summary>滚轮停止后按最后速度继续滑动一小段，并逐渐减速（惯性）。</summary>
-    private void ApplyScrollInertia()
+    private void ApplySettingsInertia()
     {
         if (SettingsHost.Visibility != Visibility.Visible)
         {
             return;
         }
 
-        if (Math.Abs(_wheelVelocity) < 0.25)
-        {
-            return;   // 滚得太慢，不需要惯性
-        }
-
-        var max = Math.Max(0, SettingsPage.ActualHeight - SettingsHost.ActualHeight);
-
-        // 惯性距离按速度算，但夹住速度和总距离：之前速度×260 能到上千像素，
-        // 停下后突然冲出去再减速，看着像"加速后急停"。
-        var speed = Math.Clamp(_wheelVelocity, -1.2, 1.2);   // px/ms
-        var glide = Math.Clamp(speed * 190.0, -270.0, 270.0);
-        var target = Math.Clamp(_settingsTargetOffset + glide, 0, max);
-
-        if (Math.Abs(target - _settingsTargetOffset) < 1.0)
+        if (Math.Abs(_settingsWheelSpeed) < 0.2)
         {
             return;
         }
 
-        _settingsTargetOffset = target;
-        StartSettingsScrollAnimation(inertia: true);
+        var max = SettingsScrollMax();
+        if (max <= 0)
+        {
+            return;
+        }
+
+        var speed = Math.Clamp(_settingsWheelSpeed, -1.5, 1.5);
+        var glide = Math.Clamp(speed * 220.0, -320.0, 320.0);
+
+        _settingsTarget = Math.Clamp(_settingsTarget + glide, 0, max);
+        ApplySettingsOffset(_settingsTarget, animate: true);
     }
 
-    /// <summary>
-    /// 用合成动画从当前位移过渡到目标位移：由合成线程驱动，60fps+，
-    /// 不走 UI 线程定时器（那正是之前"刷新率低"的原因）。
-    /// </summary>
-    private void StartSettingsScrollAnimation(bool inertia = false)
+    /// <summary>拖动滚动条：直接跟手，不做动画。</summary>
+    private void SettingsScrollBar_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_settingsAnimating)
+        {
+            return;   // 动画自己驱动的值变化，不回灌
+        }
+
+        var max = SettingsScrollMax();
+        _settingsTarget = Math.Clamp(e.NewValue, 0, Math.Max(0, max));
+        ApplySettingsOffset(_settingsTarget, animate: false);
+    }
+
+    /// <summary>把偏移应用到内容平移 + 滚动条位置。</summary>
+    private void ApplySettingsOffset(double offset, bool animate)
+    {
+        var to = -offset;
+
+        if (!animate || Math.Abs(SettingsTranslate.Y - to) < 0.5)
+        {
+            _settingsAnimTimer?.Stop();
+            _settingsAnimating = false;
+            SettingsTranslate.Y = to;
+            SyncSettingsScrollBar(offset);
+            return;
+        }
+
+        _settingsAnimTimer?.Stop();
+
+        // 用 XAML 的 DoubleAnimation（渲染层插值）代替 UI 线程定时器逐帧 set
+        var duration = Math.Clamp(160.0 + Math.Abs(to - SettingsTranslate.Y) * 0.35, 160, 300);
+        var easing = new Microsoft.UI.Xaml.Media.Animation.CubicEase
+        {
+            EasingMode = Microsoft.UI.Xaml.Media.Animation.EasingMode.EaseOut,
+        };
+
+        var sb = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
+
+        // 1) 内容平移
+        var slide = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
+        {
+            From = SettingsTranslate.Y,
+            To = to,
+            Duration = new Duration(TimeSpan.FromMilliseconds(duration)),
+            EasingFunction = easing,
+            EnableDependentAnimation = true,     // TranslateTransform.Y 属于依赖动画
+        };
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(slide, SettingsTranslate);
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(slide, "Y");
+        sb.Children.Add(slide);
+
+        // 2) 滚动条滑块同步动画（否则滚动条只在收尾时跳一下）
+        var barTo = Math.Clamp(offset, 0, Math.Max(0, SettingsScrollBar.Maximum));
+        if (Math.Abs(SettingsScrollBar.Value - barTo) > 0.5)
+        {
+            var bar = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
+            {
+                From = SettingsScrollBar.Value,
+                To = barTo,
+                Duration = new Duration(TimeSpan.FromMilliseconds(duration)),
+                EasingFunction = easing,
+                EnableDependentAnimation = true,   // RangeBase.Value 也是依赖属性
+            };
+            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(bar, SettingsScrollBar);
+            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(bar, "Value");
+            sb.Children.Add(bar);
+        }
+
+        _settingsAnimating = true;
+        sb.Completed += (_, _) =>
+        {
+            _settingsAnimating = false;
+            SettingsTranslate.Y = to;
+            SyncSettingsScrollBar(offset);
+        };
+        sb.Begin();
+    }
+
+    private void SettingsAnimStep()
+    {
+        // 已改为 Storyboard 驱动，保留空实现防止旧调用点报错
+    }
+
+    private void SyncSettingsScrollBar(double offset)
     {
         try
         {
-            var visual = ElementCompositionPreview.GetElementVisual(SettingsPage);
-            var compositor = visual.Compositor;
-
-            var from = _settingsAnimOffset;
-            var to = _settingsTargetOffset;
-            if (Math.Abs(to - from) < 0.5)
-            {
-                return;
-            }
-
-            _settingsAnimOffset = to;
-
-            var easing = compositor.CreateCubicBezierEasingFunction(
-                new Vector2(0.25f, 0.9f),
-                new Vector2(0.3f, 1f));
-
-            // 只给终点关键帧：起点自动取"当前实际位置"，
-            // 连续滚轮时动画被打断也能从半路平滑续上，不会跳
-            var anim = compositor.CreateVector3KeyFrameAnimation();
-            anim.InsertKeyFrame(1f, new Vector3(0f, (float)-to, 0f), easing);
-
-            var distance = Math.Abs(to - from);
-            anim.Duration = inertia
-                ? TimeSpan.FromMilliseconds(Math.Clamp(280 + distance * 1.2, 280, 560))
-                : TimeSpan.FromMilliseconds(Math.Clamp(170 + distance * 0.5, 170, 280));
-
-            visual.StartAnimation("Translation", anim);
+            _settingsAnimating = true;   // 防止 ValueChanged 回灌
+            SettingsScrollBar.Value = Math.Clamp(offset, 0, Math.Max(0, SettingsScrollBar.Maximum));
         }
-        catch (Exception ex)
+        catch
         {
-            LogDiag($"settings scroll anim failed: {ex.Message}");
+        }
+        finally
+        {
+            _settingsAnimating = _settingsAnimTimer?.IsEnabled == true;
         }
     }
 
@@ -2146,6 +2305,12 @@ public sealed partial class MainWindow : Window
         RefreshHostsPanel.Visibility = ReferenceEquals(incoming, ComputersPage) ? Visibility.Visible : Visibility.Collapsed;
         incoming.Visibility = Visibility.Visible;
         AnimatePageIn(incoming);
+
+        // 设置页是延后测量的：等布局跑完一帧再刷新滚动范围
+        if (ReferenceEquals(incoming, SettingsHost))
+        {
+            DispatcherQueue.TryEnqueue(RefreshSettingsScrollRange);
+        }
     }
     /// <summary>串流中关闭主窗口：提示会退出串流。</summary>
     private async void MainWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
@@ -2341,9 +2506,9 @@ public sealed partial class MainWindow : Window
         if (AppList.ItemsPanelRoot is HorizontalGridPanel panel)
         {
             _cardRowsRetries = 0;
-            if (panel.Rows != rows) { panel.Rows = rows; }
-            panel.Spacing = rows == 1 ? 32 : 20;   // 单行时间距放大
-            UpdateAppCardSize();
+            _lastCardRows = -1;   // 行数变了，强制重算
+            _lastCardAvailable = -1;
+            QueueAppCardSizeUpdate();
             return;
         }
 
@@ -2357,42 +2522,90 @@ public sealed partial class MainWindow : Window
         DispatcherQueue.TryEnqueue(ApplyAppCardRows);
     }
 
+    /// <summary>合并多次 SizeChanged，并推到 Low 优先级：改尺寸不在同一次布局递归里执行，避免 LayoutCycle。</summary>
+    private void QueueAppCardSizeUpdate()
+    {
+        if (_cardUpdateQueued)
+        {
+            return;
+        }
+
+        _cardUpdateQueued = true;
+        if (!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                _cardUpdateQueued = false;
+                UpdateAppCardSize();
+            }))
+        {
+            _cardUpdateQueued = false;
+        }
+    }
+
     private void UpdateAppCardSize()
     {
-        var available = HostPage.ActualHeight;
-        if (available < 200)
+        // ---- 输入：AppScroll 在 Grid 行里 Stretch，视口高只由窗口决定（不受卡片尺寸影响）----
+        var scrollerH = AppScroll.ActualHeight;
+        if (scrollerH <= 0)
         {
-            // 在设置页里切「应用卡片行数」时 HostPage 是隐藏的（高度 0），
-            // 这里直接 return 就导致卡片尺寸永远不更新 —— 看起来就是"行数切换没生效"。
-            // 用窗口内容区高度兜底，保证任何时候都能算出尺寸。
-            available = RootGrid.ActualHeight;
-            if (available < 200)
-            {
-                return;
-            }
+            return;   // 首次 Loaded 前无尺寸，等下一次 SizeChanged
         }
 
-        // 两行：卡片（含标题和 12px 下边距）合计约占页面高度的 86%，再扣掉行距
         var rows = _settings.AppCardRows == 1 ? 1 : 2;
+        var columnSpacing = rows == 1 ? 28 : 12;
+        var rowSpacing = columnSpacing * 1.2;   // 行距 = 列距 × 1.2：略大于列距保留层次，不再 1.5 倍那么空
+        const double aspect = 170.0 / 240.0;
+        var chrome = AppEntry.CardCaptionHeight;
 
-        // 顺手同步面板行数：UpdateAppCardSize 在 SizeChanged / 卡片加载后都会调用，时机可靠
-        if (AppList.ItemsPanelRoot is HorizontalGridPanel rowsPanel && rowsPanel.Rows != rows)
+        // 视口内可用高度：扣掉 ItemsControl 上下 Padding（XAML 里 16/10）和横向滚动条（Hidden 不占位 = 0）
+        const double listPaddingX = 32;   // 左右 padding：用于算视口宽
+        const double listPaddingY = 20;   // 上下 padding：用于算可用高
+        var availH = scrollerH - listPaddingY - 1;   // 1 epx 取整余量，保证绝不溢出
+
+        var slotH = (availH - (rows - 1) * rowSpacing) / rows;
+        var coverH = (double)(int)Math.Floor((slotH - chrome) * (rows == 1 ? 0.6 : 1.0) / FluentCard.HoverScale);   // 去掉标题区与悬停余量；单行再乘 0.6，不让一张卡占满整屏
+        coverH = Math.Clamp(coverH, 90, 320);
+        var finalSlotH = coverH * FluentCard.HoverScale + chrome;   // 卡位高 = 封面 × 悬停倍数 + 标题区
+        var coverW = Math.Round(coverH * aspect);
+
+        // 校验：两行 + 行距必须放得下，否则保持上次尺寸（避免振荡）
+        var panelH = rows * finalSlotH + (rows - 1) * rowSpacing;
+        if (panelH > availH + 0.5)
         {
-            rowsPanel.Rows = rows;
-            rowsPanel.Spacing = rows == 1 ? 32 : 20;
+            LogDiag($"app cards: 放不下 availH={availH:F0} panelH={panelH:F0} rows={rows}");
+            return;
         }
-        // 格子高度是卡片的 1.05 倍（给悬停放大留空间），这里除以 1.05 保持整体高度不变
-        var height = Math.Clamp((available * 0.86 - (rows - 1) * 20) / rows / 1.05 - 40, 110, 300);
-        if (rows == 1)
+
+        // 死区：尺寸没有实质变化就不动（切断抖动/循环）
+        if (rows == _lastCardRows && Math.Abs(finalSlotH - _lastCardAvailable) < 1.0)
         {
-            height *= 0.8;   // 单行时卡片缩到 80%
+            return;
         }
-        var width = height * 170.0 / 240.0;
+
+        _lastCardRows = rows;
+        _lastCardAvailable = finalSlotH;
+
+        // ---- 输出：只写 DP / 绑定属性，不读任何 Actual* ----
+        if (AppList.ItemsPanelRoot is HorizontalGridPanel panel)
+        {
+            var viewportW = AppScroll.ActualWidth - listPaddingX;
+            if (viewportW > 0 && Math.Abs(panel.ViewportWidth - viewportW) > 0.5)
+            {
+                panel.ViewportWidth = viewportW;
+            }
+
+            panel.Rows = rows;
+            panel.ColumnSpacing = columnSpacing;
+            panel.ItemWidth = Math.Ceiling(coverW * FluentCard.HoverScale);   // 槽宽预留悬停放大量，边缘不被裁
+            panel.ItemHeight = finalSlotH;
+        }
 
         foreach (var app in AppList.Items.OfType<AppEntry>())
         {
-            app.CardHeight = height;
-            app.CardWidth = width;
+            app.CardHeight = coverH;
+            app.CardWidth = coverW;
         }
+
+        LogDiag($"app cards: availH={availH:F0} rowGap={rowSpacing:F0} rows={rows} " +
+                $"coverH={coverH:F0} coverW={coverW:F0} slotW={Math.Ceiling(coverW * FluentCard.HoverScale):F0} slotH={finalSlotH:F1} panelH={panelH:F0}");
     }
 }

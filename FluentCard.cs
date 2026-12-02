@@ -26,7 +26,7 @@ internal static class FluentCard
     private static readonly HashSet<Border> Attached = new(ReferenceEqualityComparer.Instance);
 
     // 静止 96% → 悬停 100%：整块放大但绝不越出格子（越出会压到邻居、引发抖动）
-    private const float HoverScale = 1.05f;
+    public const float HoverScale = 1.05f;
     private const float RestScale = 1f;
     private const float PressScale = 0.97f;
 

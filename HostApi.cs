@@ -59,13 +59,14 @@ public sealed class AppEntry : INotifyPropertyChanged
         }
     }
 
-    /// <summary>
-    /// 卡片在布局里占的格子尺寸 = 卡片 × 悬停放大倍数。
-    /// 格子必须把放大后的卡片装进去，否则最外侧/滚动到视口边缘的卡片一悬停就会被 ScrollViewer 裁掉。
-    /// </summary>
-    public double SlotWidth => _cardWidth * 1.05;
+    /// <summary>卡片模板宽度 = 封面宽 × 悬停放大倍数（悬停时正好填满槽位，边缘不会被裁）。</summary>
+    public double SlotWidth => _cardWidth * FluentCard.HoverScale;
 
-    public double SlotHeight => _cardHeight * 1.05;
+    /// <summary>卡片模板高度 = 封面 × 悬停倍数 + 标题区。</summary>
+    public double SlotHeight => _cardHeight * FluentCard.HoverScale + CardCaptionHeight;
+
+    /// <summary>封面下方标题区高度：标题行 26 + Spacing 2 + Padding 2。</summary>
+    public const double CardCaptionHeight = 30;
 
     /// <summary>占位图上显示的首字（封面图还没到时可见）。</summary>
     public string Initial => string.IsNullOrEmpty(Title) ? "?" : Title[..1].ToUpperInvariant();
@@ -126,9 +127,10 @@ internal static class HostApi
     /// 配对成功后用来当卡片显示名；拿不到就返回 null（界面用地址）。
     /// </summary>
     /// <summary>
-    /// 用本机真实的客户端 uniqueid 询问主机：这台电脑是否已经和我们配对过。
-    /// Sunshine 的配对状态按客户端证书 + uniqueid 记，与 IP 无关，所以主机换 IP 后这里依然为 true，
-    /// 可以直接把新地址加进列表，不需要再走一次 PIN 配对。
+    /// 用本机 uniqueid 走**明文** HTTP 读 &lt;PairStatus&gt;。
+    /// 注意：这个字段不可靠 —— 实测同一台主机“证书 HTTPS 请求返回 1、明文请求返回 0”，
+    /// 不能拿它当“已配对”判据；判配对请用客户端证书访问 <see cref="GetAppList"/>。
+    /// 保留仅供快速探测（主机离线/端口不同时能更早失败）。
     /// </summary>
     public static async Task<bool> IsPairedAsync(string host, int httpPort = 47989, int timeoutMs = 2500)
     {
