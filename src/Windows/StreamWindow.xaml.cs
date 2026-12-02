@@ -878,6 +878,7 @@ public sealed partial class StreamWindow : Window
         var curW = _video?.StreamWidth ?? 0;
         var curH = _video?.StreamHeight ?? 0;
         var resolutionChanged = _video is null || wantWidth != curW || wantHeight != curH;
+        ChildDiag($"resolution: apply want={wantWidth}x{wantHeight} actual={curW}x{curH} changed={resolutionChanged}");
         var bitrateChanged = true;
         var fullScreenChanged = wantFullScreen != _settings.FullScreen;
 
@@ -910,6 +911,7 @@ public sealed partial class StreamWindow : Window
                 UpdateTitle();
                 _video?.SetVideoAspect(wantWidth, wantHeight);
                 ChildDiag($"resolution: control-stream ok {wantWidth}x{wantHeight}");
+                _ = VerifyResolutionAppliedAsync(wantWidth, wantHeight);
             }
             else
             {
@@ -923,6 +925,47 @@ public sealed partial class StreamWindow : Window
         {
             ControlStatusText.Text = "设置已保存";
         }
+    }
+
+    private int _resolutionVerifySeq;
+
+    /// <summary>
+    /// 控制流请求返回 0 只代表包发出去了，不代表主机真的切了分辨率。
+    /// 最多等 5 秒看新尺寸首帧；没等到就记日志 + 在控制面板提示，避免“改了没生效”无从判断。
+    /// </summary>
+    private async System.Threading.Tasks.Task VerifyResolutionAppliedAsync(int wantWidth, int wantHeight)
+    {
+        var seq = ++_resolutionVerifySeq;
+        for (var i = 0; i < 50; i++)
+        {
+            await System.Threading.Tasks.Task.Delay(100);
+            if (seq != _resolutionVerifySeq)
+            {
+                return;   // 有更新的请求，这里的结果已过时
+            }
+
+            _video?.RefreshStreamSize();
+            var video = _video;
+            if (video is null)
+            {
+                return;
+            }
+
+            if (video.StreamWidth == wantWidth && video.StreamHeight == wantHeight)
+            {
+                ChildDiag($"resolution: applied {wantWidth}x{wantHeight} after {(i + 1) * 100}ms");
+                return;
+            }
+        }
+
+        if (seq != _resolutionVerifySeq)
+        {
+            return;
+        }
+
+        _video?.RefreshStreamSize();
+        ChildDiag($"resolution: NOT applied want={wantWidth}x{wantHeight} actual={_video?.StreamWidth}x{_video?.StreamHeight} after 5s");
+        ControlStatusText.Text = "主机没有切到该分辨率（显示器不支持或主机拒绝），可重试或改回原分辨率";
     }
 
     private async System.Threading.Tasks.Task RestartStreamAsync()

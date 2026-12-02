@@ -4,7 +4,7 @@
 > 当前状态、代码在哪、为什么这么写、别再踩的坑、接下来做什么。
 > 逐日的过程记录见 [PROGRESS.md](PROGRESS.md) 与 `git log`；构建/使用入门见 [README.md](README.md)。
 
-**当前版本：`1.1.57`**（`VERSION` 文件是唯一来源）
+**当前版本：`1.1.58`**（`VERSION` 文件是唯一来源）
 
 ---
 
@@ -261,6 +261,7 @@ HTTP 侧 `/displays`、`/display-scale-options`、`POST /display-scale`、`/api/
 
 | 版本 | 内容 |
 |---|---|
+| 1.1.58 | 分辨率“改了不生效”：设置页下拉索引错位 + 动态切换后验证首帧 |
 | 1.1.57 | 单实例：重复启动激活已有窗口（互斥量 + 命名管道） |
 | 1.1.56 | 配对状态检测：已配对主机不再被要求重新配对（证书验真取代明文 PairStatus） |
 | 1.1.55 | 应用卡片定稿：封面 ImageBrush（圆角正确）+ 铺满、列距 12 / 行距 ×1.2、标题区 30、单行卡片 60% 高 |
@@ -308,6 +309,22 @@ SettingsHost(Grid)
    指针位置不再属于它 → **只能滚一次**。必须挂在不移动的 `SettingsViewport`。
 2. `SettingsViewport` 是 `Grid` 且无 `Background` → **不参与命中测试**，滚轮收不到。
    必须 `Background="Transparent"`。
+
+### 1.1.58 —— 分辨率有时“改了不生效”
+
+- **现象**：设置页改分辨率，有时看起来没生效；无稳定复现路径。
+- **根因（两个叠加）**：
+  1. `InitSettingsControls` 把 `StreamSettings.Resolutions` 的数组索引直接当 `ResolutionBox.SelectedIndex`，
+     但下拉第 0 项是「本机分辨率」→ 显示始终错位一格（保存 1920×1080 显示 1600×900）；
+     不在列表里的分辨率（如 2560×1600）直接显示成默认 1920×1080。
+  2. 动态切换只看 `LiSendDynamicResolution` 返回值：返回 0 只代表包发出去了，
+     主机没真的切（显示器不支持 / 主机拒绝 / 切换较慢）时，客户端没有任何反馈。
+- **修法**：
+  - 下拉索引改为 `数组索引 + 1`；自定义/本机分辨率按 Tag 查找；不在列表里的真实值临时补一项并选中。
+  - 动态切换后最多等 5 秒看新尺寸首帧（`StreamWidth/Height` 变成目标才算生效）；
+    超时记 `resolution: NOT applied` 并在控制面板提示“主机没有切到该分辨率”。
+  - 日志补全：`resolution: apply want=… actual=… changed=…`、`applied … after Nms`。
+- **验证**：settings.json 里 `2560×1600`（不在常用列表）→ 设置页正确显示 `2560 × 1600`（修复前显示 1920×1080）。
 
 ### 1.1.57 —— 单实例（重复启动激活已有窗口）
 
