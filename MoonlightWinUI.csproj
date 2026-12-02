@@ -55,12 +55,14 @@
     <EmbeddedResource Remove="dist\**" />
   </ItemGroup>
 
-  <!-- 根目录的 shot-*.png 是开发期截图（34MB），别当资源打进输出/安装包 -->
+  <!-- docs/ 是开发文档与截图（34MB），绝不能当资源打进输出/安装包 -->
   <ItemGroup>
-    <Content Remove="shot-*.png" />
-    <None Remove="shot-*.png" />
-    <PRIResource Remove="shot-*.png" />
-    <EmbeddedResource Remove="shot-*.png" />
+    <Content Remove="docs/**" />
+    <None Remove="docs/**" />
+    <PRIResource Remove="docs/**" />
+    <EmbeddedResource Remove="docs/**" />
+    <Page Remove="docs/**" />
+    <Compile Remove="docs/**" />
   </ItemGroup>
 
   <!-- 窗口/任务栏图标：原版 moonlight.ico，复制到输出目录供 AppWindow.SetIcon 使用 -->

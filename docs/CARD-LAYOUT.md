@@ -1,8 +1,8 @@
 # 应用卡片布局问题（完整描述）
 
 > 用途：给外部模型/接手者分析用。含目标、症状时间线、先后尝试、当前实现、验证数据、未确认点。
-> 代码位置：`MainWindow.xaml`（模板与 `AppScroll`）、`MainWindow.xaml.cs::UpdateAppCardSize`、
-> `HorizontalGridPanel.cs`、`HostApi.cs::AppEntry`。
+> 代码位置：`src/Windows/MainWindow.xaml`（模板与 `AppScroll`）、`src/Windows/MainWindow.xaml.cs::UpdateAppCardSize`、
+> `src/Ui/HorizontalGridPanel.cs`、`src/Net/HostApi.cs::AppEntry`。
 
 ## 1. 目标
 

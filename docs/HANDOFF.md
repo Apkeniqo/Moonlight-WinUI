@@ -72,6 +72,11 @@ build.bat            :: 4) WinUI 主程序（内部用 -restore + VS 的 MSBuild
 
 ### C#（UI 与胶水层）
 
+源码在 `src/` 下按职责分目录（命名空间仍是 `MoonlightWinUI`，所以搬文件不影响 XAML 的 `local:` 引用）：
+`Windows/` 窗口与页面、`Net/` 主机 HTTP / 配对 / TLS / WOL、`Streaming/` 串流封装与设置、
+`Ui/` 卡片与布局面板、`Interop/` Win32 输入与子类化；入口 `App.xaml(.cs)` 留在项目根。
+下表只写文件名，实际路径在对应子目录。
+
 | 文件 | 职责 |
 |---|---|
 | `App.xaml/.cs` | 应用入口、全局异常兜底 |
