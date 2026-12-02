@@ -1159,10 +1159,46 @@ public sealed partial class MainWindow : Window
 
         _settingsReady = false;
 
+        // 下拉框第 0 项是「本机分辨率」，常用分辨率从索引 1 开始 → 数组索引要 +1，
+        // 直接拿数组索引当 SelectedIndex 会错位一格（保存 1920x1080 却显示 1600x900）。
         var resolutionIndex = Array.FindIndex(
             StreamSettings.Resolutions,
             r => r.Width == _settings.Width && r.Height == _settings.Height);
-        ResolutionBox.SelectedIndex = resolutionIndex >= 0 ? resolutionIndex : 2;   // 默认 1920×1080
+        if (resolutionIndex >= 0)
+        {
+            ResolutionBox.SelectedIndex = resolutionIndex + 1;
+        }
+        else
+        {
+            // 自定义分辨率 / 本机分辨率（已解析成实际像素）：按 Tag 在已有项里找
+            var matchIndex = -1;
+            for (var i = 0; i < ResolutionBox.Items.Count; i++)
+            {
+                if (ResolutionBox.Items[i] is ComboBoxItem candidate &&
+                    candidate.Tag is ValueTuple<int, int> tag &&
+                    tag.Item1 == _settings.Width && tag.Item2 == _settings.Height)
+                {
+                    matchIndex = i;
+                    break;
+                }
+            }
+
+            ResolutionBox.SelectedIndex = matchIndex >= 0 ? matchIndex : 3;   // 默认 1920×1080
+        }
+
+        // 当前值既不在常用分辨率、也不在自定义列表里（如 2560×1600 这类本机分辨率）：
+        // 临时补一项并选中，保证下拉显示 = settings.json 里的真实值，不误导成默认值。
+        if (ResolutionBox.SelectedItem is ComboBoxItem selectedItem &&
+            selectedItem.Tag is ValueTuple<int, int> selectedTag &&
+            (selectedTag.Item1 != _settings.Width || selectedTag.Item2 != _settings.Height))
+        {
+            ResolutionBox.Items.Add(new ComboBoxItem
+            {
+                Content = $"{_settings.Width} × {_settings.Height}",
+                Tag = (_settings.Width, _settings.Height),
+            });
+            ResolutionBox.SelectedIndex = ResolutionBox.Items.Count - 1;
+        }
 
         var fpsIndex = Array.IndexOf(StreamSettings.RefreshRates, _settings.Fps);
         FpsBox.SelectedIndex = fpsIndex >= 0 ? fpsIndex : 1;                        // 默认 60
