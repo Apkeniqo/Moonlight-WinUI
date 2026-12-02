@@ -1231,6 +1231,8 @@ public sealed partial class MainWindow : Window
         // 优先放应用自己的数据目录（系统临时目录在部分环境会被拦截），失败再退回 Temp。
         var candidates = new System.Collections.Generic.List<string>
         {
+            // exe 同目录（便携/开发版可写；这可能是应用唯一确定能写的目录）
+            System.IO.Path.Combine(AppContext.BaseDirectory, "update"),
             System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MoonlightForPC", "update"),
             System.IO.Path.Combine(System.IO.Path.GetTempPath(), "MoonlightForPC-update"),
         };
@@ -1247,6 +1249,14 @@ public sealed partial class MainWindow : Window
             catch (Exception ex)
             {
                 LogDiag($"update: prepare dir failed {baseDir}: {ex.Message}");
+                // %LOCALAPPDATA% 的日志可能写不进去，同时往 exe 目录记一份（实测那里可写）
+                try
+                {
+                    System.IO.File.AppendAllText(
+                        System.IO.Path.Combine(AppContext.BaseDirectory, "update.log"),
+                        $"{DateTime.Now:HH:mm:ss.fff} prepare dir failed {baseDir}: {ex.GetType().Name} {ex.Message}{Environment.NewLine}");
+                }
+                catch { }
                 dir = null;
             }
         }
@@ -1268,11 +1278,11 @@ public sealed partial class MainWindow : Window
             resp.EnsureSuccessStatusCode();
             var total = resp.Content.Headers.ContentLength ?? 0;
 
+            long read = 0;
             await using (var src = await resp.Content.ReadAsStreamAsync())
             await using (var dst = System.IO.File.Create(file))
             {
                 var buf = new byte[81920];
-                long read = 0;
                 int n;
                 while ((n = await src.ReadAsync(buf)) > 0)
                 {
@@ -1282,6 +1292,17 @@ public sealed partial class MainWindow : Window
                         ? $"正在下载 {read * 100.0 / total:F0}%（{read / 1048576.0:F1} / {total / 1048576.0:F1} MB）"
                         : $"正在下载 {read / 1048576.0:F1} MB";
                 }
+            }
+
+            // 校验完整性：网络/代理中断时流会提前 EOF，不检查就会把半截安装包当成功
+            if (total > 0 && read != total)
+            {
+                try { System.IO.File.Delete(file); } catch { }
+                AboutUpdateStatus.Text = string.Empty;
+                LogDiag($"update: incomplete {read}/{total} bytes");
+                await ShowInfoDialogAsync("下载不完整",
+                    $"只收到 {read / 1048576.0:F1} MB / {total / 1048576.0:F1} MB，可能网络中断或被代理截断。请重试，或到 GitHub 页面手动下载。");
+                return;
             }
 
             AboutUpdateStatus.Text = "下载完成";
