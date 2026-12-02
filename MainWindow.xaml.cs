@@ -2574,9 +2574,10 @@ public sealed partial class MainWindow : Window
 
         // 行高 = 卡片(封面 + 标题区 46)，行距 = 列距×1.5。
         // 两行刚好填满可用高度：rows*(h + 46) + (rows-1)*rowGap = available，反推 h。
+        // 上限压到 240：大窗口/高 DPI 下按比例算会把卡片撑得过大（第二行被挤出可视区）。
         var height = Math.Clamp(
             (available - (rows - 1) * rowGap) / rows - AppEntry.CardCaptionHeight,
-            90, 330);
+            90, 240);
         if (rows == 1)
         {
             height *= 0.8;   // 单行时卡片缩到 80%
