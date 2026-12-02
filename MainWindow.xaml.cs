@@ -2572,12 +2572,11 @@ public sealed partial class MainWindow : Window
         }
         var rowGap = (rows == 1 ? 32 : 20) * 1.5;
 
-        // 面板行高 = 卡片实测高度 = 封面 + 标题区(46)，行距 = 列距×1.5。
-        // 两行总高 = rows*(h+46) + (rows-1)*rowGap ≤ 列表可视高度，这里反推封面高度 h。
-        // 注意不能除 1.05：HorizontalGridPanel 取的是子元素实测高度，没有放大系数。
+        // 行高 = 卡片(封面 + 标题区 46)，行距 = 列距×1.5。
+        // 两行刚好填满可用高度：rows*(h + 46) + (rows-1)*rowGap = available，反推 h。
         var height = Math.Clamp(
-            (available * 0.98 - (rows - 1) * rowGap) / rows - AppEntry.CardCaptionHeight,
-            110, 340);
+            (available - (rows - 1) * rowGap) / rows - AppEntry.CardCaptionHeight,
+            90, 330);
         if (rows == 1)
         {
             height *= 0.8;   // 单行时卡片缩到 80%
