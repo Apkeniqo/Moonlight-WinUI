@@ -1502,7 +1502,7 @@ public sealed partial class MainWindow : Window
 
         AboutVersionText.Text = $"本体版本 v{AppVersion.Current}";
 
-        BitrateBox.Value = Math.Clamp(_settings.BitrateKbps / 1000.0, 5, 100);
+        BitrateBox.Value = Math.Clamp(_settings.BitrateKbps / 1000.0, 5, 1000);
         MouseSensitivitySlider.Value = Math.Clamp(_settings.MouseSensitivity, 0.3, 2.0);
         MouseSensitivityText.Text = $"{_settings.MouseSensitivity:F2}×";
         CodecBox.SelectedIndex = Math.Clamp(_settings.Codec, 0, 4);

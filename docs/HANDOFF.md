@@ -309,7 +309,53 @@ SettingsHost(Grid)
 2. `SettingsViewport` 是 `Grid` 且无 `Background` → **不参与命中测试**，滚轮收不到。
    必须 `Background="Transparent"`。
 
+### 1.1.64 —— PyroWave GPU 零拷贝跑通 + 码率上限 1Gbps
+
+**完成**：
+- **PyroWave GPU 零拷贝跑通（三平面方案）**：Y / Cb / Cr 各一张 `R8_UNORM` 共享纹理
+  （Y 全尺寸、Cb/Cr 半尺寸），Vulkan 分别导入为单平面 `VK_FORMAT_R8_UNORM` 图像，
+  PyroWave `planes[0..2]` 各指向一张 → 解码结果直接落显存，D3D11 侧三个 SRV 直接采样上屏，
+  不再经过 CPU 回读与 NV12 跨 API 拷贝
+- 新增 PyroWave 专用 pixel shader（`kShaderPyro`：`texY`/`texU`/`texV` 三张 R8 采样 + BT.601 转换）
+- 修复**第二次串流绿屏**：`ML_PyroDestroyPlanes()` 释放三平面纹理句柄，
+  `ML_PyroDestroyShared()` 释放全部 SRV 并复位 `pyroSrv3Ready`（此前旧 SRV 指向已销毁纹理）
+- 码率上限 200 Mbps → **1000 Mbps**（`MainWindow.xaml` NumberBox、`MainWindow.xaml.cs` 加载 clamp、
+  `StreamSettings.Validate` 三处同步）
+
+**排查过程留下的坑（重要，勿重犯）**：
+1. 整张 NV12 跨 API 导入在 NVIDIA 上平面布局不一致（FFmpeg PR #24316：*two plane texture cannot be
+   be imported whole*）→ 必须拆单平面
+2. `VK_IMAGE_USAGE_STORAGE_BIT` + NV12/NV12 平面视图会被驱动拒（`Format ... not supported for usage flags`）
+   → 一律用 `SAMPLED_BIT`
+3. `pyrowave_sync_object_create` 在 `external_handle=0` 时必须给
+   `VK_SEMAPHORE_IMPORT_TEMPORARY_BIT`，否则 `INVALID_ARGUMENT`
+4. **D3D11 不允许往 NV12 的 subresource 1 拷**（`CopySubresourceRegion` 静默无效 → 全绿）
+5. `VkComponentSwizzle` 没有 `G`，一张 R8G8 无法分离 Cb/Cr（两者互相覆盖，UV 恒为 R=G）→ 必须三张
+6. 双 GPU 机器必须用 LUID 选与上屏 D3D11 相同的物理设备（`ML_GetAdapterLuid`）
+7. 资源重建必须清 SRV 标志，否则第二次串流采到悬空纹理 → 绿屏
+
+**已知限制**：
+- PyroWave 帧内编码在 250 Mbps 下明显偏糊（帧内编码无时间冗余，1080p90 每帧仅 ~350KB），
+  提高码率到 800–900 Mbps 后可用；千兆链路建议 ≤900 Mbps 防峰值丢包
+- GPU 路径仍需 `ML_PYROWAVE_GPU=1` 环境变量开启（默认走 CPU readback，更稳）
+
 ### 1.1.63 —— PyroWave 串流接入（实验性帧内编码）
+
+**GPU 零拷贝进展（方案 B，最小验证已跑通）**：
+- 根因链：整张 NV12 跨 API 导入在 NVIDIA 上平面布局不一致（搜到 FFmpeg PR #24316 明确说
+  "a two plane texture cannot be imported whole"）→ 改成两张单平面共享纹理（R8 的 Y + R8G8 的 UV）
+- 已打通：`image_create` → 平面视图（usage 必须 SAMPLED，STORAGE 会被驱动拒）→
+  timeline semaphore 创建（`external_handle=0` 时必须给 `VK_SEMAPHORE_IMPORT_TEMPORARY_BIT`）→
+  PyroWave `decode_gpu_buffer` 写显存 → 上屏
+- 上屏关键坑：**D3D11 不允许往 NV12 的 subresource 1 拷**（`CopySubresourceRegion` 静默无效，
+  表现全绿）→ 改为把两张平面纹理各自建 SRV（R8 / R8G8）直接给上屏着色器采样
+- 已修：色度 **U/V 顺序**（PyroWave 写 `(V,U)`，NV12 是 `(U,V)`）—— 着色器加 `swapUV` 常量缓冲，
+  `ML_SetPyrowaveMode(2)`（GPU 双平面）时置 1
+- **剩余问题**：PyroWave 的 `planes[1]`/`planes[2]` 传的是**同一个 R8G8 视图**，Cb/Cr 互相覆盖
+  （诊断：UV 中心像素恒为 R=G，如 `(149,149)`）→ 画面仍偏色。
+  下一步必须拆成**两张独立 R8 纹理**（Cb、Cr 各一张），着色器改成 `texY`/`texU`/`texV` 三张采样
+  （`VkComponentSwizzle` 只有 IDENTITY/R/ZERO/ONE/B/A，**没有 G**，单张 R8G8 无法分离 Cb/Cr）
+- 开关：`ML_PYROWAVE_GPU=1` 环境变量启用 GPU 路径（默认 CPU readback，可靠）
 
 **已完成**：
 - 设置页「编码」新增 PyroWave（Codec=4）；`MS_SetVideoCodec` 0–4；`offered |= VIDEO_FORMAT_PYROWAVE` + `CAPABILITY_PYROWAVE`

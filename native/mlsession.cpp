@@ -155,6 +155,18 @@ static uint64_t g_pyroSyncValue = 0;
 static bool g_pyroGpu = false;
 
 extern "C" __declspec(dllexport) void* ML_PyroCreateShared(int width, int height);
+extern "C" __declspec(dllexport) void* ML_PyroCreateSharedY(int width, int height);
+extern "C" __declspec(dllexport) void* ML_PyroCreateSharedUV(int width, int height);
+extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCb(int width, int height);
+extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCr(int width, int height);
+extern "C" __declspec(dllexport) int ML_PyroPresentShared2(void);
+extern "C" __declspec(dllexport) int ML_PyroPresentShared3(void);
+extern "C" __declspec(dllexport) void ML_PyroDestroyPlanes(void);
+
+static bool SetupPyroGpuTwoPlane(int width, int height);
+static pyrowave_image g_pyroImageUV2;
+static pyrowave_image g_pyroImageCr;
+static bool g_pyroTwoPlane = false;
 extern "C" __declspec(dllexport) void ML_PyroDestroyShared(void);
 extern "C" __declspec(dllexport) int ML_PyroPresentShared(void);
 
@@ -210,7 +222,12 @@ static int DrSetupPyrowave(int width, int height, int redrawRate)
     {
         const char* gpuEnv = getenv("ML_PYROWAVE_GPU");
         const bool wantGpu = gpuEnv != nullptr && gpuEnv[0] == '1';
-        if (wantGpu)
+        if (wantGpu && SetupPyroGpuTwoPlane(width, height))
+        {
+            g_pyroGpu = true;
+            SLog("PyroWave：GPU 双平面解码路径就绪（%dx%d）", width, height);
+        }
+        else if (wantGpu)
         {
         void* sharedHandle = ML_PyroCreateShared(width, height);
         if (sharedHandle)
@@ -401,7 +418,14 @@ static int DrSubmitPyrowave(PDECODE_UNIT du)
             pyrowave_sync_object_cpu_wait(g_pyroSync, g_pyroSyncValue, UINT64_MAX);
             const double gpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             ML_ReportDecodeMs(gpuMs);
-            ML_PyroPresentShared();
+            if (g_pyroTwoPlane)
+            {
+                ML_PyroPresentShared3();   // 三平面路径（Y / Cb / Cr 各一张）
+            }
+            else
+            {
+                ML_PyroPresentShared();    // 整张 NV12 路径
+            }
             if (g_pyroFrames++ == 0)
             {
                 SLog("PyroWave：首帧 GPU 解码成功 %dx%d", g_pyroWidth, g_pyroHeight);
@@ -458,6 +482,90 @@ extern "C" __declspec(dllexport) void MS_SetPyrowaveTargetSize(int width, int he
     SLog("PyroWave：目标尺寸 %dx%d（待重建）", width, height);
 }
 
+// 方案 B 最小验证：两张单平面共享纹理（R8 = Y、R8G8 = UV）分别导入 Vulkan，
+// 让 PyroWave 直接解码到这两个视图（planes[1]==planes[2] 复用 UV）。
+static bool SetupPyroGpuTwoPlane(int width, int height)
+{
+    void* handleY = ML_PyroCreateSharedY(width, height);
+    void* handleCb = ML_PyroCreateSharedCb(width, height);
+    void* handleCr = ML_PyroCreateSharedCr(width, height);
+    if (!handleY || !handleCb || !handleCr)
+    {
+        SLog("PyroWave：三平面共享纹理创建失败");
+        return false;
+    }
+
+    const uint32_t chromaW = (uint32_t)((width + 1) / 2);
+    const uint32_t chromaH = (uint32_t)((height + 1) / 2);
+
+    pyrowave_image* targets[3] = { &g_pyroImage, &g_pyroImageUV2, &g_pyroImageCr };
+    void* handles[3] = { handleY, handleCb, handleCr };
+
+    for (int i = 0; i < 3; i++)
+    {
+        VkExternalMemoryImageCreateInfo externalInfo = {};
+        externalInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+        externalInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+
+        VkImageCreateInfo imageCreate = {};
+        imageCreate.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        imageCreate.pNext = &externalInfo;
+        imageCreate.imageType = VK_IMAGE_TYPE_2D;
+        imageCreate.format = VK_FORMAT_R8_UNORM;
+        imageCreate.extent.width = (i == 0) ? (uint32_t)width : chromaW;
+        imageCreate.extent.height = (i == 0) ? (uint32_t)height : chromaH;
+        imageCreate.extent.depth = 1;
+        imageCreate.mipLevels = 1;
+        imageCreate.arrayLayers = 1;
+        imageCreate.samples = VK_SAMPLE_COUNT_1_BIT;
+        imageCreate.tiling = VK_IMAGE_TILING_OPTIMAL;
+        imageCreate.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        imageCreate.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        imageCreate.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        pyrowave_image_create_info imageInfo = {};
+        imageInfo.device = g_pyroDev;
+        imageInfo.external_handle = (pyrowave_os_handle)handles[i];
+        imageInfo.handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+        imageInfo.image_create_info = &imageCreate;
+
+        const pyrowave_result r = pyrowave_image_create(&imageInfo, targets[i]);
+        SLog("PyroWave: three-plane image_create[%d]=%d", i, (int)r);
+        if (r != PYROWAVE_SUCCESS)
+        {
+            return false;
+        }
+    }
+
+    for (int i = 0; i < 3; i++)
+    {
+        const pyrowave_result r = pyrowave_image_get_image_view(*targets[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                                                                VK_IMAGE_USAGE_SAMPLED_BIT, &g_pyroViews[i]);
+        SLog("PyroWave: three-plane view[%d]=%d", i, (int)r);
+        if (r != PYROWAVE_SUCCESS)
+        {
+            return false;
+        }
+    }
+
+    pyrowave_sync_object_create_info syncInfo = {};
+    syncInfo.device = g_pyroDev;
+    syncInfo.external_handle = (pyrowave_os_handle)0;
+    syncInfo.handle_type = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+    syncInfo.semaphore_type = VK_SEMAPHORE_TYPE_TIMELINE;
+    syncInfo.import_flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+
+    const pyrowave_result syncRes = pyrowave_sync_object_create(&syncInfo, &g_pyroSync);
+    SLog("PyroWave: three-plane sync_object_create=%d", (int)syncRes);
+    if (syncRes != PYROWAVE_SUCCESS)
+    {
+        return false;
+    }
+
+    g_pyroTwoPlane = true;
+    return true;
+}
+
 static void DrCleanupPyrowave()
 {
     ML_SetPyrowaveMode(0);
@@ -478,8 +586,21 @@ static void DrCleanupPyrowave()
         g_pyroImage = nullptr;
     }
     ML_PyroDestroyShared();
+    ML_PyroDestroyPlanes();
     g_pyroGpu = false;
+    g_pyroTwoPlane = false;
     g_pyroSyncValue = 0;
+
+    if (g_pyroImageUV2)
+    {
+        pyrowave_image_destroy(g_pyroImageUV2);
+        g_pyroImageUV2 = nullptr;
+    }
+    if (g_pyroImageCr)
+    {
+        pyrowave_image_destroy(g_pyroImageCr);
+        g_pyroImageCr = nullptr;
+    }
 
     for (int i = 0; i < 3; i++)
     {

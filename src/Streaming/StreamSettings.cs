@@ -165,7 +165,7 @@ public sealed class StreamSettings
             Fps = 60;
         }
 
-        BitrateKbps = Math.Clamp(BitrateKbps, 1000, 200000);
+        BitrateKbps = Math.Clamp(BitrateKbps, 1000, 1000000);
         Codec = Math.Clamp(Codec, 0, 4);
         return this;
     }
