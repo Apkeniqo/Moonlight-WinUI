@@ -1096,7 +1096,18 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     sc.packetSize = 1024;
     sc.streamingRemotely = STREAM_CFG_AUTO;
     sc.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
-    sc.supportedVideoFormats = VIDEO_FORMAT_H264; // 先只开 H264，HEVC 以后再说
+    sc.supportedVideoFormats = VIDEO_FORMAT_H264; // 默认只开 H264，HEVC 以后再说
+
+    // PyroWave 能力探测（ML_PYROWAVE_PROBE=1）：在 ANNOUNCE 里声明 PyroWave 能力，
+    // 用来确认主机（foundation-sunshine）是否广告 x-ss-pyrowave。只探测协商，不接解码器。
+    if (const char* probe = getenv("ML_PYROWAVE_PROBE"); probe != nullptr && probe[0] == '1')
+    {
+        sc.supportedVideoFormats |= VIDEO_FORMAT_PYROWAVE;
+        g_videoCb.capabilities |= CAPABILITY_PYROWAVE;
+        SLog("pyrowave probe: 声明客户端能力 protocol=%u bitstream=%u payload=%u",
+             (unsigned)LI_PYROWAVE_PROTOCOL_VERSION, (unsigned)LI_PYROWAVE_BITSTREAM_VERSION,
+             (unsigned)LI_PYROWAVE_PAYLOAD_VERSION);
+    }
     sc.clientRefreshRateX100 = fps * 100;
     sc.colorSpace = COLORSPACE_REC_709;
     sc.colorRange = COLOR_RANGE_LIMITED;
