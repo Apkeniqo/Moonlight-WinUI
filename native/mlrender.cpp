@@ -2537,6 +2537,13 @@ extern "C" __declspec(dllexport) int ML_PyroPresentShared(void)
 
     g.ctx->CopyResource(staging, g_pyroSharedTex);
 
+    static bool loggedStaging = false;
+    if (!loggedStaging)
+    {
+        loggedStaging = true;
+        Log("PyroWave: staging 读回路径启用（%dx%d）", (int)g.copyW, (int)g.copyH);
+    }
+
     const int w = (int)g.copyW;
     const int h = (int)g.copyH;
     if (w <= 0 || h <= 0)
@@ -2549,6 +2556,7 @@ extern "C" __declspec(dllexport) int ML_PyroPresentShared(void)
     D3D11_MAPPED_SUBRESOURCE ys = {};
     if (FAILED(g.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &ys)))
     {
+        Log("PyroWave: staging Map(plane0) 失败");
         return -1;
     }
     for (int y = 0; y < h; y++)
@@ -2561,6 +2569,7 @@ extern "C" __declspec(dllexport) int ML_PyroPresentShared(void)
     D3D11_MAPPED_SUBRESOURCE uvs = {};
     if (FAILED(g.ctx->Map(staging, 1, D3D11_MAP_READ, 0, &uvs)))
     {
+        Log("PyroWave: staging Map(plane1) 失败");
         return -1;
     }
     for (int y = 0; y < h / 2; y++)

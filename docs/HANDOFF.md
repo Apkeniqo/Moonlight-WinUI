@@ -320,11 +320,11 @@ SettingsHost(Grid)
 - HUD/性能浮层：`PyroWave (GPU/CPU)` 标注（`ML_SetPyrowaveMode`：0 关 / 1 CPU / 2 GPU）
 - 热切换：`MS_SetPyrowaveTargetSize` + DrSubmitPyrowave 按目标尺寸重建解码器（实测 1280x720 → 2560x1600 成功，无需重连）
 
-**待办（GPU 零拷贝）**：
-- 共享纹理路径已实现（D3D11 NV12 `SHARED_NTHANDLE` → `pyrowave_image_create` 导入 → `decode_gpu_buffer` + 时间线信号量 → `ML_PyroPresentShared`）
-- 当前卡在 `pyrowave_image_create` 返回 **-8（FAILED_EXTERNAL_HANDLE）**；`ExtendedNV12SharedTextureSupported=1`（驱动宣称支持）
-- 失败点在 Granite `create_image`（vkCreateImage 失败），待排查：usage 组合（SAMPLED/STORAGE/TRANSFER_DST）、NV12 multi-planar external 限制、或驱动对 D3D11→Vulkan NV12 导入的实际支持
-- 回退方案：Y/U/V 三张 R8 纹理（D3D11 可 UAF、Vulkan 好导入）+ 三平面上屏着色器
+**GPU 零拷贝（实验，`ML_PYROWAVE_GPU=1` 才启用，默认关闭）**：
+- 已打通的链路：D3D11 NV12 `SHARED_NTHANDLE` 纹理 → `pyrowave_image_create` 导入（**usage 只能是 `VK_IMAGE_USAGE_SAMPLED_BIT`**，带 STORAGE 会被驱动判"format not supported"）→ 平面视图（plane0/plane1 的 usage 也必须传 SAMPLED，传 STORAGE 时 plane1 直接 INVALID_ARGUMENT）→ `pyrowave_sync_object_create`（`external_handle=0` 时必须给 `import_flags=VK_SEMAPHORE_IMPORT_TEMPORARY_BIT`）→ `decode_gpu_buffer` + 时间线信号量等待 → `ML_PyroPresentShared` 上屏
+- 双 GPU 机器（本机 RTX 5060 + AMD 610M）必须用 `pyrowave_create_device_by_compat(..., &luid)` 让 Vulkan 和上屏 D3D11 选同一块卡（`ML_GetAdapterLuid`）
+- **未解决**：`ML_PyroPresentShared` 用 `CopySubresourceRegion` 拷 plane0+plane1 后画面颜色错乱、有重影；改用 staging 读回时 **`Map(staging, 1)` 对 NV12 的 UV 平面失败**（视频流起不来）。怀疑 Vulkan 写入的平面 offset/rowPitch 与 D3D11 读的布局不一致（`vkGetImageSubresourceLayout` 诊断代码已加，但日志里没打出来，待确认取 VkDevice 的方式）
+- 下一步建议：先确认 Vulkan 侧 plane1 的 `offset/rowPitch`，与 D3D11 期望（offset=W×H、pitch=W）对比；若布局不兼容，换 **Y/U/V 三张 R8 纹理**（D3D11 可 UAF、Vulkan 好导入）+ 三平面上屏着色器
 
 **构建依赖**：
 - libpyrowave（AlkaidLab fork，`D:\Projects\_pyrowave`）：CMake 构建 `pyrowave-c-api-static`（VS18 generator，`-DPYROWAVE_BUILD_STATIC_C_API=ON`）

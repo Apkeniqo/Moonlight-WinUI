@@ -277,6 +277,34 @@ static int DrSetupPyrowave(int width, int height, int redrawRate)
                 g_pyroGpu = true;
                 g_pyroSyncValue = 0;
                 SLog("PyroWave：GPU 解码路径就绪（共享纹理 %dx%d，零拷贝）", width, height);
+
+                // 诊断：Vulkan 侧平面布局（offset/rowPitch），与 D3D11 NV12 期望布局对比
+                VkInstance vkInst = nullptr;
+                VkPhysicalDevice vkPhys = nullptr;
+                VkDevice vkDev = nullptr;
+                pyrowave_device_get_vk_device_handles(g_pyroDev, &vkInst, &vkPhys, &vkDev);
+                HMODULE vulkanLib = GetModuleHandleA("vulkan-1.dll");
+                if (vulkanLib && vkDev && g_pyroImage)
+                {
+                    auto getDevProc = (PFN_vkGetDeviceProcAddr)GetProcAddress(vulkanLib, "vkGetDeviceProcAddr");
+                    auto getLayout = getDevProc
+                        ? (PFN_vkGetImageSubresourceLayout)getDevProc(vkDev, "vkGetImageSubresourceLayout")
+                        : nullptr;
+                    VkImage vkImg = pyrowave_image_get_handle(g_pyroImage);
+                    if (getLayout && vkImg)
+                    {
+                        for (uint32_t plane = 0; plane < 2; plane++)
+                        {
+                            VkImageSubresource sub = {};
+                            sub.aspectMask = plane == 0 ? VK_IMAGE_ASPECT_PLANE_0_BIT : VK_IMAGE_ASPECT_PLANE_1_BIT;
+                            VkSubresourceLayout layoutInfo = {};
+                            getLayout(vkDev, vkImg, &sub, &layoutInfo);
+                            SLog("PyroWave: Vulkan plane%u offset=%llu rowPitch=%llu size=%llu",
+                                 plane, (unsigned long long)layoutInfo.offset,
+                                 (unsigned long long)layoutInfo.rowPitch, (unsigned long long)layoutInfo.size);
+                        }
+                    }
+                }
             }
             else
             {
