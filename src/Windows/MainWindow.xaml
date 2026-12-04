@@ -279,7 +279,7 @@
 
                     <StackPanel Orientation="Horizontal" Spacing="12">
                         <TextBlock Text="码率" Width="110" VerticalAlignment="Center" />
-                        <NumberBox x:Name="BitrateBox" Width="200" Minimum="1" Maximum="200"
+                        <NumberBox x:Name="BitrateBox" Width="200" Minimum="1" Maximum="1000"
                                    SpinButtonPlacementMode="Compact" ValueChanged="BitrateBox_ValueChanged" />
                         <TextBlock x:Name="BitrateText" VerticalAlignment="Center" Opacity="0.8"
                                    Text="20 Mbps" />
