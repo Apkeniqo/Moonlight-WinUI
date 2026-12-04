@@ -1505,7 +1505,7 @@ public sealed partial class MainWindow : Window
         BitrateBox.Value = Math.Clamp(_settings.BitrateKbps / 1000.0, 5, 100);
         MouseSensitivitySlider.Value = Math.Clamp(_settings.MouseSensitivity, 0.3, 2.0);
         MouseSensitivityText.Text = $"{_settings.MouseSensitivity:F2}×";
-        CodecBox.SelectedIndex = Math.Clamp(_settings.Codec, 0, 3);
+        CodecBox.SelectedIndex = Math.Clamp(_settings.Codec, 0, 4);
         WindowModeBox.SelectedIndex = _settings.FullScreen ? 1 : 0;
         SwapMouseSwitch.IsOn = _settings.SwapMouseButtons;
         ReverseScrollSwitch.IsOn = _settings.ReverseScroll;
@@ -1611,6 +1611,7 @@ public sealed partial class MainWindow : Window
             1 => "H.264",
             2 => "HEVC",
             3 => "AV1（软件解码）",
+            4 => "PyroWave（实验）",
             _ => "自动",
         };
         PersistSettings("编码：" + name);

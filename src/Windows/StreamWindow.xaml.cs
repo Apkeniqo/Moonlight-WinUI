@@ -904,6 +904,26 @@ public sealed partial class StreamWindow : Window
             _settings.Height = wantHeight;
             _settings.Save();
 
+            // PyroWave 帧不带宽高：先按目标尺寸重建解码器，再走控制流热切换（比重连快）
+            if (_video is not null && _video.GetVideoInfo().Codec == 4)
+            {
+                var pyroRc = _video.RequestResolution(wantWidth, wantHeight);
+                if (pyroRc == 0)
+                {
+                    _video.SetPyrowaveTargetSize(wantWidth, wantHeight);
+                    UpdateTitle();
+                    _video.SetVideoAspect(wantWidth, wantHeight);
+                    ChildDiag($"resolution: pyrowave control-stream ok {wantWidth}x{wantHeight}");
+                    _ = VerifyResolutionAppliedAsync(wantWidth, wantHeight);
+                }
+                else
+                {
+                    ChildDiag($"resolution: pyrowave control-stream rc={pyroRc}, fallback restart");
+                    _ = RestartStreamAsync();
+                }
+                return;
+            }
+
             // 优先走 Sunshine 控制流协议（0x5507）：主机支持时即时生效、不重连
             var resRc = _video is null ? -1 : _video.RequestResolution(wantWidth, wantHeight);
             if (resRc == 0)
@@ -968,6 +988,8 @@ public sealed partial class StreamWindow : Window
         ControlStatusText.Text = "主机没有切到该分辨率（显示器不支持或主机拒绝），可重试或改回原分辨率";
     }
 
+    private bool _restarting;
+
     private async System.Threading.Tasks.Task RestartStreamAsync()
     {
         if (_demo || _video is null)
@@ -975,6 +997,25 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
+        if (_restarting)
+        {
+            ChildDiag("restart: 已在重连中，忽略重复请求");
+            return;
+        }
+
+        _restarting = true;
+        try
+        {
+            await RestartStreamCoreAsync();
+        }
+        finally
+        {
+            _restarting = false;
+        }
+    }
+
+    private async System.Threading.Tasks.Task RestartStreamCoreAsync()
+    {
         ShowStatus("正在按新参数重连…");
         _video.StopStream();
         await System.Threading.Tasks.Task.Delay(400);
@@ -2113,9 +2154,11 @@ public sealed partial class StreamWindow : Window
         PerfFps.Text = $"{p.Fps:F0} fps";
 
         var decoder = _video.DecoderInfo;
+        var (_, perfHw) = _video.GetVideoInfo();
+        var perfAccel = perfHw ? "GPU" : "CPU";
         PerfCodec.Text = p.EncodeMs > 0
-            ? $"{decoder} · 编解码 {p.EncodeMs:F1} / {p.DecodeMs:F1} ms"
-            : $"{decoder} · 编解码 — / {p.DecodeMs:F1} ms";
+            ? $"{decoder} ({perfAccel}) · 编解码 {p.EncodeMs:F1} / {p.DecodeMs:F1} ms"
+            : $"{decoder} ({perfAccel}) · 编解码 — / {p.DecodeMs:F1} ms";
 
         PerfRtt.Text = $"网络 {p.RttMs:F1} ms";
         PerfLoss.Text = $"丢包 {p.LossPercent:F1}%";
@@ -2188,8 +2231,8 @@ public sealed partial class StreamWindow : Window
             if ((_settings.OverlayItems & 2) != 0)
             {
                 var (vc, hw) = _video.GetVideoInfo();
-                hudParts.Add(vc switch { 1 => "H264", 2 => "HEVC", 3 => "AV1", _ => _settings.Codec == 2 ? "HEVC" : _settings.Codec == 1 ? "H264" : "AV1" });
-                if (!hw) { hudParts[hudParts.Count - 1] = "CPU"; }
+                var codecName = vc switch { 1 => "H264", 2 => "HEVC", 3 => "AV1", 4 => "PyroWave", _ => _settings.Codec == 2 ? "HEVC" : _settings.Codec == 1 ? "H264" : "AV1" };
+                hudParts.Add($"{codecName} ({(hw ? "GPU" : "CPU")})");
             }
             if ((_settings.OverlayItems & 4) != 0) { hudParts.Add($"编码/解码：{p.EncodeMs:F1} ms/{p.DecodeMs:F1} ms"); }
             if ((_settings.OverlayItems & 8) != 0) { hudParts.Add($"网络：{p.RttMs:F1} ms"); }

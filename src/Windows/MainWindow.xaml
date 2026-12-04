@@ -303,6 +303,7 @@
                             <ComboBoxItem Content="H.264 (AVC)" />
                             <ComboBoxItem Content="HEVC (H.265)" />
                             <ComboBoxItem Content="AV1（软件解码）" />
+                            <ComboBoxItem Content="PyroWave（实验，需主机支持）" />
                         </ComboBox>
                     </StackPanel>
 

@@ -160,8 +160,14 @@ public sealed class VideoSurface : IDisposable
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern int MS_RequestResolution(int width, int height);
 
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void MS_SetPyrowaveTargetSize(int width, int height);
+
     /// <summary>走控制流请主机改分辨率（0 = 成功）。</summary>
     public int RequestResolution(int width, int height) => MS_RequestResolution(width, height);
+
+    /// <summary>PyroWave 热切换：配合 RequestResolution，让 native 按目标尺寸重建解码器。</summary>
+    public void SetPyrowaveTargetSize(int width, int height) => MS_SetPyrowaveTargetSize(width, height);
 
     public void SetGearEnabled(bool enabled) => ML_SetGearEnabled(enabled ? 1 : 0);
 

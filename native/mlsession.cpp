@@ -35,6 +35,7 @@
 #include <openssl/ssl.h>
 
 #include "Limelight.h"
+#include "pyrowave.h"
 
 #include <atomic>
 #include <cctype>
@@ -124,6 +125,374 @@ double PerfNowSeconds()
 }
 
 CONNECTION_LISTENER_CALLBACKS g_connCb;
+void SLog(const char* fmt, ...);   // 定义在后面（261 行），这里前向声明给 PyroWave 用
+
+extern "C" __declspec(dllexport) int ML_PushYuvFrame(const void* y, const void* u, const void* v,
+                                                      int yStride, int uStride, int vStride,
+                                                      int width, int height);
+extern "C" __declspec(dllexport) void ML_ReportDecodeMs(double ms);
+extern "C" __declspec(dllexport) void ML_SetPyrowaveMode(int active);
+extern "C" __declspec(dllexport) void ML_GetAdapterLuid(unsigned char* out8);
+
+// ---------------- PyroWave（实验性帧内编码，CPU readback 解码） ----------------
+// 协议/帧重组由 moonlight-common-c 完成，这里只把 PYRF 的 codec payload 交给 libpyrowave 解码。
+// 输出 YUV420P 到内存平面；上屏另接（先验证解码链路）。
+static pyrowave_device g_pyroDev = nullptr;
+static pyrowave_decoder g_pyroDec = nullptr;
+static int g_pyroWidth = 0;
+static int g_pyroHeight = 0;
+static long long g_pyroFrames = 0;
+static uint8_t* g_pyroPlane[3] = {};
+static size_t g_pyroStride[3] = {};
+static std::atomic<int> g_pyroTargetW{0};   // 控制流切换分辨率的目标尺寸：非 0 时按它重建解码器
+static std::atomic<int> g_pyroTargetH{0};
+
+// GPU 互操作（零拷贝）：D3D11 共享 NV12 纹理 <-> Vulkan 导入
+static pyrowave_image g_pyroImage = nullptr;
+static pyrowave_image_view g_pyroViews[3] = {};
+static pyrowave_sync_object g_pyroSync = nullptr;
+static uint64_t g_pyroSyncValue = 0;
+static bool g_pyroGpu = false;
+
+extern "C" __declspec(dllexport) void* ML_PyroCreateShared(int width, int height);
+extern "C" __declspec(dllexport) void ML_PyroDestroyShared(void);
+extern "C" __declspec(dllexport) int ML_PyroPresentShared(void);
+
+static void DrCleanupPyrowave();   // 定义在后面（DrSubmitPyrowave 重建时会用到）
+
+static int DrSetupPyrowave(int width, int height, int redrawRate)
+{
+    SLog("PyroWave：协商尺寸 %dx%d @%d", width, height, redrawRate);
+
+    g_pyroWidth = width;
+    g_pyroHeight = height;
+    g_pyroFrames = 0;
+
+    // 双 GPU 机器上必须让 Vulkan 和上屏 D3D11 是同一块显卡，否则共享纹理导入会失败。
+    unsigned char luidBytes[8] = {};
+    ML_GetAdapterLuid(luidBytes);
+    pyrowave_luid luid = {};
+    memcpy(luid.luid, luidBytes, sizeof(luid.luid));
+    pyrowave_result devRes = pyrowave_create_device_by_compat(
+        0, 0, nullptr, nullptr, &luid, VK_QUEUE_GLOBAL_PRIORITY_MEDIUM, &g_pyroDev);
+    if (devRes != PYROWAVE_SUCCESS || !g_pyroDev)
+    {
+        SLog("PyroWave：按 LUID 创建设备失败（%d），回退默认设备", (int)devRes);
+        g_pyroDev = nullptr;
+        devRes = pyrowave_create_default_device(&g_pyroDev);
+    }
+    if (devRes != PYROWAVE_SUCCESS || !g_pyroDev)
+    {
+        SLog("PyroWave：创建 Vulkan 设备失败");
+        g_pyroDev = nullptr;
+        return -1;
+    }
+
+    pyrowave_decoder_create_info info = {};
+    info.width = (uint32_t)width;
+    info.height = (uint32_t)height;
+    info.chroma = PYROWAVE_CHROMA_SUBSAMPLING_420;
+    info.device = g_pyroDev;
+    info.fragment_path = pyrowave_decoder_device_prefers_fragment_path(g_pyroDev);
+
+    if (pyrowave_decoder_create(&info, &g_pyroDec) != PYROWAVE_SUCCESS)
+    {
+        SLog("PyroWave：创建解码器失败");
+        pyrowave_device_destroy(g_pyroDev);
+        g_pyroDev = nullptr;
+        return -1;
+    }
+
+    // 先试 GPU 零拷贝路径：D3D11 共享 NV12 纹理 → Vulkan 导入 → 解码到显存。
+    // 任何一步失败都回退 CPU readback（不影响出画面）。
+    // 实验开关：ML_PYROWAVE_GPU=1 才启用（跨 API 上屏同步尚未调通，默认 CPU）。
+    g_pyroGpu = false;
+    {
+        const char* gpuEnv = getenv("ML_PYROWAVE_GPU");
+        const bool wantGpu = gpuEnv != nullptr && gpuEnv[0] == '1';
+        if (wantGpu)
+        {
+        void* sharedHandle = ML_PyroCreateShared(width, height);
+        if (sharedHandle)
+        {
+            VkExternalMemoryImageCreateInfo externalInfo = {};
+            externalInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+            externalInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+
+            VkImageCreateInfo imageCreate = {};
+            imageCreate.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            imageCreate.pNext = &externalInfo;
+            imageCreate.imageType = VK_IMAGE_TYPE_2D;
+            imageCreate.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+            imageCreate.extent.width = (uint32_t)width;
+            imageCreate.extent.height = (uint32_t)height;
+            imageCreate.extent.depth = 1;
+            imageCreate.mipLevels = 1;
+            imageCreate.arrayLayers = 1;
+            imageCreate.samples = VK_SAMPLE_COUNT_1_BIT;
+            imageCreate.tiling = VK_IMAGE_TILING_OPTIMAL;
+            imageCreate.usage = VK_IMAGE_USAGE_SAMPLED_BIT;   // NV12 只支持 SAMPLED（STORAGE 组合驱动会拒）
+            imageCreate.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            imageCreate.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            imageCreate.flags = 0;
+
+            pyrowave_image_create_info imageInfo = {};
+            imageInfo.device = g_pyroDev;
+            imageInfo.external_handle = (pyrowave_os_handle)sharedHandle;
+            imageInfo.handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+            imageInfo.image_create_info = &imageCreate;
+
+            const pyrowave_result imageResult = pyrowave_image_create(&imageInfo, &g_pyroImage);
+            bool gpuOk = imageResult == PYROWAVE_SUCCESS;
+            SLog("PyroWave: image_create result=%d", (int)imageResult);
+            if (gpuOk)
+            {
+                gpuOk = pyrowave_image_get_image_view(g_pyroImage, VK_IMAGE_ASPECT_PLANE_0_BIT,
+                                                      VK_IMAGE_USAGE_SAMPLED_BIT, &g_pyroViews[0]) == PYROWAVE_SUCCESS;
+                SLog("PyroWave: view_plane0=%d", (int)gpuOk);
+                if (gpuOk)
+                {
+                    gpuOk = pyrowave_image_get_image_view(g_pyroImage, VK_IMAGE_ASPECT_PLANE_1_BIT,
+                                                          VK_IMAGE_USAGE_SAMPLED_BIT, &g_pyroViews[1]) == PYROWAVE_SUCCESS;
+                    SLog("PyroWave: view_plane1=%d", (int)gpuOk);
+                }
+                // NV12 两平面：Cb/Cr 共用 PLANE_1（pyrowave 内部用 swizzle 合成）
+                g_pyroViews[2] = g_pyroViews[1];
+            }
+
+            if (gpuOk)
+            {
+                pyrowave_sync_object_create_info syncInfo = {};
+                syncInfo.device = g_pyroDev;
+                syncInfo.external_handle = (pyrowave_os_handle)0;
+                syncInfo.import_flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;   // 无导入句柄时允许临时信号量
+                syncInfo.handle_type = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+                syncInfo.semaphore_type = VK_SEMAPHORE_TYPE_TIMELINE;
+                gpuOk = pyrowave_sync_object_create(&syncInfo, &g_pyroSync) == PYROWAVE_SUCCESS;
+                SLog("PyroWave: sync_object_create=%d", (int)gpuOk);
+            }
+
+            if (gpuOk)
+            {
+                g_pyroGpu = true;
+                g_pyroSyncValue = 0;
+                SLog("PyroWave：GPU 解码路径就绪（共享纹理 %dx%d，零拷贝）", width, height);
+
+                // 诊断：Vulkan 侧平面布局（offset/rowPitch），与 D3D11 NV12 期望布局对比
+                VkInstance vkInst = nullptr;
+                VkPhysicalDevice vkPhys = nullptr;
+                VkDevice vkDev = nullptr;
+                pyrowave_device_get_vk_device_handles(g_pyroDev, &vkInst, &vkPhys, &vkDev);
+                HMODULE vulkanLib = GetModuleHandleA("vulkan-1.dll");
+                if (vulkanLib && vkDev && g_pyroImage)
+                {
+                    auto getDevProc = (PFN_vkGetDeviceProcAddr)GetProcAddress(vulkanLib, "vkGetDeviceProcAddr");
+                    auto getLayout = getDevProc
+                        ? (PFN_vkGetImageSubresourceLayout)getDevProc(vkDev, "vkGetImageSubresourceLayout")
+                        : nullptr;
+                    VkImage vkImg = pyrowave_image_get_handle(g_pyroImage);
+                    if (getLayout && vkImg)
+                    {
+                        for (uint32_t plane = 0; plane < 2; plane++)
+                        {
+                            VkImageSubresource sub = {};
+                            sub.aspectMask = plane == 0 ? VK_IMAGE_ASPECT_PLANE_0_BIT : VK_IMAGE_ASPECT_PLANE_1_BIT;
+                            VkSubresourceLayout layoutInfo = {};
+                            getLayout(vkDev, vkImg, &sub, &layoutInfo);
+                            SLog("PyroWave: Vulkan plane%u offset=%llu rowPitch=%llu size=%llu",
+                                 plane, (unsigned long long)layoutInfo.offset,
+                                 (unsigned long long)layoutInfo.rowPitch, (unsigned long long)layoutInfo.size);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                SLog("PyroWave：GPU 互操作初始化失败，回退 CPU readback");
+                if (g_pyroSync) { pyrowave_sync_object_destroy(g_pyroSync); g_pyroSync = nullptr; }
+                if (g_pyroImage) { pyrowave_image_destroy(g_pyroImage); g_pyroImage = nullptr; }
+                ML_PyroDestroyShared();
+            }
+        }
+        }
+    }
+
+    if (!g_pyroGpu)
+    {
+        // CPU readback 路径：分配 YUV420P 平面
+        g_pyroStride[0] = (size_t)((width + 31) & ~31);
+        g_pyroStride[1] = g_pyroStride[2] = (size_t)((((width + 1) / 2) + 31) & ~31);
+        g_pyroPlane[0] = (uint8_t*)malloc(g_pyroStride[0] * (size_t)height);
+        g_pyroPlane[1] = (uint8_t*)malloc(g_pyroStride[1] * (size_t)((height + 1) / 2));
+        g_pyroPlane[2] = (uint8_t*)malloc(g_pyroStride[2] * (size_t)((height + 1) / 2));
+        if (!g_pyroPlane[0] || !g_pyroPlane[1] || !g_pyroPlane[2])
+        {
+            SLog("PyroWave：分配解码缓冲失败");
+            pyrowave_decoder_destroy(g_pyroDec);
+            pyrowave_device_destroy(g_pyroDev);
+            g_pyroDec = nullptr;
+            g_pyroDev = nullptr;
+            return -1;
+        }
+
+        SLog("PyroWave：解码器就绪（CPU readback %dx%d）", width, height);
+    }
+
+    ML_SetPyrowaveMode(g_pyroGpu ? 2 : 1);   // 2=GPU 零拷贝，1=CPU readback
+    return 0;
+}
+
+static int DrSubmitPyrowave(PDECODE_UNIT du)
+{
+    // 控制流热切换：客户端发出请求时就知道目标宽高，先按目标尺寸重建解码器，
+    // 之后到达的新尺寸帧就能直接解码（PyroWave 帧本身不带宽高）。
+    const int targetW = g_pyroTargetW.load();
+    const int targetH = g_pyroTargetH.load();
+    if (targetW > 0 && targetH > 0 && (targetW != g_pyroWidth || targetH != g_pyroHeight))
+    {
+        SLog("PyroWave：按目标尺寸重建解码器 %dx%d → %dx%d", g_pyroWidth, g_pyroHeight, targetW, targetH);
+        DrCleanupPyrowave();
+        g_pyroTargetW = 0;
+        g_pyroTargetH = 0;
+        if (DrSetupPyrowave(targetW, targetH, 0) != 0)
+        {
+            SLog("PyroWave：按目标尺寸重建失败");
+            return DR_OK;
+        }
+    }
+
+    // PyroWave 的 HOST_PROCESSING_LATENCY 由 common-c 的 TLV 解析填进 DECODE_UNIT（单位 0.1ms）
+    if (du->frameHostProcessingLatency)
+    {
+        g_hostLatencyTenthMs = du->frameHostProcessingLatency;
+    }
+
+    for (PLENTRY e = du->bufferList; e; e = e->next)
+    {
+        if (e->data && e->length > 0)
+        {
+            pyrowave_decoder_push_packet(g_pyroDec, e->data, (size_t)e->length);
+        }
+    }
+
+    if (!pyrowave_decoder_decode_is_ready(g_pyroDec, true))
+    {
+        return DR_OK;
+    }
+
+    if (g_pyroGpu)
+    {
+        pyrowave_gpu_buffers gpuBuffers = {};
+        gpuBuffers.planes[0] = g_pyroViews[0];
+        gpuBuffers.planes[1] = g_pyroViews[1];
+        gpuBuffers.planes[2] = g_pyroViews[2];
+
+        pyrowave_sync_point syncPoint = {};
+        syncPoint.semaphore = pyrowave_sync_object_get_semaphore(g_pyroSync);
+        syncPoint.value = ++g_pyroSyncValue;
+
+        pyrowave_gpu_sync_operation release = {};
+        release.sync = syncPoint;
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const pyrowave_result gpuResult = pyrowave_decoder_decode_gpu_buffer(g_pyroDec, nullptr, &release, &gpuBuffers);
+        if (gpuResult == PYROWAVE_SUCCESS)
+        {
+            pyrowave_sync_object_cpu_wait(g_pyroSync, g_pyroSyncValue, UINT64_MAX);
+            const double gpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            ML_ReportDecodeMs(gpuMs);
+            ML_PyroPresentShared();
+            if (g_pyroFrames++ == 0)
+            {
+                SLog("PyroWave：首帧 GPU 解码成功 %dx%d", g_pyroWidth, g_pyroHeight);
+            }
+            return DR_OK;
+        }
+
+        SLog("PyroWave：GPU 解码失败 result=%d，本帧回退 CPU", (int)gpuResult);
+    }
+
+    pyrowave_cpu_buffer buf = {};
+    buf.data[0] = g_pyroPlane[0];
+    buf.data[1] = g_pyroPlane[1];
+    buf.data[2] = g_pyroPlane[2];
+    buf.row_stride_in_bytes[0] = g_pyroStride[0];
+    buf.row_stride_in_bytes[1] = g_pyroStride[1];
+    buf.row_stride_in_bytes[2] = g_pyroStride[2];
+    buf.plane_size_in_bytes[0] = g_pyroStride[0] * (size_t)g_pyroHeight;
+    buf.plane_size_in_bytes[1] = g_pyroStride[1] * (size_t)((g_pyroHeight + 1) / 2);
+    buf.plane_size_in_bytes[2] = g_pyroStride[2] * (size_t)((g_pyroHeight + 1) / 2);
+    buf.width = (uint32_t)g_pyroWidth;
+    buf.height = (uint32_t)g_pyroHeight;
+    buf.format = PYROWAVE_CPU_BUFFER_FORMAT_YUV420P;
+
+    const auto decodeStart = std::chrono::steady_clock::now();
+    const pyrowave_result result = pyrowave_decoder_decode_cpu_buffer_synchronous(g_pyroDec, &buf);
+    const double decodeMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - decodeStart).count();
+    ML_ReportDecodeMs(decodeMs);
+    if (result == PYROWAVE_SUCCESS)
+    {
+        ML_PushYuvFrame(g_pyroPlane[0], g_pyroPlane[1], g_pyroPlane[2],
+                        (int)g_pyroStride[0], (int)g_pyroStride[1], (int)g_pyroStride[2],
+                        g_pyroWidth, g_pyroHeight);
+        if (g_pyroFrames++ == 0)
+        {
+            SLog("PyroWave：首帧解码成功 %dx%d（Y=%u）", g_pyroWidth, g_pyroHeight,
+                 (unsigned)g_pyroPlane[0][0]);
+        }
+    }
+    else if ((g_pyroFrames % 60) == 0)
+    {
+        SLog("PyroWave：解码失败 result=%d", (int)result);
+    }
+
+    return DR_OK;
+}
+
+// 控制流热切换分辨率：记下目标尺寸，下一个解码单元到达时按它重建 PyroWave 解码器。
+extern "C" __declspec(dllexport) void MS_SetPyrowaveTargetSize(int width, int height)
+{
+    g_pyroTargetW = width > 0 ? width : 0;
+    g_pyroTargetH = height > 0 ? height : 0;
+    SLog("PyroWave：目标尺寸 %dx%d（待重建）", width, height);
+}
+
+static void DrCleanupPyrowave()
+{
+    ML_SetPyrowaveMode(0);
+
+    if (g_pyroDec)
+    {
+        pyrowave_decoder_destroy(g_pyroDec);
+        g_pyroDec = nullptr;
+    }
+    if (g_pyroSync)
+    {
+        pyrowave_sync_object_destroy(g_pyroSync);
+        g_pyroSync = nullptr;
+    }
+    if (g_pyroImage)
+    {
+        pyrowave_image_destroy(g_pyroImage);
+        g_pyroImage = nullptr;
+    }
+    ML_PyroDestroyShared();
+    g_pyroGpu = false;
+    g_pyroSyncValue = 0;
+
+    for (int i = 0; i < 3; i++)
+    {
+        free(g_pyroPlane[i]);
+        g_pyroPlane[i] = nullptr;
+    }
+    if (g_pyroDev)
+    {
+        pyrowave_device_destroy(g_pyroDev);
+        g_pyroDev = nullptr;
+    }
+}
+
 DECODER_RENDERER_CALLBACKS g_videoCb;
 AUDIO_RENDERER_CALLBACKS g_audioCb;
 bool g_callbacksReady = false;
@@ -867,6 +1236,11 @@ int DrSetup(int videoFormat, int width, int height, int redrawRate, void* contex
     SLog("视频协商：format=0x%X %dx%d @%d（context=%p flags=%d）",
          videoFormat, width, height, redrawRate, context, drFlags);
 
+    if (videoFormat == LI_PYROWAVE_VIDEO_FORMAT)
+    {
+        return DrSetupPyrowave(width, height, redrawRate);
+    }
+
     if (videoFormat != VIDEO_FORMAT_H264 &&
         videoFormat != VIDEO_FORMAT_H265 &&
         videoFormat != VIDEO_FORMAT_H265_MAIN10 &&
@@ -898,7 +1272,7 @@ int DrSetup(int videoFormat, int width, int height, int redrawRate, void* contex
 
 void DrStart(void)   { SLog("视频流开始"); }
 void DrStop(void)    { SLog("视频流停止"); }
-void DrCleanup(void) { SLog("视频解码清理"); }
+void DrCleanup(void) { SLog("视频解码清理"); DrCleanupPyrowave(); }
 
 // 关键回调：du->bufferList 是 LENTRY 链（IDR 帧会先给 SPS/PPS），
 // 拼成一整个 Annex-B 访问单元再交给 mlrender 的解码器
@@ -907,6 +1281,11 @@ int DrSubmitDecodeUnit(PDECODE_UNIT du)
     if (!du || !du->bufferList)
     {
         return DR_OK;
+    }
+
+    if (g_pyroDec)
+    {
+        return DrSubmitPyrowave(du);
     }
 
     thread_local std::vector<uint8_t> au; // 60fps 下别每帧分配
@@ -1096,7 +1475,8 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     sc.packetSize = 1024;
     sc.streamingRemotely = STREAM_CFG_AUTO;
     sc.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
-    sc.supportedVideoFormats = VIDEO_FORMAT_H264; // 先只开 H264，HEVC 以后再说
+    sc.supportedVideoFormats = VIDEO_FORMAT_H264; // 默认只开 H264，HEVC 以后再说
+
     sc.clientRefreshRateX100 = fps * 100;
     sc.colorSpace = COLORSPACE_REC_709;
     sc.colorRange = COLOR_RANGE_LIMITED;
@@ -1185,6 +1565,8 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     // 客户端能解什么：H.264 / HEVC(Main8) / AV1(Main8)。Main10 不报——只做 NV12 上屏。
     int offered = 0;
     const char* wanted = "自动";
+    // 每次串流前清掉 PyroWave 能力位，避免上次选过 PyroWave 的残留影响别的编码
+    g_videoCb.capabilities &= ~CAPABILITY_PYROWAVE;
     switch (g_videoCodec)
     {
     case 1:
@@ -1198,6 +1580,13 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     case 3:
         wanted = "AV1";
         offered = (codecModeSupport & SCM_MASK_AV1) ? VIDEO_FORMAT_AV1_MAIN8 : 0;
+        break;
+    case 4:
+        wanted = "PyroWave";
+        // PyroWave 的协商位不在 serverinfo 的 codecModeSupport 里，靠 DESCRIBE 的 x-ss-pyrowave 广告；
+        // 声明能力位后 common-c 会在 ANNOUNCE 里带上 x-ml-pyrowave.*，主机不广告就回退 H.264。
+        offered = VIDEO_FORMAT_PYROWAVE;
+        g_videoCb.capabilities |= CAPABILITY_PYROWAVE;
         break;
     default:
         offered = VIDEO_FORMAT_H264;
@@ -1470,13 +1859,13 @@ __declspec(dllexport) int MS_Status(char* stage, int stageLen)
 // 设置编码偏好（要在 MS_Start 之前调用）：0=自动，1=H264，2=HEVC，3=AV1
 __declspec(dllexport) void MS_SetVideoCodec(int codec)
 {
-    if (codec < 0 || codec > 3)
+    if (codec < 0 || codec > 4)
     {
         codec = 0;
     }
 
     g_videoCodec = codec;
-    SLog("编码偏好：%d（0=自动 1=H264 2=HEVC 3=AV1）", codec);
+    SLog("编码偏好：%d（0=自动 1=H264 2=HEVC 3=AV1 4=PyroWave）", codec);
 }
 
 __declspec(dllexport) int MS_Start(const char* host, int width, int height, int fps, int bitrateKbps, int appId)
