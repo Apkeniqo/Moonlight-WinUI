@@ -11,6 +11,7 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <d3d11_3.h>
+#include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <dbghelp.h>
 
@@ -154,6 +155,7 @@ struct Renderer
     std::atomic<bool> lastPresentOk{true};    // 上一帧是否真的上屏（false = 被遮挡/忙跳过）
     std::atomic<long long> decoded{0};
     std::atomic<double> lastDecodeMs{0};
+    std::atomic<int> pyrowaveActive{0};   // PyroWave 解码在 mlsession，这里只存标志给 UI 查
     std::atomic<int> queueDepth{0};
 };
 
@@ -360,7 +362,17 @@ bool OpenDecoder(AVCodecID id, bool hardware = true)
     g.swFormat = -1;
     g.codecId = AV_CODEC_ID_NONE;
 
-    const AVCodec* codec = avcodec_find_decoder(id);
+    const AVCodec* codec = nullptr;
+    if (hardware && id == AV_CODEC_ID_AV1)
+    {
+        // AV1 硬解走 FFmpeg 的 av1_d3d11va（原生 AV1 解码器 + D3D11VA 输出）；
+        // 本机 FFmpeg 不带这个解码器时返回空，由调用方回退软解。
+        codec = avcodec_find_decoder_by_name("av1_d3d11va");
+    }
+    if (!codec)
+    {
+        codec = avcodec_find_decoder(id);
+    }
     if (!codec)
     {
         Log("avcodec_find_decoder(%d) 失败", (int)id);
@@ -813,8 +825,7 @@ __declspec(dllexport) int ML_SetVideoFormat(int mlcFormat)
         break;
     case 0x1000:
         want = AV_CODEC_ID_AV1;
-        hardware = false;   // AV1 先软解：d3d11va 只有 RDNA2+/RTX30+ 才支持
-        break;
+        break;   // 硬解优先（av1_d3d11va），设备不支持时下面回退软解
     default:
         Log("ML_SetVideoFormat：不认识的格式 0x%X", mlcFormat);
         return -2;
@@ -826,7 +837,12 @@ __declspec(dllexport) int ML_SetVideoFormat(int mlcFormat)
     }
 
     std::lock_guard<std::mutex> decodeLock(g.decodeLock);
-    const bool ok = OpenDecoder(want, hardware);
+    bool ok = OpenDecoder(want, hardware);
+    if (!ok && want == AV_CODEC_ID_AV1 && hardware)
+    {
+        Log("AV1 硬解不可用，回退软解（dav1d）");
+        ok = OpenDecoder(want, false);
+    }
     if (ok)
     {
         // 换解码器后必须等关键帧，否则画面会一直停住直到主机周期 IDR
@@ -1078,6 +1094,21 @@ __declspec(dllexport) void ML_DecoderInfo(char* buf, int cap)
 {
     if (!buf || cap <= 0)
     {
+        return;
+    }
+
+    // 只在状态变化时打日志（这个函数每 0.5s 被 UI 调一次）
+    static int lastPyroLogged = -1;
+    const int pyroNow = g.pyrowaveActive.load();
+    if (pyroNow != lastPyroLogged)
+    {
+        lastPyroLogged = pyroNow;
+        Log("ML_DecoderInfo: pyro=%d codecId=%d", pyroNow, (int)g.codecId);
+    }
+
+    if (g.pyrowaveActive.load())
+    {
+        strncpy_s(buf, (size_t)cap, "PyroWave", _TRUNCATE);
         return;
     }
 
@@ -2293,6 +2324,13 @@ extern "C" __declspec(dllexport) void ML_SetGearEnabled(int enabled)
 }
 extern "C" __declspec(dllexport) int ML_GetVideoInfo(int* outCodec, int* outHardware)
 {
+    if (g.pyrowaveActive.load() != 0)
+    {
+        if (outCodec) { *outCodec = 4; }   // 4 = PyroWave（实验性帧内编码）
+        if (outHardware) { *outHardware = g.pyrowaveActive.load() == 2 ? 1 : 0; }
+        return 0;
+    }
+
     if (outCodec)
     {
         // g.codecId 是 AVCodecID（H264=27 / HEVC=173 / AV1=226），归一化成 1/2/3
@@ -2310,5 +2348,230 @@ extern "C" __declspec(dllexport) int ML_GetVideoInfo(int* outCodec, int* outHard
         *outHardware = g.software ? 0 : 1;
     }
 
+    return 0;
+}
+
+// PyroWave 活动标志（mlsession 在解码器创建/销毁时调用），供 ML_GetVideoInfo 与 UI 查询
+extern "C" __declspec(dllexport) void ML_SetPyrowaveMode(int active)
+{
+    // 0=关；1=CPU readback；2=GPU 零拷贝（共享纹理）
+    g.pyrowaveActive = active >= 0 && active <= 2 ? active : 1;
+    Log("PyroWave mode=%d", (int)(g.pyrowaveActive.load()));
+}
+
+// PyroWave：外部解码器上报解码耗时（喂给性能浮层的"解码"项）
+extern "C" __declspec(dllexport) void ML_ReportDecodeMs(double ms)
+{
+    if (ms >= 0.0)
+    {
+        g.lastDecodeMs = ms;
+    }
+}
+
+// PyroWave：解码器输出的 YUV420P 平面直接上屏（sws → NV12 纹理 → Present）。
+// mlsession 在同一 DLL 内调用；PyroWave 模式下 mlrender 的解码队列是空的，不会并发 DrawFrame。
+extern "C" __declspec(dllexport) int ML_PushYuvFrame(const void* y, const void* u, const void* v,
+                                                      int yStride, int uStride, int vStride,
+                                                      int width, int height)
+{
+    if (!y || !u || !v || width <= 0 || height <= 0)
+    {
+        return -1;
+    }
+
+    AVFrame frame = {};
+    frame.width = width;
+    frame.height = height;
+    frame.format = AV_PIX_FMT_YUV420P;
+    frame.data[0] = (uint8_t*)y;
+    frame.data[1] = (uint8_t*)u;
+    frame.data[2] = (uint8_t*)v;
+    frame.linesize[0] = yStride;
+    frame.linesize[1] = uStride;
+    frame.linesize[2] = vStride;
+
+    DrawFrame(&frame);
+    return 0;
+}
+
+// ---------------- PyroWave GPU 互操作：D3D11 共享 NV12 纹理 ----------------
+// mlsession 用 pyrowave_image_create 导入这块纹理的 NT handle，Vulkan 直接解码进同一块显存，
+// 解完再把它拷到上屏纹理（零拷贝，不需要 GPU→CPU 回读）。
+static ID3D11Texture2D* g_pyroSharedTex = nullptr;
+static HANDLE g_pyroSharedHandle = nullptr;
+
+extern "C" __declspec(dllexport) void ML_PyroDestroyShared(void)
+{
+    if (g_pyroSharedTex)
+    {
+        g_pyroSharedTex->Release();
+        g_pyroSharedTex = nullptr;
+    }
+    if (g_pyroSharedHandle)
+    {
+        CloseHandle(g_pyroSharedHandle);
+        g_pyroSharedHandle = nullptr;
+    }
+}
+
+// 取上屏 D3D11 设备所在适配器的 LUID（给 PyroWave 选同一块 GPU）
+extern "C" __declspec(dllexport) void ML_GetAdapterLuid(unsigned char* out8)
+{
+    if (!out8 || !g.dev)
+    {
+        return;
+    }
+
+    IDXGIDevice* dxgiDev = nullptr;
+    if (SUCCEEDED(g.dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev)) && dxgiDev)
+    {
+        IDXGIAdapter* adapter = nullptr;
+        if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter)
+        {
+            DXGI_ADAPTER_DESC desc = {};
+            if (SUCCEEDED(adapter->GetDesc(&desc)))
+            {
+                memcpy(out8, &desc.AdapterLuid, 8);
+            }
+            adapter->Release();
+        }
+        dxgiDev->Release();
+    }
+}
+
+extern "C" __declspec(dllexport) void* ML_PyroCreateShared(int width, int height)
+{
+    if (!g.dev || width <= 0 || height <= 0)
+    {
+        return nullptr;
+    }
+
+    ML_PyroDestroyShared();
+
+    if (!EnsureCopyTexture(width, height))
+    {
+        Log("PyroWave: 上屏纹理准备失败");
+        return nullptr;
+    }
+
+    // 诊断：NV12 共享纹理需要驱动显式支持（D3D11.4 的 ExtendedNV12SharedTextureSupported）
+    D3D11_FEATURE_DATA_D3D11_OPTIONS4 options4 = {};
+    if (SUCCEEDED(g.dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS4, &options4, sizeof(options4))))
+    {
+        Log("PyroWave: ExtendedNV12SharedTextureSupported=%d", (int)options4.ExtendedNV12SharedTextureSupported);
+    }
+    else
+    {
+        Log("PyroWave: 查询 D3D11_OPTIONS4 失败");
+    }
+
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = (UINT)width;
+    desc.Height = (UINT)height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_NV12;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+
+    ID3D11Texture2D* tex = nullptr;
+    HRESULT hr = g.dev->CreateTexture2D(&desc, nullptr, &tex);
+    if (FAILED(hr) || !tex)
+    {
+        Log("PyroWave: 创建共享 NV12 纹理失败 0x%08X", (unsigned)hr);
+        return nullptr;
+    }
+
+    IDXGIResource1* res = nullptr;
+    hr = tex->QueryInterface(__uuidof(IDXGIResource1), (void**)&res);
+    if (FAILED(hr) || !res)
+    {
+        Log("PyroWave: QueryInterface(IDXGIResource1) 失败 0x%08X", (unsigned)hr);
+        tex->Release();
+        return nullptr;
+    }
+
+    HANDLE handle = nullptr;
+    hr = res->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &handle);
+    res->Release();
+    if (FAILED(hr) || !handle)
+    {
+        Log("PyroWave: CreateSharedHandle 失败 0x%08X", (unsigned)hr);
+        tex->Release();
+        return nullptr;
+    }
+
+    g_pyroSharedTex = tex;
+    g_pyroSharedHandle = handle;
+    Log("PyroWave: 共享纹理就绪 %dx%d（handle=%p）", width, height, handle);
+    return handle;
+}
+
+extern "C" __declspec(dllexport) int ML_PyroPresentShared(void)
+{
+    if (!g.dev || !g.ctx || !g_pyroSharedTex || !g.copyTex)
+    {
+        return -1;
+    }
+
+    // 诊断路径：staging 读回共享纹理（Vulkan 解码结果）→ CPU 上传 → 上屏。
+    // 用来区分"Vulkan 写入的平面布局问题"和"D3D11 GPU 拷贝的跨 API 同步问题"。
+    static ID3D11Texture2D* staging = nullptr;
+    if (!staging)
+    {
+        D3D11_TEXTURE2D_DESC desc = {};
+        g_pyroSharedTex->GetDesc(&desc);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        desc.MiscFlags = 0;
+        if (FAILED(g.dev->CreateTexture2D(&desc, nullptr, &staging)) || !staging)
+        {
+            Log("PyroWave: staging 纹理创建失败");
+            staging = nullptr;
+            return -1;
+        }
+    }
+
+    g.ctx->CopyResource(staging, g_pyroSharedTex);
+
+    const int w = (int)g.copyW;
+    const int h = (int)g.copyH;
+    if (w <= 0 || h <= 0)
+    {
+        return -1;
+    }
+    g.nv12.resize((size_t)w * h * 3 / 2);
+
+    // Y 平面
+    D3D11_MAPPED_SUBRESOURCE ys = {};
+    if (FAILED(g.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &ys)))
+    {
+        return -1;
+    }
+    for (int y = 0; y < h; y++)
+    {
+        memcpy(g.nv12.data() + (size_t)y * w, (const uint8_t*)ys.pData + (size_t)y * ys.RowPitch, (size_t)w);
+    }
+    g.ctx->Unmap(staging, 0);
+
+    // UV 平面（高度减半）
+    D3D11_MAPPED_SUBRESOURCE uvs = {};
+    if (FAILED(g.ctx->Map(staging, 1, D3D11_MAP_READ, 0, &uvs)))
+    {
+        return -1;
+    }
+    for (int y = 0; y < h / 2; y++)
+    {
+        memcpy(g.nv12.data() + (size_t)w * h + (size_t)y * w,
+               (const uint8_t*)uvs.pData + (size_t)y * uvs.RowPitch, (size_t)w);
+    }
+    g.ctx->Unmap(staging, 1);
+
+    g.ctx->UpdateSubresource(g.copyTex, 0, nullptr, g.nv12.data(), (UINT)w, 0);
+    g.ctx->UpdateSubresource(g.copyTex, 1, nullptr, g.nv12.data() + (size_t)w * h, (UINT)w, 0);
+    PresentFrame();
     return 0;
 }

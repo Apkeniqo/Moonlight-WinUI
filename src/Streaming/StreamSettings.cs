@@ -75,7 +75,7 @@ public sealed class StreamSettings
     /// <summary>指针锁定（游戏内）时的相对位移倍率：1.0 = 原始，调小可抵消主机的鼠标加速。</summary>
     public double MouseSensitivity { get; set; } = 1.0;
 
-    /// <summary>编码偏好（native MS_SetVideoCodec）：0=自动，1=H264，2=HEVC，3=AV1。</summary>
+    /// <summary>编码偏好（native MS_SetVideoCodec）：0=自动，1=H264，2=HEVC，3=AV1，4=PyroWave。</summary>
     public int Codec { get; set; }
 
     /// <summary>用户自定义的分辨率（"宽x高"），下拉框里追加显示。</summary>
@@ -166,7 +166,7 @@ public sealed class StreamSettings
         }
 
         BitrateKbps = Math.Clamp(BitrateKbps, 1000, 200000);
-        Codec = Math.Clamp(Codec, 0, 3);
+        Codec = Math.Clamp(Codec, 0, 4);
         return this;
     }
 
