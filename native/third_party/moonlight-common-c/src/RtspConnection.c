@@ -1269,6 +1269,10 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             parseSdpAttributeToUInt(response.payload, "x-ss-pyrowave.payloadVersion", &pyrowavePayloadVersion) &&
             parseSdpAttributeToUInt(response.payload, "x-ss-pyrowave.capabilityFlags", &pyrowaveCapabilities) &&
             parseSdpAttributeToUInt(response.payload, "x-ss-pyrowave.maxPacketSize", &pyrowaveMaxPacketSize);
+        // 诊断：主机 DESCRIBE 是否带了 PyroWave 合同（排障 PyroWave 协商用）
+        Limelog("PyroWave advertised=%d (proto=%u bitstream=%u payload=%u caps=0x%x maxPacket=%u)\n",
+                (int)pyrowaveAdvertised, (unsigned)pyrowaveProtocolVersion, (unsigned)pyrowaveBitstreamVersion,
+                (unsigned)pyrowavePayloadVersion, (unsigned)pyrowaveCapabilities, (unsigned)pyrowaveMaxPacketSize);
         const bool pyrowaveVersionFieldsFit =
             pyrowaveProtocolVersion <= UINT16_MAX &&
             pyrowaveBitstreamVersion <= UINT16_MAX &&

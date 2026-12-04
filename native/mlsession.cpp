@@ -1102,7 +1102,8 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     // 用来确认主机（foundation-sunshine）是否广告 x-ss-pyrowave。只探测协商，不接解码器。
     if (const char* probe = getenv("ML_PYROWAVE_PROBE"); probe != nullptr && probe[0] == '1')
     {
-        sc.supportedVideoFormats |= VIDEO_FORMAT_PYROWAVE;
+        // 注意：supportedVideoFormats 稍后会被 offered 覆盖，这里只置回调能力位，
+        // PyroWave 的格式位在 offered 组装处补（见下方 offered |= VIDEO_FORMAT_PYROWAVE）。
         g_videoCb.capabilities |= CAPABILITY_PYROWAVE;
         SLog("pyrowave probe: 声明客户端能力 protocol=%u bitstream=%u payload=%u",
              (unsigned)LI_PYROWAVE_PROTOCOL_VERSION, (unsigned)LI_PYROWAVE_BITSTREAM_VERSION,
@@ -1222,6 +1223,13 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     {
         Fail("主机不支持所选编码（%s，codecModeSupport=0x%X）", wanted, codecModeSupport);
         return;
+    }
+
+    // PyroWave 能力探测（ML_PYROWAVE_PROBE=1）：把实验格式位加进 offered，
+    // 让 common-c 在 DESCRIBE 后按主机广告协商；未接解码器时光靠日志确认协商结果。
+    if (const char* probe = getenv("ML_PYROWAVE_PROBE"); probe != nullptr && probe[0] == '1')
+    {
+        offered |= VIDEO_FORMAT_PYROWAVE;
     }
 
     sc.supportedVideoFormats = offered;
