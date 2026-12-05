@@ -1499,6 +1499,13 @@ extern "C" __declspec(dllexport) void SUI_SetToast(const wchar_t* text, int dura
     g_toastText = next;
     g_toastUntilTick = GetTickCount64() + (durationMs > 0 ? (unsigned long long)durationMs : 3000ull);
 
+    // toast 优先：正在显示的「正在重连…」这类状态遮罩会让 toast 让位（否则永远看不到）
+    g_statusText.clear();
+    if (g_statusWin)
+    {
+        KillTimer(g_statusWin, kStatusSpinTimerId);
+    }
+
     EnsureStatusWindow();
     LayoutStatusOverlay();
     if (g_statusWin)

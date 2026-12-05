@@ -987,6 +987,8 @@ public sealed partial class StreamWindow : Window
     private bool _restarting;
     private bool _deviceLostReported;
     private bool _hdrFallbackTried;   // PyroWave + HDR 失败后只降级一次
+    private string _lastStage = string.Empty;
+    private long _stageStuckSince;    // 阶段开始停滞的时刻（TickCount64），0 = 没停滞
 
     private async System.Threading.Tasks.Task RestartStreamAsync()
     {
@@ -1876,7 +1878,11 @@ public sealed partial class StreamWindow : Window
     private void StartConnectTimeout()
     {
         _connectTimeoutTimer?.Stop();
-        _connectTimeoutTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(20) };
+        // PyroWave 的 HDR 契约失败会卡在「启动音频流」，等 20 秒太久：8 秒就开始介入
+        var timeout = _settings.Codec == 4 && _settings.HdrMode != 0
+            ? TimeSpan.FromSeconds(8)
+            : TimeSpan.FromSeconds(20);
+        _connectTimeoutTimer = new DispatcherTimer { Interval = timeout };
         _connectTimeoutTimer.Tick += (_, _) =>
         {
             _connectTimeoutTimer?.Stop();
@@ -1935,6 +1941,32 @@ public sealed partial class StreamWindow : Window
                 if (state == 1 && !string.IsNullOrWhiteSpace(stage) && stage != "idle")
                 {
                     _video.SetWindowStatus(stage);
+                }
+
+                // 阶段停滞检测：PyroWave + HDR 会永远卡在某个 stage，不等 20 秒超时
+                if (state == 1 && stage == _lastStage)
+                {
+                    if (_stageStuckSince == 0)
+                    {
+                        _stageStuckSince = Environment.TickCount64;
+                    }
+                    else if (Environment.TickCount64 - _stageStuckSince > 6000 &&
+                             _video.GetPerf().Fps <= 0 &&
+                             !_hdrFallbackTried && _settings.HdrMode != 0 && _settings.Codec == 4)
+                    {
+                        _hdrFallbackTried = true;
+                        ChildDiag($"阶段停滞 6s（{stage}），PyroWave + HDR 降级 SDR");
+                        _video.SetToast("HDR 不受主机支持，已切换为 SDR", 4000);
+                        _settings.HdrMode = 0;
+                        _ = RestartStreamCoreAsync();
+                        StartConnectTimeout();
+                        return;
+                    }
+                }
+                else
+                {
+                    _lastStage = stage;
+                    _stageStuckSince = 0;
                 }
 
                 // 2 = 串流中，-1 = 失败：都不用再轮询
