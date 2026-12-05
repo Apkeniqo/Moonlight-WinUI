@@ -32,9 +32,11 @@ function Copy-Headers([string]$src, [string]$dst) {
         }
 }
 
-# 1) PyroWave 顶层头文件
-Get-ChildItem $PyroWaveRoot -File -Include *.h, *.hpp |
-    ForEach-Object { Copy-Item $_.FullName (Join-Path $stage $_.Name) -Force }
+# 1) PyroWave 顶层头文件（-Include 单独用不生效，必须配 -Path 通配）
+foreach ($pattern in @('*.h', '*.hpp')) {
+    Get-ChildItem -Path (Join-Path $PyroWaveRoot $pattern) -File -ErrorAction SilentlyContinue |
+        ForEach-Object { Copy-Item $_.FullName (Join-Path $stage $_.Name) -Force }
+}
 
 # 2) Granite 头文件（编译 mlrender/mlsession 需要的 include 路径）
 $granite = Join-Path $PyroWaveRoot 'third_party\Granite'
