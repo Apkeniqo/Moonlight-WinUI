@@ -127,7 +127,8 @@ VSOut VS(uint id : SV_VertexID)
 Texture2D<float>  texY  : register(t0);
 Texture2D<float2> texUV : register(t1);
 SamplerState      samp  : register(s0);
-cbuffer SwapCB : register(b0) { float swapUV; float3 pad0; };
+// swapUV: PyroWave 双平面色度是 (V,U)；hlgMode: 内容是 HLG 而不是 HDR10/PQ
+cbuffer SwapCB : register(b0) { float swapUV; float hlgMode; float2 pad0; };
 
 // SMPTE ST 2084 PQ OETF：输入是"显示参考线性亮度"（0..1 = 0..10000 nits）
 float3 linearToPq(float3 lin)
@@ -154,7 +155,31 @@ float4 PS(VSOut i) : SV_Target
     rgb.r = y + 1.67867 * v;
     rgb.g = y - 0.18733 * u - 0.65042 * v;
     rgb.b = y + 1.85564 * u;
-    return float4(saturate(rgb), 1.0);
+    rgb = saturate(rgb);
+
+    // hlgMode > 0.5：内容是 HLG（主机 dynamicRange=2），交换链是 PQ。
+    // 必须先把 HLG 的 gamma 转成显示参考线性，再按 1000 nits 归一到 PQ 域，
+    // 否则 HLG 值被当成 PQ 直接输出 → 整屏过曝。
+    if (hlgMode > 0.5)
+    {
+        const float hl_a = 0.17883277;
+        const float hl_b = 0.28466892;
+        const float hl_c = 0.55991073;
+
+        float3 lin;
+        [unroll]
+        for (int ch = 0; ch < 3; ch++)
+        {
+            float e = saturate(rgb[ch]);
+            // HLG 反 OETF → 显示参考线性（1.0 = 1000 nits）
+            lin[ch] = e <= 0.5 ? (e * e / 3.0) : ((exp((e - hl_c) / hl_a) + hl_b) / 12.0);
+        }
+
+        // 1000 nits / 10000 nits → PQ 归一化亮度，再走 PQ OETF
+        return float4(linearToPq(saturate(lin * 0.1)), 1.0);
+    }
+
+    return float4(rgb, 1.0);
 }
 )";
 
@@ -927,7 +952,12 @@ void PresentFrame()
         }
         if (swapCB)
         {
-            const float swap[4] = { g.pyrowaveActive.load() == 2 ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
+            // [0] swapUV：PyroWave 双平面色度是 (V,U)
+            // [1] hlgMode：内容是 HLG（主机 dynamicRange=2）时着色器要做 HLG→PQ，否则过曝
+            const float swap[4] = {
+                g.pyrowaveActive.load() == 2 ? 1.0f : 0.0f,
+                g.hdrFormat == 2 ? 1.0f : 0.0f,
+                0.0f, 0.0f };
             g.ctx->UpdateSubresource(swapCB, 0, nullptr, swap, 0, 0);
             ID3D11Buffer* cbs[1] = { swapCB };
             g.ctx->PSSetConstantBuffers(0, 1, cbs);
