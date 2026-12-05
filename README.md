@@ -29,6 +29,7 @@ WinUI 3 界面 + 原生 Win32 渲染窗口
 - [已知限制](#已知限制)
 - [路线图](#路线图)
 - [许可证](#许可证)
+- [致谢](#致谢)
 
 ## 简介
 
@@ -36,7 +37,7 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 [Sunshine](https://github.com/LizardByte/Sunshine) 的主机进行低延迟串流。
 
 - **界面层**：WinUI 3（Windows App SDK 1.7），原生 Mica / Acrylic 材质、系统标题栏深色适配、卡片式电脑与应用列表；
-- **渲染层**：独立的原生 Win32 窗口承载视频（D3D11VA 硬解 + D3D11 纹理上屏），避免 XAML 合成开销，保证延迟与稳定性；
+- **渲染层**：独立的原生 Win32 窗口承载视频（D3D11VA 硬解 + D3D11 纹理上屏），避免 XAML 合成开销，保证延迟与稳定性；实验性的 PyroWave 路径支持 Vulkan 解码结果零拷贝进 D3D11 共享纹理；
 - **会话层**：复用 [`moonlight-common-c`](https://github.com/moonlight-stream/moonlight-common-c)，支持动态分辨率、剪贴板同步等扩展能力；
 - **分发形式**：自包含可执行文件，已内置 Windows App SDK 运行时，安装后无需额外依赖。
 
@@ -47,6 +48,7 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 | 能力 | 说明 |
 |---|---|
 | 视频解码 | H.264 / HEVC / AV1，D3D11VA 硬件解码 + 软件回退 |
+| PyroWave（实验） | 帧内编码实验路径：解码器输出直接上屏；GPU 零拷贝（Y/Cb/Cr 三张共享纹理，Vulkan → D3D11）默认关闭，设 `ML_PYROWAVE_GPU=1` 启用，否则走 CPU 回读 |
 | 音频 | Opus 解码 → WASAPI 共享模式输出 |
 | 分辨率 | 运行时动态切换（`0x5506`），可单独调整码率而不重连 |
 | 画面 | 保持宽高比、黑边填充窗口材质、窗口 / 全屏切换 |
@@ -110,7 +112,7 @@ MoonlightForPC-Setup-1.1.65.exe /silent /dir="D:\Apps\Moonlight For PC"
 | 项目 | 要求 |
 |---|---|
 | 操作系统 | Windows 10 1809+ / Windows 11（x64） |
-| 显卡 | 支持 D3D11VA 硬解的 GPU（HEVC / AV1 需硬件支持） |
+| 显卡 | 支持 D3D11VA 硬解的 GPU（HEVC / AV1 需硬件支持）；PyroWave 需要 Vulkan 1.1+ 的设备 |
 | 磁盘 | 约 200 MB |
 | 网络 | 局域网千兆有线优先；无线建议 5GHz / Wi-Fi 6 |
 
@@ -209,6 +211,7 @@ MoonlightWinUI (C# / WinUI 3)
 | `0x5506` | 动态参数（分辨率、码率、HDR 白点） |
 | `0x5507` | 分辨率变更通知（主机 → 客户端，触发解码器重建） |
 | `0x5508` | 剪贴板同步（文本 / PNG / blob 引用） |
+| `VIDEO_FORMAT_PYROWAVE`（`0x00010000`） | 实验性 PyroWave 帧内编码，SDP 用 `x-ss-pyrowave.*` 属性协商（协议版本 / 码流版本 / 载荷版本 / 能力位 / 最大包长） |
 
 HTTP 侧接口：
 
