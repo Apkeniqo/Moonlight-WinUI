@@ -54,12 +54,24 @@ internal static class NativeTls
         }
     }
 
-    /// <summary>按主机 + 端口从 hosts.json 取指纹并套用（请求前调用）。</summary>
+    /// <summary>按主机 + 端口从 hosts.json 取指纹并套用（请求前调用）。
+    /// 注意：调用方传进来的通常是 HTTPS 端口（HTTP-5），而 hosts.json 里存的是 HTTP 端口，
+    /// 两个都要查，否则永远查不到 → 被当成"未配对"拒绝。</summary>
     public static void ApplyHostPin(string host, int port)
     {
         try
         {
-            var fp = HostStore.GetServerCertFingerprint(HostStore.Load(), host, port);
+            var hosts = HostStore.Load();
+            var fp = HostStore.GetServerCertFingerprint(hosts, host, port);
+            if (fp.Length == 0)
+            {
+                fp = HostStore.GetServerCertFingerprint(hosts, host, port + 5);
+            }
+            if (fp.Length == 0)
+            {
+                fp = HostStore.GetServerCertFingerprint(hosts, host, port - 5);
+            }
+
             SetPinnedCert(fp);
         }
         catch
