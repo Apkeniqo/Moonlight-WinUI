@@ -2010,6 +2010,10 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
+        // 窗口可能已经存在（复用），HDR 开关变了必须在这里同步交换链格式，
+        // 否则 HdrMode=HLG 但交换链还是 8-bit SDR → HDR 内容按 SDR 输出 → 过曝
+        _video.SetHdrOutput(_settings.HdrMode != 0);
+
         var rc = _video.StartStream(
             _host, _settings.Width, _settings.Height, _settings.Fps, _settings.BitrateKbps,
             _appId, _settings.Codec, _settings.HdrMode, _settings.HostPort, _settings.HostCertSha256);

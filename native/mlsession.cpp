@@ -181,6 +181,11 @@ static int DrSetupPyrowave(int width, int height, int redrawRate)
     g_pyroHeight = height;
     g_pyroFrames = 0;
 
+    // PyroWave 也走 HDR 色彩契约：告诉渲染层当前内容是 PQ / HLG / SDR，
+    // 否则 g.hdrFormat 一直是 0，HLG 内容会被当 SDR 输出（过曝）。
+    ML_SetHdrContent(g_hdrMode);
+    SLog("PyroWave：内容 HDR 模式 = %d（0=SDR 1=HDR10/PQ 2=HLG）", g_hdrMode);
+
     // 双 GPU 机器上必须让 Vulkan 和上屏 D3D11 是同一块显卡，否则共享纹理导入会失败。
     unsigned char luidBytes[8] = {};
     ML_GetAdapterLuid(luidBytes);
