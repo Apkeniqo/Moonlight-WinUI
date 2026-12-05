@@ -12,6 +12,8 @@ WinUI 3 界面 + 原生 Win32 渲染窗口
 
 [下载安装包](https://github.com/Apkeniqo/Moonlight-WinUI/releases/latest) · [问题反馈](https://github.com/Apkeniqo/Moonlight-WinUI/issues) · [更新日志](https://github.com/Apkeniqo/Moonlight-WinUI/releases)
 
+**简体中文** | [English](README.en.md)
+
 </div>
 
 ---
