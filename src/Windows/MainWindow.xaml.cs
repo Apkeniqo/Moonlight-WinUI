@@ -15,6 +15,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Storage.Streams;
 using Windows.Graphics;
@@ -135,6 +136,7 @@ public sealed partial class MainWindow : Window
             AppWindow.Resize(new SizeInt32(w, h));
         };
 
+        _hosts = HostStore.Load();
         BuildDeviceCards();
         InitSettingsControls();
         LogDiag($"设置加载：res={_settings.Width}x{_settings.Height} fps={_settings.Fps} bitrate={_settings.BitrateKbps} codec={_settings.Codec} file={StreamSettings.FilePath}");
@@ -204,7 +206,9 @@ public sealed partial class MainWindow : Window
 
     private void BuildDeviceCards()
     {
-        _hosts = HostStore.Load();
+        // 数据源是内存里的 _hosts（构造时 Load 过一次）。
+        // 这里**不能**再 HostStore.Load()：保存失败时会把刚删掉的电脑从旧文件里读回来，
+        // 表现为"删除电脑闪一下又出现"。
         DeviceList.Items.Clear();
         _statusLabels.Clear();
 
@@ -477,7 +481,60 @@ public sealed partial class MainWindow : Window
         _hosts.Remove(host);
         HostStore.Save(_hosts);
         BuildDeviceCards();
+
+        // 让「重新配对」重新要 PIN：主机端记的是客户端证书，只删本地记录的话
+        // 主机会认为还是同一台已配对客户端、直接放行。
+        // 注意：证书是所有主机共用的，删掉后其他已配对主机也需要重新配对。
+        ClearClientCertificate();
     }
+
+    /// <summary>
+    /// 删除客户端的配对身份（creds/client.crt、client.key、uniqueid.txt）。
+    /// 主机端是按 uniqueid 认设备的：只删证书不够，uid 不变时主机仍回 paired=1、跳过 PIN。
+    /// 下次配对会自动生成新证书和新 uid，主机就当成全新设备。
+    /// </summary>
+    private static void ClearClientCertificate()
+    {
+        var credsDir = System.IO.Path.Combine(AppContext.BaseDirectory, "creds");
+        foreach (var name in new[] { "client.crt", "client.key", "uniqueid.txt" })
+        {
+            var path = System.IO.Path.Combine(credsDir, name);
+            try
+            {
+                if (System.IO.File.Exists(path))
+                {
+                    System.IO.File.Delete(path);
+                    DiagLog.Write("pairing.log", $"删除配对身份：{name}");
+                }
+            }
+            catch (Exception ex)
+            {
+                // 安装目录不可写时删不掉；不影响本地删除
+                DiagLog.Write("pairing.log", $"删除配对身份失败 {name}: {ex.GetType().Name} {ex.Message}");
+            }
+        }
+    }
+    /// <summary>
+    /// 只作废 uniqueid（保留证书）。用于**取消配对**：主机端按 uid 挂"等待 PIN"的会话，
+    /// 换个 uid 就能绕开 409/403，而不影响已经配对好的其他主机（证书是共用的）。
+    /// </summary>
+    private static void ClearPairingUid()
+    {
+        var path = System.IO.Path.Combine(AppContext.BaseDirectory, "creds", "uniqueid.txt");
+        try
+        {
+            if (System.IO.File.Exists(path))
+            {
+                System.IO.File.Delete(path);
+                DiagLog.Write("pairing.log", "作废配对 uid（证书保留）");
+            }
+        }
+        catch (Exception ex)
+        {
+            DiagLog.Write("pairing.log", $"作废 uid 失败: {ex.GetType().Name} {ex.Message}");
+        }
+    }
+
     private void DeviceCard_Tapped(object sender, TappedRoutedEventArgs e)
     {
         if (sender is FrameworkElement { Tag: HostEntry host })
@@ -1950,10 +2007,62 @@ public sealed partial class MainWindow : Window
             Text = "点「连接」后，请在主机的网页（https://<IP>:47990）输入弹出的 PIN。",
         };
 
+        // 两个区域放在同一个 Content 里切换（复用界面，不换 Content）
+        var inputSection = new StackPanel { Spacing = 12 };
+        inputSection.Children.Add(ipBox);
+        inputSection.Children.Add(portBox);
+        inputSection.Children.Add(status);
+
+        // 等待配对屏：大字 PIN + 主机网页地址，默认隐藏，点连接后滑入
+        var pinText = new TextBlock
+        {
+            FontSize = 56,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            IsTextSelectionEnabled = true,
+            Text = "----",
+        };
+        var pinHint = new TextBlock
+        {
+            FontSize = 13,
+            Opacity = 0.85,
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Center,
+            Text = string.Empty,
+        };
+        var waitSlide = new TranslateTransform();
+        var waitSection = new StackPanel
+        {
+            Spacing = 16,
+            Visibility = Visibility.Collapsed,
+            RenderTransform = waitSlide,
+        };
+        waitSection.Children.Add(pinText);
+        waitSection.Children.Add(pinHint);
+
         var panel = new StackPanel { Spacing = 12, MinWidth = 320 };
-        panel.Children.Add(ipBox);
-        panel.Children.Add(portBox);
-        panel.Children.Add(status);
+        panel.Children.Add(inputSection);
+        panel.Children.Add(waitSection);
+
+        // 滑入：wait 区域从右侧 48px 位移归零
+        void SlideIn(FrameworkElement element, TranslateTransform transform)
+        {
+            element.Visibility = Visibility.Visible;
+            transform.X = 48;
+            var storyboard = new Storyboard();
+            var animation = new DoubleAnimation
+            {
+                From = 48,
+                To = 0,
+                Duration = TimeSpan.FromMilliseconds(220),
+                EnableDependentAnimation = true,
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            };
+            Storyboard.SetTarget(animation, transform);
+            Storyboard.SetTargetProperty(animation, "X");
+            storyboard.Children.Add(animation);
+            storyboard.Begin();
+        }
 
         var dialog = new ContentDialog
         {
@@ -1965,30 +2074,55 @@ public sealed partial class MainWindow : Window
             XamlRoot = RootGrid.XamlRoot,
         };
 
-        dialog.PrimaryButtonClick += async (_, args) =>
+        // 配对要等主机网页输 PIN，可能几十秒。用 token 让「取消」能真正中断等待：
+        // 否则 PrimaryButtonClick 里的 deferral 会把对话框钉住，点取消也关不掉。
+        var pairingCts = new CancellationTokenSource();
+        var pairingInProgress = false;
+        var currentPairingPin = string.Empty;
+
+        dialog.CloseButtonClick += (_, _) =>
         {
-            var deferral = args.GetDeferral();
+            pairingCts.Cancel();
+            // 取消即作废本次 uid（证书保留）：主机端会一直挂着"等待 PIN"的会话，
+            // 客户端没有清理接口，换新 uid 就能让下次配对不受 409/403 影响。
+            ClearPairingUid();
+            dialog.Hide();   // 取消即关闭：deferral 期间对话框按钮会被禁用，这里不用 deferral
+        };
+
+        dialog.PrimaryButtonClick += (sender, args) =>
+        {
+            // 配对要等主机网页输 PIN，可能几十秒。用 args.Cancel 阻止"点完就关"，
+            // 但**不拿 deferral**——deferral 期间 ContentDialog 会禁用所有按钮，取消就点不动了。
+            args.Cancel = true;
+
+            // 已经在配对中：不要再发起一次。每次点连接都会在主机上挂一个新的 PIN 会话，
+            // 几次之后主机直接 429 Too many pending pairing requests。
+            if (pairingInProgress)
+            {
+                status.Text = $"正在配对中（PIN {currentPairingPin}）—— 请到主机网页输入这个 PIN，不要再点「连接」。";
+                return;
+            }
+
+            var host = ipBox.Text.Trim();
+            var port = int.TryParse(portBox.Text.Trim(), out var parsed) && parsed > 6 ? parsed : 47989;
+
+            if (host.Length == 0)
+            {
+                status.Text = "请先填 IP 或主机名。";
+                return;
+            }
+
+            ipBox.IsEnabled = false;
+            portBox.IsEnabled = false;
+            _ = RunPairingUiAsync(host, port);
+        };
+
+        async Task RunPairingUiAsync(string host, int port)
+        {
+            pairingInProgress = true;
             var succeeded = false;
-            var pairedHost = string.Empty;
-            var pairedPort = 47989;
             try
             {
-                var host = ipBox.Text.Trim();
-                pairedHost = host;
-                var port = int.TryParse(portBox.Text.Trim(), out var parsed) && parsed > 6 ? parsed : 47989;
-                pairedPort = port;
-
-                if (host.Length == 0)
-                {
-                    status.Text = "请先填 IP 或主机名。";
-                    return;
-                }
-
-                // 配对要等主机网页确认，可能几十秒：先挂住对话框，别让它关掉
-                args.Cancel = true;
-                ipBox.IsEnabled = false;
-                portBox.IsEnabled = false;
-
                 // 真配对状态 = 主机是否接受本机的客户端证书。明文 HTTP 的 <PairStatus> 不可靠：
                 // 同一台主机会在证书 HTTPS 请求里返回 1、在明文请求里返回 0（按 uniqueid 查不到就报 0），
                 // 所以直接拿证书访问需要认证的 /applist 来验真。
@@ -2012,33 +2146,52 @@ public sealed partial class MainWindow : Window
                         _hosts.Any(h => string.Equals(h.Address, host, StringComparison.OrdinalIgnoreCase));
 
                     var pin = RandomNumberGenerator.GetInt32(0, 10000).ToString("D4");
-                    status.Text = inList
-                        ? $"这台电脑在列表里但未配对（可能主机端取消过配对）。PIN {pin} —— 请在 https://{host}:{port + 1} 的 PIN 页输入并确认…"
-                        : $"PIN {pin} —— 请在 https://{host}:{port + 1} 的 PIN 页输入并确认…";
+                    currentPairingPin = pin;
 
-                    var (success, message) = await RunPairingAsync(host, pin, port);
-                    status.Text = success ? $"配对成功：{host}" : $"配对失败：{message}";
+                    // 切到「等待配对」：输入区收起、PIN 大字滑入，连接按钮变等待态且不可点
+                    pinText.Text = pin;
+                    pinHint.Text = inList
+                        ? $"这台电脑在列表里但未配对（主机端可能取消过配对）。\n请在主机网页输入这个 PIN：https://{host}:{port + 1}"
+                        : $"请在主机网页输入这个 PIN：https://{host}:{port + 1}";
+                    inputSection.Visibility = Visibility.Collapsed;
+                    SlideIn(waitSection, waitSlide);
+                    dialog.PrimaryButtonText = "等待配对…";
+                    dialog.IsPrimaryButtonEnabled = false;
+
+                    var (success, message) = await RunPairingAsync(host, pin, port, pairingCts.Token);
                     succeeded = success;
 
                     if (!success)
                     {
-                        ipBox.IsEnabled = true;
-                        portBox.IsEnabled = true;
+                        // 失败退回输入屏，允许改地址重试
+                        status.Text = $"配对失败：{message}";
+                        waitSection.Visibility = Visibility.Collapsed;
+                        inputSection.Visibility = Visibility.Visible;
+                        dialog.PrimaryButtonText = "连接";
+                        dialog.IsPrimaryButtonEnabled = true;
                     }
                 }
             }
+            catch (OperationCanceledException)
+            {
+                PairingLog("配对对话框已取消");
+            }
             finally
             {
-                deferral.Complete();
+                pairingInProgress = false;
+                if (succeeded)
+                {
+                    await AddHostAfterPairingAsync(host, port);
+                    await Task.Delay(300);
+                    dialog.Hide();
+                }
+                else
+                {
+                    ipBox.IsEnabled = true;
+                    portBox.IsEnabled = true;
+                }
             }
-
-            if (succeeded)
-            {
-                await AddHostAfterPairingAsync(pairedHost, pairedPort);
-                await Task.Delay(600);
-                dialog.Hide();
-            }
-        };
+        }
 
         await dialog.ShowAsync();
     }
@@ -2058,20 +2211,61 @@ public sealed partial class MainWindow : Window
         PairingLog($"host list {(added ? "+" : "~")} {address}:{port}（{name ?? "未知主机名"}）");
     }
 
-    private async Task<(bool Success, string Message)> RunPairingAsync(string host, string pin, int httpPort = 47989)
+    private async Task<(bool Success, string Message)> RunPairingAsync(
+        string host, string pin, int httpPort = 47989, CancellationToken cancellationToken = default)
     {
         var baseDir = AppContext.BaseDirectory;
         var uniqueIdPath = System.IO.Path.Combine(baseDir, "creds", "uniqueid.txt");
-        var uniqueId = System.IO.File.ReadAllText(uniqueIdPath).Trim();
 
-        var result = await Pairing.PairAsync(
-            host,
-            pin,
-            System.IO.Path.Combine(baseDir, "creds", "client.crt"),
-            System.IO.Path.Combine(baseDir, "creds", "client.key"),
-            uniqueId,
-            httpPort,
-            PairingLog);
+        // 读现有 uid 即可：uid 缺失或证书是新的，PairAsync 内部会生成并写回
+        string uniqueId;
+        try
+        {
+            uniqueId = System.IO.File.Exists(uniqueIdPath)
+                ? System.IO.File.ReadAllText(uniqueIdPath).Trim()
+                : string.Empty;
+        }
+        catch
+        {
+            uniqueId = string.Empty;
+        }
+
+        Pairing.Result result;
+        try
+        {
+            result = await Pairing.PairAsync(
+                host,
+                pin,
+                System.IO.Path.Combine(baseDir, "creds", "client.crt"),
+                System.IO.Path.Combine(baseDir, "creds", "client.key"),
+                uniqueId,
+                httpPort,
+                PairingLog,
+                cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            PairingLog("配对已被用户取消");
+            return (false, "已取消");
+        }
+
+        // 主机对同一个 uniqueid 只保留一个"等待 PIN"的会话，上一次没完成时再配对会 409。
+        // 这里**不换 uid 硬重试**：换了 uid 之后 PIN 也跟着换，用户按界面上看到的 PIN 去主机网页输，
+        // 和主机挂着的旧会话对不上，最后变成 403 rejected。
+        // 正确做法是如实告诉用户去主机端清理（等超时或重启 Sunshine）。
+        if (!result.Success && result.Message.Contains("429", StringComparison.Ordinal))
+        {
+            PairingLog("主机返回 429（挂起配对请求过多），本次不重试");
+            return (false, "主机端挂起的配对请求太多，请等 1–2 分钟（或重启主机上的 Sunshine）再试");
+        }
+
+        if (!result.Success &&
+            (result.Message.Contains("409", StringComparison.Ordinal) ||
+             result.Message.Contains("403", StringComparison.Ordinal)))
+        {
+            PairingLog("主机拒绝了配对请求（409/403），提示用户清理主机端挂起会话");
+            return (false, "主机端还有未完成的配对请求（或 PIN 和请求对不上）。请等 1 分钟让主机超时，或重启主机上的 Sunshine 后再试");
+        }
 
         PairingLog($"result host={host} port={httpPort} pin={pin} success={result.Success} message={result.Message}");
         return (result.Success, result.Message);

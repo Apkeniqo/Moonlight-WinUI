@@ -90,9 +90,9 @@
          不再引用 Moonlight-Qt 仓库的绝对路径，两台机器同步后都能直接构建。
          升级 FFmpeg 时替换这个目录里的文件即可。 -->
     <None Include="native\redist\x64\*.dll" CopyToOutputDirectory="PreserveNewest" Link="%(Filename)%(Extension)" />
-    <!-- 客户端配对身份（Qt 版已配对；MS_Init 从这里读） -->
-    <None Include="native\creds\client.crt" Condition="Exists('native\creds\client.crt')" CopyToOutputDirectory="PreserveNewest" Link="creds\client.crt" />
-    <None Include="native\creds\client.key" Condition="Exists('native\creds\client.key')" CopyToOutputDirectory="PreserveNewest" Link="creds\client.key" />
+    <!-- 设备唯一 ID（配对时用）。客户端证书不预置：由 Pairing.EnsureClientCertificate 首次配对时生成，
+         删掉后重新配对才会走 PIN。早先这里复制 native\creds\client.crt 会让"删除电脑"后
+         证书又被构建恢复，主机端始终认得旧身份、永远不需要 PIN。 -->
     <None Include="native\creds\uniqueid.txt" Condition="Exists('native\creds\uniqueid.txt')" CopyToOutputDirectory="PreserveNewest" Link="creds\uniqueid.txt" />
   </ItemGroup>
 

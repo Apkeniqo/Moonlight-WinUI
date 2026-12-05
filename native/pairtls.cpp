@@ -77,7 +77,21 @@ namespace
 
     bool EnsureContext(const char* certPath, const char* keyPath, std::string& error)
     {
-        std::string key = std::string(certPath) + "|" + keyPath;
+        // 缓存键必须包含证书/私钥的修改时间：删除电脑会重建同名的证书文件，
+        // 只按路径做键的话会一直复用旧 SSL_CTX（旧证书）—— 配对收尾阶段 HTTPS
+        // 就会带着旧证书去，主机回 401 Certificate verification failed。
+        auto fileStamp = [](const char* path) -> long long {
+            WIN32_FILE_ATTRIBUTE_DATA data = {};
+            if (path != nullptr && GetFileAttributesExA(path, GetFileExInfoStandard, &data))
+            {
+                return ((long long)data.ftLastWriteTime.dwHighDateTime << 32) |
+                       (long long)data.ftLastWriteTime.dwLowDateTime;
+            }
+            return 0;
+        };
+
+        std::string key = std::string(certPath) + "|" + std::to_string(fileStamp(certPath)) +
+                          "|" + keyPath + "|" + std::to_string(fileStamp(keyPath));
         if (g_context != nullptr && g_contextKey == key)
         {
             return true;
