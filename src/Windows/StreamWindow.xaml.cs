@@ -1018,6 +1018,10 @@ public sealed partial class StreamWindow : Window
         _video.StopStream();
         await System.Threading.Tasks.Task.Delay(400);
 
+        // HDR 开关可能刚变过（比如 PyroWave 降级 SDR）：交换链格式必须跟着切，
+        // 否则 SDR 内容仍画进 10-bit HDR 交换链 → 过曝/错色
+        _video.SetHdrOutput(_settings.HdrMode != 0);
+
         var rc = _video.StartStream(
             _host, _settings.Width, _settings.Height, _settings.Fps, _settings.BitrateKbps,
             _appId, _settings.Codec, _settings.HdrMode, _settings.HostPort, _settings.HostCertSha256);
@@ -1453,6 +1457,8 @@ public sealed partial class StreamWindow : Window
             }
 
             var settings = _settings;
+            // HDR 开关可能变过：交换链要跟着切（SDR 内容画进 HDR 交换链会过曝）
+            videoForStart.SetHdrOutput(settings.HdrMode != 0);
             var rc = await System.Threading.Tasks.Task.Run(() => videoForStart.StartStream(
                 _host, settings.Width, settings.Height, settings.Fps, settings.BitrateKbps,
                 _appId, settings.Codec, settings.HdrMode, settings.HostPort, settings.HostCertSha256));
