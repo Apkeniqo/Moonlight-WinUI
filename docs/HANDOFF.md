@@ -309,6 +309,36 @@ SettingsHost(Grid)
 2. `SettingsViewport` 是 `Grid` 且无 `Background` → **不参与命中测试**，滚轮收不到。
    必须 `Background="Transparent"`。
 
+### 1.1.65 —— 设置持久化兜底 + GitHub Actions 构建流水线
+
+**已完成**：
+- **设置保存多级兜底**：`%LOCALAPPDATA%\MoonlightForPC` → `%TEMP%\MoonlightForPC` → exe 目录。
+  本机上应用写 `%LOCALAPPDATA%` 会被拒（`UnauthorizedAccessException`，PowerShell 同路径可写），
+  逐级回退保证设置能留下来；成功路径在进程内缓存，避免每次保存都去试探被拒路径（否则改设置会卡顿）
+- 原子写入：写 `settings.json.tmp` → `File.Move(overwrite)`。**不要 delete-then-move**（中间崩溃会丢原文件），
+  `File.Replace` 要求目标已存在，目标可能不存在时用 Move
+- 刷新率显示修复：自定义刷新率（如 165）不在内置 `RefreshRates` 数组，`Array.IndexOf` 返回 -1 会回退 60；
+  改为按 ComboBoxItem.Tag 查找
+- 码率保存修复：NumberBox 只在 Enter/失焦提交，改完直接切页就丢。
+  NumberBox **没有 TextChanged 事件**，用 `RegisterPropertyChangedCallback(NumberBox.TextProperty, ...)` 即时落盘
+- **GitHub Actions 流水线**（`.github/workflows/build.yml`）：checkout → .NET 8 → 下载 PyroWave 依赖 →
+  `build-mlc.bat` → `build-native.bat` → `package-release.ps1` → 上传 artifact。首次跑通产物 43 MB ✓
+- **PyroWave 依赖包**：`tools/bundle-pyrowave-deps.ps1` 生成 `pyrowave-deps.zip`（头文件 + 6 个静态库），
+  挂在 release tag `pyrowave-deps-v1` 上供 CI 下载（仓库不含 PyroWave 源码/Granite 子模块）
+- `package-release.ps1` 路径自适应：`$root = Split-Path -Parent $PSScriptRoot`，
+  MSBuild 用 `vswhere` 探测（CI 是 VS 2022，本地是 VS 18）
+
+**CI 化留下的坑**：
+1. `Get-ChildItem -Include` **单独用不生效**，必须配 `-Path` 通配或 `-Recurse`（依赖包第一次少了根级头文件）
+2. 远端 `main`（= app-push）原本**不含 `tools/installer`**，CI 打包时找不到 → 已把 `tools/` 纳入 app-push
+3. 仓库根出现 `CON` 文件（Windows 设备名，误创建）→ git 报 `unable to stat 'CON'`，
+   用 `\\?\` 前缀删除并加进 `.gitignore`
+4. PowerShell 5.1 读 UTF-8 无 BOM 的中文脚本会解析失败 → 用 `pwsh` 跑，CI 里统一 `shell: pwsh`
+
+**已知限制**：
+- CI 每次全量构建（native + C# + installer）约 5–10 分钟，未加缓存
+- PyroWave 依赖包需在本地重新生成并替换 release asset（改了 PyroWave 版本时）
+
 ### 1.1.64 —— PyroWave GPU 零拷贝跑通 + 码率上限 1Gbps
 
 **完成**：
