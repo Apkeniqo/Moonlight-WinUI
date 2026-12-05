@@ -181,6 +181,12 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 | 21 | 改完代码构建却“没生效” | 编辑工具保留原文件时间戳，MSBuild 增量判定无变化 | 改完先 `touch` 目标文件再 build |
 | 22 | 应用卡片四角不圆（图直角盖住圆角） | WinUI `Border.CornerRadius` **不裁剪子元素** | 封面用 `ImageBrush` 作 Border 背景（Background 遵守圆角） |
 | 23 | 内容比视口多但横向滚不动 | 面板宽度按“视口能放几列”算 → extent 停在视口宽 | 宽度按内容实际所需列数（`ceil(items/rows)`） |
+| 24 | 删除电脑后重新配对**永远跳过 PIN** | `MoonlightWinUI.csproj` 把 `native/creds/client.crt` 复制到输出目录 → 每次构建都让旧证书复活 | 删掉复制项和预置证书，证书改由 `Pairing.EnsureClientCertificate` 首次配对时生成 |
+| 25 | 配对 stage5 `401 Certificate verification failed` | `pairtls.cpp` 的 SSL_CTX 按「证书路径」缓存，重建同名证书后复用旧上下文 | 缓存键加入证书/私钥的修改时间 |
+| 26 | 删除电脑「闪一下又出现」 | `BuildDeviceCards` 内部 `_hosts = HostStore.Load()`，保存失败时从旧文件读回 | 只在构造时 Load 一次，重建卡片用内存数据 |
+| 27 | 帧延迟永远 0 / `perf:` 日志不出现 | `PerfStats` 加字段后 C# 没重编，旧 dll 只有 6 个 float，native 写 `out[6]` 写穿托管结构体 → `MS_Perf` 崩（异常被定时器吞） | 改 native 结构体后同时 `touch` C# 源并核对 `MoonlightWinUI.dll` 时间戳 |
+| 28 | 改了 native 代码但 dll 不更新 | `build-native.bat` 被 edit 改成 LF 行尾，cmd 解析失败（`'/MD' is not recognized`），`mlsession.cpp` 从未编译 | `.bat` 必须 CRLF；改完 `file` / `cat -A` 确认 |
+| 29 | 性能浮窗“改了没反应” | `StartPerfCard` 组装 `lines` 后调 `PerfUpdate(Array.Empty<string>(), true)`，内容被丢弃，原生卡片从未显示 | 删除整条死路径（`perfcard.cpp` + `PERF_*` + 定时器） |
 
 ---
 
@@ -308,6 +314,32 @@ SettingsHost(Grid)
    指针位置不再属于它 → **只能滚一次**。必须挂在不移动的 `SettingsViewport`。
 2. `SettingsViewport` 是 `Grid` 且无 `Background` → **不参与命中测试**，滚轮收不到。
    必须 `Background="Transparent"`。
+
+### 1.1.68 —— 性能浮窗加帧延迟 + 删除闲置的原生性能卡片
+
+**帧延迟（端到端）**：
+- 原来只在 `ML_Frame` 的 `decoded == true` 分支统计单帧耗时，但 **PyroWave 不走 FFmpeg 解码循环**（帧由 `DrSubmitPyrowave` 独立解码、`ML_PushYuvFrame` 上屏），那个变量永远不更新 → 显示 0
+- 改成 `PresentFrame()` 内部计时上屏耗时（`lastPresentMs`），`MS_Perf` 的 `out[6]` = **主机编码 + 网络单程 + 客户端解码 + 上屏**
+- `PerfStats` 加 `FrameLatencyMs`（第 7 个 float）；HUD 与 WinUI 浮窗都显示
+- `MS_Perf` 保留每 30 秒一行 `perf: enc= net= dec= render= e2e=` 日志，便于定位是哪一段异常
+
+**删除原生性能卡片**：
+- `perfcard.cpp`（约 700 行）+ `PERF_*` 导出 + `StartPerfCard` 的 250ms 定时器全部删除，`build-native.bat` 编译列表同步
+- 它实际上从未显示过内容：`PerfUpdate(Array.Empty<string>(), true)` 一直传空数组，前面组装好的 `lines` 直接丢弃
+- 性能显示只剩两处：WinUI `PerfOverlay`（`_useChildVideo` 时隐藏）和 HUD（`SetHudText`）
+
+**两个耗时很久的坑**：
+1. **改了 C# 结构体但没重编 C#**：`PerfStats` 从 6 个 float 变成 7 个，旧 `MoonlightWinUI.dll` 还是 6 个 → native 写 `out[6]` 写穿托管结构体 → `MS_Perf` 崩溃（异常被定时器吞掉）→ 既没有日志、帧延迟也永远不动。**改 native 侧结构体/接口后，必须同时 `touch` 对应 C# 源并核对 dll 时间戳**
+2. **`build-native.bat` 被 edit 改成了 LF 行尾**：cmd 解析批处理时接连报 `'ders+libs' is not recognized`、`'/MD' is not recognized`，`mlsession.cpp` 根本没被编译（obj 停在几小时前），dll 一直是旧的。**`.bat` 必须保持 CRLF**，改完用 `file` 或 `cat -A` 确认
+
+### 1.1.67 —— 构建链补 pairtls + PyroWave 默认走 GPU
+
+- **`build-native.bat` 末尾调用 `build-pairtls.bat`**：CI 之前只编主 dll，安装包里缺 `pairtls.dll`，配对走到 stage5 直接报「pairtls.dll 缺失」
+- **PyroWave GPU 默认启用**：`ML_PYROWAVE_GPU` 语义反转（缺省=GPU，`=0` 才强制 CPU），任一步失败仍自动回退 CPU readback
+- **构建依赖收进项目 `deps/`**：`D:\Projects\_pyrowave` → `deps/pyrowave`，`_granite_cache` → `deps/granite-cache`，`.gitignore` 忽略；`build-native.bat` 默认 `PYROWAVE_ROOT=..\deps\pyrowave`，CI 解压到 `$GITHUB_WORKSPACE\deps\pyrowave`
+- **csproj 排除 `deps/**`**：Granite 的 SPIR-V 头里带 `.cs` 生成文件，会被 SDK 默认 `**/*.cs` 通配扫进来编译（报「Spv 命名空间已包含 Specification 定义」）
+
+**发布自动化**：打 tag → CI 自动构建 + 创建 Release + 上传安装包 + 同日旧版标 Pre-release（`softprops/action-gh-release` + `gh release edit --prerelease`），本地不再中转上传。
 
 ### 1.1.66 —— 配对流程重做 + 配置文件存储统一
 
