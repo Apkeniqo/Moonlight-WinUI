@@ -93,6 +93,23 @@ public sealed class VideoSurface : IDisposable
     /// <summary>当前内容 HDR 格式：0=SDR，1=HDR10/PQ，2=HLG（性能浮窗显示用）。</summary>
     public int GetHdrFormat() => ML_GetHdrFormat();
 
+    /// <summary>D3D 设备是否已丢失（丢失后画面永久冻结，需要重建视频面）。</summary>
+    public bool IsDeviceLost()
+    {
+        try
+        {
+            return ML_IsDeviceLost() != 0;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     /// <summary>设置串流窗口材质（0=Mica 1=Mica Alt 2=Acrylic 3=无），与主窗口保持一致。</summary>
     public void SetBackdrop(int kind) => SUI_SetBackdrop(kind);
 
@@ -334,6 +351,9 @@ public sealed class VideoSurface : IDisposable
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern int ML_GetHdrFormat();
+
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int ML_IsDeviceLost();
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern int MS_Start(

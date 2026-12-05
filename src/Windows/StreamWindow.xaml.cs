@@ -985,6 +985,7 @@ public sealed partial class StreamWindow : Window
     }
 
     private bool _restarting;
+    private bool _deviceLostReported;
 
     private async System.Threading.Tasks.Task RestartStreamAsync()
     {
@@ -2618,6 +2619,15 @@ public sealed partial class StreamWindow : Window
             if (streamState >= 2)
             {
                 ApplyRemoteCursorMode();
+            }
+
+            // D3D 设备丢失（0x887A0005）后画面会永久冻结，且重启串流也不会自愈：
+            // 提示用户并停止轮询，避免一直黑屏干等
+            if (!_deviceLostReported && _video.IsDeviceLost())
+            {
+                _deviceLostReported = true;
+                ChildDiag("D3D 设备丢失，画面无法继续，提示用户重连");
+                ShowStatus("显卡设备丢失（可能被驱动重置），请关闭串流后重新进入");
             }
 
             // 首帧上屏后把中间的「准备中」浮层收掉

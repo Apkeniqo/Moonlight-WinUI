@@ -283,6 +283,7 @@ struct Renderer
     bool hdrOutput = false;    // 交换链用 10-bit + HDR10 色彩空间（PQ/BT.2020）
     bool hdrContent = false;   // 当前流内容本身是 HDR（主机发了 HDR 元数据/协商了 HDR）
     int hdrFormat = 0;         // 内容 HDR 格式：0=SDR 1=HDR10/PQ 2=HLG（性能浮窗用）
+    std::atomic<bool> deviceLost{false};   // D3D 设备丢失后 Present 全失败，上层要重建视频面
     ID3D11PixelShader* psHdr = nullptr;    // HDR 内容 → PQ 直出
     ID3D11PixelShader* psHdrFromSdr = nullptr;   // SDR 内容 → 转 PQ 输出（避免过曝）
     int swW = 0;
@@ -902,6 +903,17 @@ void PresentFrame()
 
     if (FAILED(phr))
     {
+        // 设备丢失（0x887A0005）之后所有 Present 都会失败，画面永久冻结：
+        // 置标志让上层知道该重建 D3D 设备，而不是一直干等
+        if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET)
+        {
+            if (!g.deviceLost.exchange(true))
+            {
+                Log("!!! D3D 设备丢失（hr=0x%08X），需要重建视频面", (unsigned)phr);
+            }
+            return;
+        }
+
         static std::atomic<int> logged{ 0 };
         if (logged.fetch_add(1) < 3)
         {
@@ -1089,10 +1101,16 @@ __declspec(dllexport) int ML_SetHdrContent(int mode)
     return 0;
 }
 
-// 当前内容 HDR 格式：0=SDR 1=HDR10/PQ 2=HLG（性能浮窗显示用）
+    // 当前内容 HDR 格式：0=SDR 1=HDR10/PQ 2=HLG（性能浮窗显示用）
 __declspec(dllexport) int ML_GetHdrFormat(void)
 {
     return g.hdrFormat;
+}
+
+// D3D 设备是否已丢失（丢了之后 Present 全部失败，上层应重建视频面）
+__declspec(dllexport) int ML_IsDeviceLost(void)
+{
+    return g.deviceLost.load() ? 1 : 0;
 }
 
 // 设 HDR 输出：1 = 10-bit 交换链 + BT.2020/PQ；0 = 8-bit SDR。
@@ -1123,7 +1141,11 @@ __declspec(dllexport) int ML_SetHdrOutput(int enabled)
 
     Log("ML_SetHdrOutput: %d（%s）→ 重建交换链", enabled, wantHdr ? "10-bit + BT.2020/PQ" : "8-bit SDR");
 
-    // 重建交换链：先放掉 rtv 和旧 swap（g.swap 是独立引用，也要放）
+    // 重建交换链前必须先解绑：上下文里还引用着旧 RTV/旧 swap 就 Release，
+    // 会让设备进入 DXGI_ERROR_DEVICE_REMOVED，之后所有 Present 全部失败（画面冻结/黑屏）
+    g.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    g.ctx->Flush();
+
     if (g.rtv) { g.rtv->Release(); g.rtv = nullptr; }
     if (g.swap) { g.swap->Release(); g.swap = nullptr; }
     g_host.swap->Release();
