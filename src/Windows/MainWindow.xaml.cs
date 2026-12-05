@@ -2310,6 +2310,8 @@ public sealed partial class MainWindow : Window
         Pairing.Result result;
         try
         {
+            // 配对阶段还没有主机证书 pin（身份靠 PIN 挑战），临时允许未 pin 的 HTTPS 请求
+            NativeTls.AllowUnpinned = true;
             result = await Pairing.PairAsync(
                 host,
                 pin,
@@ -2324,6 +2326,10 @@ public sealed partial class MainWindow : Window
         {
             PairingLog("配对已被用户取消");
             return (false, "已取消", null);
+        }
+        finally
+        {
+            NativeTls.AllowUnpinned = false;
         }
 
         // 主机对同一个 uniqueid 只保留一个"等待 PIN"的会话，上一次没完成时再配对会 409。

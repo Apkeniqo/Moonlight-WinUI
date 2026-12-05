@@ -2002,7 +2002,7 @@ __declspec(dllexport) int MS_Init(const char* certPemPath, const char* keyPemPat
     // Sunshine 用的是自签证书，链和主机名都不校验；身份由客户端证书证明。
     // 但主机证书必须 pin：同一域名/端口后面可能挂不同机器（FRP 端口映射），
     // 不校验会连到没配对过的那台。指纹来自 hosts.json（配对时记录）。
-    SSL_CTX_set_verify(g_tls, g_pinnedCertSha256.empty() ? SSL_VERIFY_NONE : SSL_VERIFY_PEER, VerifyPinnedCert);
+    SSL_CTX_set_verify(g_tls, SSL_VERIFY_PEER, VerifyPinnedCert);
     SSL_CTX_set_security_level(g_tls, 0); // 兼容老自签证书的弱参数
 
     if (SSL_CTX_use_certificate_chain_file(g_tls, g_certPath.c_str()) != 1)
@@ -2089,10 +2089,16 @@ __declspec(dllexport) int MS_Start(const char* host, int width, int height, int 
         return -4;
     }
 
-    // 主机证书 pin（配对时记录）：空 = 老记录不校验；非空 = 必须匹配，防止连到同域名下的另一台机器
+    // 主机证书 pin（配对时记录）：必须非空并匹配，防止连到同域名下的另一台机器。
+    // 老记录没有指纹时直接拒绝，提示重新配对（不再"静默不校验"）。
     g_pinnedCertSha256 = (serverCertSha256 && *serverCertSha256) ? serverCertSha256 : "";
-    SSL_CTX_set_verify(g_tls, g_pinnedCertSha256.empty() ? SSL_VERIFY_NONE : SSL_VERIFY_PEER, VerifyPinnedCert);
-    SLog("主机证书 pin：%s", g_pinnedCertSha256.empty() ? "(未记录，不校验)" : g_pinnedCertSha256.c_str());
+    if (g_pinnedCertSha256.empty())
+    {
+        Fail("这台电脑没有记录主机证书指纹，请删除后重新配对");
+        return -5;
+    }
+    SSL_CTX_set_verify(g_tls, SSL_VERIFY_PEER, VerifyPinnedCert);
+    SLog("主机证书 pin：%s", g_pinnedCertSha256.c_str());
 
     // 主机的 HTTP 端口（默认 47989）；HTTPS = HTTP - 5。非标准端口的 Sunshine 靠这里对齐，
     // 否则 serverinfo/launch 会连到错误的端口（甚至同 IP 上的另一台主机）。

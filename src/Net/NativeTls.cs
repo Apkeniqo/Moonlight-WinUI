@@ -15,6 +15,28 @@ internal static class NativeTls
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern void PT_SetPinnedCert(string sha256Hex);
 
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void PT_SetAllowUnpinned(int allow);
+
+    /// <summary>配对阶段专用：允许"还没有 pin"的请求通过（身份靠 PIN 挑战证明）。
+    /// 配对结束务必置回 false，否则回到"静默不校验"的老状态。</summary>
+    public static bool AllowUnpinned
+    {
+        set
+        {
+            try
+            {
+                PT_SetAllowUnpinned(value ? 1 : 0);
+            }
+            catch (EntryPointNotFoundException)
+            {
+            }
+            catch
+            {
+            }
+        }
+    }
+
     /// <summary>设置下一次请求要校验的主机证书指纹（hex 小写；空 = 不校验）。
     /// 同一个域名/端口后面可能挂不同机器（FRP 映射），不校验会连到没配对过的那台。</summary>
     public static void SetPinnedCert(string? sha256Hex)

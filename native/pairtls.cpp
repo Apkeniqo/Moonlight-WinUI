@@ -57,9 +57,13 @@ namespace
     std::string g_contextKey;
     bool g_wsaReady = false;
 
-    // 主机证书 pin（hex 小写 SHA256）。空 = 不校验；非空 = 对端证书必须一致。
+    // 主机证书 pin（hex 小写 SHA256）。空 = 未记录；是否放行由 g_allowUnpinned 决定。
     // 同一域名/端口后面可能挂不同机器（FRP 端口映射），不校验会连到没配对过的那台。
     std::string g_pinnedCertSha256;
+
+    // 配对阶段专用：此时还没有 pin，身份靠 PIN 挑战证明，允许未 pin 的请求。
+    // 其它请求默认严格：没有 pin 直接拒绝，避免老记录"静默不校验"。
+    bool g_allowUnpinned = false;
 
     int VerifyPinnedCert(int preverify, X509_STORE_CTX* ctx)
     {
@@ -286,6 +290,11 @@ namespace
         }
 
         // 每次请求前按当前 pin 设校验（SSL_CTX 是复用的，不能只在创建时设一次）
+        if (g_pinnedCertSha256.empty() && !g_allowUnpinned)
+        {
+            SetError(errOut, errCap, "no pinned certificate for host (pair it first)");
+            return -1;
+        }
         SSL_CTX_set_verify(g_context,
                            g_pinnedCertSha256.empty() ? SSL_VERIFY_NONE : SSL_VERIFY_PEER,
                            VerifyPinnedCert);
@@ -478,4 +487,10 @@ extern "C" __declspec(dllexport) int PT_Request(
 extern "C" __declspec(dllexport) void PT_SetPinnedCert(const char* sha256Hex)
 {
     g_pinnedCertSha256 = (sha256Hex && *sha256Hex) ? sha256Hex : "";
+}
+
+// 是否允许"没有 pin 也放行"（仅配对阶段用；配对完成后必须关掉）。
+extern "C" __declspec(dllexport) void PT_SetAllowUnpinned(int allow)
+{
+    g_allowUnpinned = allow != 0;
 }
