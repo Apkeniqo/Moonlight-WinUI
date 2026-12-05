@@ -12,7 +12,6 @@ namespace MoonlightWinUI;
 public sealed class GamepadInput : IDisposable
 {
     // Moonlight 的按键位与 XInput 的 wButtons 完全一致，可直接透传。
-    private const int ButtonGuide = 0x0400;
 
     private readonly VideoSurface _video;
     private readonly DispatcherTimer _timer;

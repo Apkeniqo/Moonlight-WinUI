@@ -106,7 +106,7 @@
                     </StackPanel>
 
                     <!-- 应用页的刷新按钮：与电脑页一样贴右上角、同样式 -->
-                    <Button x:Name="HostRefreshButton" Grid.Row="0"
+                    <Button Grid.Row="0"
                             HorizontalAlignment="Right" VerticalAlignment="Center"
                             Click="HostRefreshButton_Click"
                             ToolTipService.ToolTip="重新读取应用列表">

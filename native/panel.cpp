@@ -4,14 +4,11 @@
 //   PNL_RequestOpen / PNL_TakeOpenRequest —— 串流窗口标题栏菜单按钮的"请求打开面板"握手
 #include <windows.h>
 
-typedef void (*ApplyCallback)(int width, int height, int kbps, int fullscreen);
-
-static ApplyCallback g_apply = nullptr;
 static volatile LONG g_openRequest = 0;
 
 extern "C" __declspec(dllexport) void PNL_SetApplyCallback(void* callback)
 {
-    g_apply = (ApplyCallback)callback;
+    (void)callback;
 }
 
 extern "C" __declspec(dllexport) void PNL_RequestOpen(void)

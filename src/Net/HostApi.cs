@@ -133,63 +133,6 @@ internal static class HostApi
     /// 明文 HTTP 的 /serverinfo 里取主机名（不需要客户端证书），
     /// 配对成功后用来当卡片显示名；拿不到就返回 null（界面用地址）。
     /// </summary>
-    /// <summary>
-    /// 用本机 uniqueid 走**明文** HTTP 读 &lt;PairStatus&gt;。
-    /// 注意：这个字段不可靠 —— 实测同一台主机“证书 HTTPS 请求返回 1、明文请求返回 0”，
-    /// 不能拿它当“已配对”判据；判配对请用客户端证书访问 <see cref="GetAppList"/>。
-    /// 保留仅供快速探测（主机离线/端口不同时能更早失败）。
-    /// </summary>
-    public static async Task<bool> IsPairedAsync(string host, int httpPort = 47989, int timeoutMs = 2500)
-    {
-        try
-        {
-            var uid = ReadClientUniqueId();
-            if (string.IsNullOrWhiteSpace(uid))
-            {
-                return false;
-            }
-
-            using var http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(timeoutMs) };
-            var xml = await http.GetStringAsync(
-                $"http://{host}:{httpPort}/serverinfo?uniqueid={Uri.EscapeDataString(uid)}&uuid={Uri.EscapeDataString(uid)}")
-                .ConfigureAwait(false);
-
-            const string open = "<PairStatus>";
-            const string close = "</PairStatus>";
-            var start = xml.IndexOf(open, StringComparison.Ordinal);
-            if (start < 0)
-            {
-                return false;
-            }
-
-            start += open.Length;
-            var end = xml.IndexOf(close, start, StringComparison.Ordinal);
-            if (end <= start)
-            {
-                return false;
-            }
-
-            return xml[start..end].Trim() == "1";
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static string ReadClientUniqueId()
-    {
-        try
-        {
-            var path = Path.Combine(AppContext.BaseDirectory, "creds", "uniqueid.txt");
-            return File.Exists(path) ? File.ReadAllText(path).Trim() : string.Empty;
-        }
-        catch
-        {
-            return string.Empty;
-        }
-    }
-
     public static async Task<string?> GetHostnameAsync(string host, int httpPort = 47989, int timeoutMs = 2500)
     {
         try

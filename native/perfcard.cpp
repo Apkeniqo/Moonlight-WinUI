@@ -20,8 +20,6 @@ HWND g_owner = nullptr;
 HWND g_card = nullptr;
 
 int g_pos = 0;
-int g_items = 0x3F;
-int g_cornerSingle = 1;
 double g_opacity = 1.0;
 int g_topmost = 0;   // 全屏时置 1：卡片要压在整屏串流窗口上面
 
@@ -327,8 +325,8 @@ extern "C" __declspec(dllexport) void PERF_Init(void* ownerRoot)
 extern "C" __declspec(dllexport) void PERF_SetConfig(int pos, int items, int cornerSingle, double opacity)
 {
     g_pos = pos;
-    g_items = items;
-    g_cornerSingle = cornerSingle ? 1 : 0;
+    (void)items;
+    (void)cornerSingle;
     g_opacity = opacity < 0.25 ? 0.25 : (opacity > 1.0 ? 1.0 : opacity);
 
     if (g_card)

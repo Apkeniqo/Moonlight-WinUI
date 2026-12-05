@@ -355,21 +355,6 @@ internal sealed partial class ControlWindow : Window
         _fullScreen.Toggled += (_, _) => Diag($"toggle 全屏={_fullScreen.IsOn} t={Environment.TickCount64}");
     }
 
-    /// <summary>在屏幕坐标 (x, y) 处显示（调用方算好画面正中的左上角）。</summary>
-    public bool IsOpen => !_closing && _root is not null && IsWindowVisibleHwnd();
-
-    private bool IsWindowVisibleHwnd()
-    {
-        try
-        {
-            var h = PanelHwnd;
-            return h != IntPtr.Zero && IsWindowVisible(h);
-        }
-        catch { return false; }
-    }
-
-    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
-
     // 弹窗生命周期诊断：写 popup-diag.log。崩溃时至少能看出最后一步走到哪。
     /// <summary>读取主机当前显示缩放与档位（主机不支持/离线时禁用下拉）。</summary>
     private async Task LoadHostScaleAsync()
@@ -464,8 +449,13 @@ internal sealed partial class ControlWindow : Window
     {
         try
         {
+            // 日志统一写 %LOCALAPPDATA%\MoonlightForPC（安装版 exe 目录不可写）
+            var dir = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "MoonlightForPC");
+            System.IO.Directory.CreateDirectory(dir);
             System.IO.File.AppendAllText(
-                System.IO.Path.Combine(AppContext.BaseDirectory, "popup-diag.log"),
+                System.IO.Path.Combine(dir, "popup-diag.log"),
                 $"{DateTime.Now:HH:mm:ss.fff} {line}{Environment.NewLine}");
         }
         catch { }
@@ -705,16 +695,6 @@ internal sealed partial class ControlWindow : Window
             _scale.ScaleX = 1;
             _scale.ScaleY = 1;
         }
-    }
-
-    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-
-    /// <summary>隐藏面板（不销毁窗口，下次直接复用）。</summary>
-    public void HidePanel()
-    {
-        try { _focusWatch?.Stop(); } catch { }
-        try { ShowWindow(PanelHwnd, 0 /* SW_HIDE */); } catch { }
-        _closing = false;
     }
 
     private void AnimateCloseThenDone(Action done)

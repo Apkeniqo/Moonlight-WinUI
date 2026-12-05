@@ -43,12 +43,6 @@ internal static class NativeKeyboardHook
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandle(string? moduleName);
 
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
-
-    /// <summary>当前前台窗口句柄（钩子里判断"我们的窗口是不是在前台"）。</summary>
-    public static IntPtr ForegroundWindow => GetForegroundWindow();
-
     /// <summary>返回 true 表示已经处理并吞掉该按键（不再交给系统）。</summary>
     public static Func<int, bool, bool>? ShouldSwallowKey;
 

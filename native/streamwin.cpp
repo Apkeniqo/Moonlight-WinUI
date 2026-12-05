@@ -18,7 +18,6 @@
 extern "C" {
 int  ML_HostChildWin32(void* parent, int w, int h);
 void ML_Resize(int w, int h);
-int  ML_ApplyCursor(void);
 void ML_SetGearEnabled(int enabled);
 void PERF_Reposition(void);
 void PNL_RequestOpen(void);
@@ -1343,32 +1342,12 @@ extern "C" __declspec(dllexport) void SUI_Destroy(void)
     g_closed = false;
 }
 
-extern "C" __declspec(dllexport) void SUI_SetTitle(const wchar_t* title)
-{
-    if (g_win && title)
-    {
-        g_title = title;
-        SetWindowTextW(g_win, title);
-    }
-}
-
 extern "C" __declspec(dllexport) void SUI_SetFullscreen(int fullscreen)
 {
     if (g_win && (fullscreen != 0) != g_fullscreen)
     {
         ToggleFullscreen(g_win);
     }
-}
-
-extern "C" __declspec(dllexport) int SUI_ToggleFullscreen(void)
-{
-    if (!g_win)
-    {
-        return 0;
-    }
-
-    ToggleFullscreen(g_win);
-    return g_fullscreen ? 1 : 0;
 }
 
 extern "C" __declspec(dllexport) void* SUI_GetHwnd(void)
