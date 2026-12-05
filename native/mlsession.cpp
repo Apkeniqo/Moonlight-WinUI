@@ -1145,8 +1145,6 @@ static uint32_t g_cursorUpdates = 0;
 // ---- 手柄震动回调（P2）：保存到全局，C# 侧轮询后用 XInput 输出 ----
 static std::atomic<uint16_t> g_rumbleLow{ 0 };
 static std::atomic<uint16_t> g_rumbleHigh{ 0 };
-static std::atomic<uint16_t> g_triggerLeft{ 0 };
-static std::atomic<uint16_t> g_triggerRight{ 0 };
 
 static void ClRumble(unsigned short controllerNumber, unsigned short lowFreqMotor, unsigned short highFreqMotor)
 {
@@ -1158,8 +1156,8 @@ static void ClRumble(unsigned short controllerNumber, unsigned short lowFreqMoto
 static void ClRumbleTriggers(uint16_t controllerNumber, uint16_t leftTriggerMotor, uint16_t rightTriggerMotor)
 {
     (void)controllerNumber;
-    g_triggerLeft = leftTriggerMotor;
-    g_triggerRight = rightTriggerMotor;
+    (void)leftTriggerMotor;
+    (void)rightTriggerMotor;
 }
 
 void ClCursorUpdate(const LI_CURSOR_UPDATE* update)

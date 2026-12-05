@@ -486,11 +486,6 @@ extern "C" __declspec(dllexport) void HudGetGear(int* x, int* y)
     if (y) { *y = g_hud.gearY; }
 }
 
-extern "C" __declspec(dllexport) void HudClickGear(void)
-{
-    InterlockedExchange(&g_gearClicked, 1);
-}
-
 extern "C" __declspec(dllexport) int HudTakeGearClick(void)
 {
     return InterlockedExchange(&g_gearClicked, 0) != 0 ? 1 : 0;
@@ -507,7 +502,7 @@ extern "C" __declspec(dllexport) int HudHitGear(int x, int y)
     if (x >= g_hud.gearX && x < g_hud.gearX + size &&
         y >= g_hud.gearY && y < g_hud.gearY + size)
     {
-        return 1;   // 只是命中测试，不产生点击（点击由 WM_LBUTTONUP 里的 HudClickGear 触发）
+        return 1;   // 只是命中测试，不产生点击（点击由 WM_LBUTTONUP 直接置位 g_gearClicked）
     }
 
     return 0;

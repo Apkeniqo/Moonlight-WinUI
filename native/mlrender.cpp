@@ -53,7 +53,6 @@ void HudSetText(const wchar_t* text, float opacity, float x, float y);
 void HudSetGear(int x, int y, int visible);
 int  HudTakeGearClick(void);
 int  HudHitGear(int x, int y);
-void HudClickGear(void);
 void HudGetGear(int* x, int* y);
 void HudSetGearVisible(int visible);
 void HudSetGear(int x, int y, int visible);
@@ -1296,7 +1295,6 @@ void HudSetText(const wchar_t* text, float opacity, float x, float y);
 void HudSetGear(int x, int y, int visible);
 int  HudTakeGearClick(void);
 int  HudHitGear(int x, int y);
-void HudClickGear(void);
 void HudGetGear(int* x, int* y);
 void HudSetGearVisible(int visible);
 void HudSetGear(int x, int y, int visible);
@@ -1317,9 +1315,7 @@ int MS_SendKey(int vk, int down, int modifiers);
 
 namespace {
 
-// 键盘状态与修饰键
-static bool g_keyDown[256] = {};
-
+// 键盘修饰键
 static int KeyModifiers();
 
 static ULONGLONG g_lastBtnUpTick = 0;
@@ -1361,14 +1357,6 @@ static void EnsureKeyboardHook()
     g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHookProc, GetModuleHandleW(nullptr), 0);
 }
 
-static void RemoveKeyboardHook()
-{
-    if (g_kbHook)
-    {
-        UnhookWindowsHookEx(g_kbHook);
-        g_kbHook = nullptr;
-    }
-}
 static int KeyModifiers()
 {
     int mods = 0;
@@ -1465,35 +1453,6 @@ void GearShow(bool show)
 
     g_gearShown = show;
     HudSetGearVisible(show ? 1 : 0);
-}
-
-void GearDockToEdge(int w, int h, int mx, int my)
-{
-    const int size = 44;
-    const int margin = 12;
-
-    int best = 0;
-    int bestDist = w - mx;
-    if (mx < bestDist) { bestDist = mx; best = 1; }
-    if (my < bestDist) { bestDist = my; best = 2; }
-    if (h - my < bestDist) { best = 3; }
-
-    g_gearDockSide = best;
-
-    int x = mx;
-    int y = my;
-    switch (best)
-    {
-    case 0: x = w - size - margin; break;
-    case 1: x = margin; break;
-    case 2: y = margin; break;
-    default: y = h - size - margin; break;
-    }
-
-    x = (int)max((int)margin, min(x, w - size - margin));
-    y = (int)max((int)margin, min(y, h - size - margin));
-    HudSetGear(x, y, 1);
-    g_gearLastHover = GetTickCount64();
 }
 
 bool GearNear(int mx, int my, int w, int h)
@@ -2384,27 +2343,6 @@ extern "C" __declspec(dllexport) void ML_SetPointerLock(int locked)
     }
 }
 
-extern "C" __declspec(dllexport) int ML_ApplyCursor(void)
-{
-    // 同上：形状没变就别重建，否则每次调用都漏一个 HCURSOR
-    int visible = 1, id = -1, w = 0, h = 0, hx = 0, hy = 0;
-    MS_CursorInfo(&visible, &id, &w, &h, &hx, &hy);
-
-    if (visible && id != g_host.cursorId)
-    {
-        int built = -1;
-        HCURSOR cur = BuildCursorFromHost(&built);
-        if (cur)
-        {
-            if (g_host.cursor) { DestroyCursor(g_host.cursor); }
-            g_host.cursor = cur;
-            g_host.cursorId = built;
-        }
-    }
-
-    SetCursor(g_host.cursor);
-    return g_host.cursor ? 1 : 0;
-}
 extern "C" __declspec(dllexport) void ML_SetGearEnabled(int enabled)
 {
     g_gearEnabled = enabled != 0;
