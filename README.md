@@ -5,7 +5,7 @@
 **Windows 上的 Moonlight / Sunshine 串流客户端**
 WinUI 3 界面 + 原生 Win32 渲染窗口
 
-![version](https://img.shields.io/badge/version-1.1.66-blue)
+![version](https://img.shields.io/badge/version-1.1.72.1-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
@@ -58,7 +58,8 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 | 能力 | 说明 |
 |---|---|
 | 视频解码 | H.264 / HEVC / AV1，D3D11VA 硬件解码 + 软件回退 |
-| PyroWave（实验） | 帧内编码实验路径，**需要 Foundation Sunshine**；解码器输出直接上屏，GPU 零拷贝（Y/Cb/Cr 三张共享纹理，Vulkan → D3D11）默认关闭，设 `ML_PYROWAVE_GPU=1` 启用，否则走 CPU 回读 |
+| HDR | HDR10（PQ）与 HLG：10-bit 交换链 + BT.2020/PQ 输出；SDR 内容自动 SDR→PQ（203 nits 参考白），HLG 走反 OETF→线性→PQ，HDR10 直出；性能浮窗显示当前 HDR 格式 |
+| PyroWave（实验） | 帧内编码实验路径，**需要 Foundation Sunshine**；解码器输出直接上屏，GPU 零拷贝（Y/Cb/Cr 三张共享纹理，Vulkan → D3D11）**默认启用**，想强制走 CPU 回读设 `ML_PYROWAVE_GPU=0`；主机颜色契约不满足 HDR 时自动降级 SDR 并提示 |
 | 音频 | Opus 解码 → WASAPI 共享模式输出 |
 | 分辨率 | 运行时动态切换（`0x5506`），可单独调整码率而不重连 |
 | 画面 | 保持宽高比、黑边填充窗口材质、窗口 / 全屏切换 |
@@ -66,6 +67,9 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 | 光标 | 本地光标模式（主机推送形状）与视频内合成两种方式 |
 | 剪贴板 | 文本与图片双向同步（`0x5508`） |
 | 触控 | 多点触控：`WM_TOUCH` + `WM_POINTER*` 双路径上报（坐标按视频区归一化） |
+| 非标准端口 | RTSP / 视频 / 控制 / 音频端口全部按主机返回解析，HTTPS 端口按 HTTP 端口 −5 推导；同 IP 不同端口的多个主机可共存 |
+| 主机证书 pinning | 配对时记录主机证书 SHA-256，之后每个请求校验证书，未 pin 一律拒绝（仅配对阶段放行），防止连到同域名下未配对的另一台机器 |
+| 降级提示 | 硬件解码回退软解、PyroWave GPU 回退、HDR 降级等事件显示为画面中下方胶囊提示（淡入淡出、不压暗画面） |
 | 性能浮窗 | FPS / 码率 / 网络延迟 / 丢包 / 解码耗时，位置与透明度可调 |
 | 断线重连 | 主机退出或网络中断后自动重连（5 次），带遮罩进度提示 |
 
@@ -100,10 +104,10 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 
 ```powershell
 # 静默安装到默认路径
-MoonlightForPC-Setup-1.1.66.exe /silent
+MoonlightForPC-Setup-1.1.72.1.exe /silent
 
 # 静默安装到指定路径
-MoonlightForPC-Setup-1.1.66.exe /silent /dir="D:\Apps\Moonlight For PC"
+MoonlightForPC-Setup-1.1.72.1.exe /silent /dir="D:\Apps\Moonlight For PC"
 
 # 卸载
 & "C:\Program Files\Moonlight For PC\Uninstall.exe" /uninstall
@@ -240,8 +244,9 @@ HTTP 侧接口：
 - **仅支持 Windows x64**；
 - **无手柄输入**（XInput / DInput 尚未实现）；
 - **无 mDNS 自动发现**，主机需手动添加；
-- **HDR 与麦克风**尚未支持；
-- **PyroWave GPU 零拷贝默认关闭**：需设环境变量 `ML_PYROWAVE_GPU=1` 启用，默认走 CPU 回读（更稳）；
+- **麦克风**尚未支持（扬声器输出已支持）；
+- **PyroWave GPU 零拷贝默认启用**：想强制走 CPU 回读设环境变量 `ML_PYROWAVE_GPU=0`；
+- **系统无 GPU 时不支持**：设备管理器禁用显卡后 D3D 设备无法建立，软件解码即使解出帧也无法上屏；
 - **安装包未做代码签名**：SmartScreen 会提示「未知发布者」，选择「仍要运行」即可（正在申请 SignPath / Azure Trusted Signing）；
 - **设置保存在三个候选位置**：`%LOCALAPPDATA%\MoonlightForPC` → `%TEMP%\MoonlightForPC` → 程序目录，取第一个可写的。
 
@@ -251,7 +256,9 @@ HTTP 侧接口：
 |---|---|
 | 代码签名（SignPath / Azure Trusted Signing） | 准备中 |
 | 手柄支持（XInput / DInput） | 规划中 |
-| HDR 支持 | 规划中 |
+| HDR 支持（HDR10 / HLG） | **已完成**（1.1.72.1） |
+| 主机证书 pinning | **已完成**（1.1.72.1） |
+| mDNS 主机发现 | 规划中 |
 | 麦克风支持 | 规划中 |
 
 ## 许可证
