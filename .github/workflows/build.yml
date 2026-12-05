@@ -32,7 +32,7 @@ jobs:
           $asset = $rel.assets | Where-Object { $_.name -eq 'pyrowave-deps.zip' } | Select-Object -First 1
           if (-not $asset) { throw 'pyrowave-deps.zip asset not found' }
           Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "$env:RUNNER_TEMP\pyrowave-deps.zip"
-          Expand-Archive -Path "$env:RUNNER_TEMP\pyrowave-deps.zip" -DestinationPath "$env:GITHUB_WORKSPACE\..\_pyrowave" -Force
+          Expand-Archive -Path "$env:RUNNER_TEMP\pyrowave-deps.zip" -DestinationPath "$env:GITHUB_WORKSPACE\deps\pyrowave" -Force
 
       - name: Build moonlight-common-c
         shell: cmd
@@ -43,7 +43,7 @@ jobs:
         shell: cmd
         working-directory: native
         env:
-          PYROWAVE_ROOT: ${{ github.workspace }}\..\_pyrowave
+          PYROWAVE_ROOT: ${{ github.workspace }}\deps\pyrowave
         run: build-native.bat
 
       - name: Build app + installer
