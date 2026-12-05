@@ -19,10 +19,8 @@ extern "C" {
 int  ML_HostChildWin32(void* parent, int w, int h);
 void ML_Resize(int w, int h);
 void ML_SetGearEnabled(int enabled);
-void PERF_Reposition(void);
 void PNL_RequestOpen(void);
 void HudMoveNow(void);
-void PERF_SetTopmost(int on);
 }
 
 // 串流窗口移动/缩放时同步回调 C#（面板实时跟随用，比轮询更跟手）
@@ -1050,7 +1048,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         ResizeVideo();
         HudMoveNow();
         if (g_moveCallback) { g_moveCallback(); }   // 缩放时也让面板实时跟随
-        PERF_Reposition();
+        // (性能卡片已移除)
         PositionMenuButton();
         if (g_statusWin && IsWindowVisible(g_statusWin)) { LayoutStatusOverlay(); }
         return 0;
@@ -1119,16 +1117,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         HudMoveNow();   // 性能栏立即跟随（比等下一帧 HudDraw 更跟手）
         PositionMenuButton();
         CenterFollowWindow();
-        PERF_Reposition();   // 性能卡片跟随窗口实时定位
+        // (性能卡片已移除)   // 性能卡片跟随窗口实时定位
         if (g_moveCallback) { g_moveCallback(); }   // 通知 C# 重新定位控制面板
         break;
 
     case WM_ACTIVATE:
         // 性能栏始终置顶：焦点切走后也要保持可见（用户要求），不再随激活状态降级
-        PERF_SetTopmost(1);
+        // (性能卡片已移除)
         PositionMenuButton();
         CenterFollowWindow();
-        PERF_Reposition();
+        // (性能卡片已移除)
         if (g_moveCallback) { g_moveCallback(); }
         break;
 
@@ -1436,7 +1434,7 @@ extern "C" __declspec(dllexport) void SUI_SetVideoAspect(int width, int height)
         }
 
         ResizeVideo();
-        PERF_Reposition();
+        // (性能卡片已移除)
     }
 }
 extern "C" __declspec(dllexport) void SUI_SetFollowWindow(void* panel)

@@ -1090,7 +1090,7 @@ public sealed partial class StreamWindow : Window
 
     private bool _firstFrameShown;
     private GamepadInput? _gamepad;
-    private DispatcherTimer? _perfCardTimer;
+    private DispatcherTimer? _perfCardTimer;   // 已停用：性能卡片改由 WinUI PerfOverlay 承载
     private bool _closed;   // StreamWindow 已关闭：所有定时器回调必须提前退出
     private DispatcherTimer? _renderWatchdog;   // Rendering 停摆时的兜底驱动
     private long _lastCompositionTickMs;        // 只由 CompositionTarget.Rendering 更新
@@ -1101,82 +1101,6 @@ public sealed partial class StreamWindow : Window
     private bool _suppressClipboardSend;
     private string _lastClipboardText = string.Empty;
     private int _clipboardChangeToken;
-
-    /// <summary>按设置刷新性能卡片（500ms）。</summary>
-    private void StartPerfCard()
-    {
-        if (_video is null)
-        {
-            return;
-        }
-
-        var pos = _settings.ShowPerformanceOverlay ? Math.Clamp(_settings.OverlayPosition, 0, 5) : 5;
-        if (!_settings.ShowPerformanceOverlay)
-        {
-            _video.PerfUpdate(Array.Empty<string>(), true);
-            return;
-        }
-
-        _video.PerfInit(_video.StreamWindowHandle);
-        _video.PerfConfig(pos, _settings.OverlayItems, _settings.OverlayCornerSingleLine, _settings.OverlayOpacity);
-
-        _perfCardTimer?.Stop();
-        _perfCardTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
-        _perfCardTimer.Tick += (_, _) =>
-        {
-            // 关窗后 _video 会被 Dispose/置空，这一拍必须自己退出（定时器里抛异常 = 闪退）
-            if (_closed || _video is null)
-            {
-                _perfCardTimer?.Stop();
-                return;
-            }
-
-            try
-            {
-                var p = _video.GetPerf();
-                var single = pos == 1 || pos == 4 || _settings.OverlayCornerSingleLine;
-                var lines = new List<string>(7);
-
-                // 分辨率（显示项目 bit 6）：流尺寸实时取，动态改分辨率会跟着变
-                if ((_settings.OverlayItems & 64) != 0)
-                {
-                    _video.RefreshStreamSize();
-                    lines.Add(_video.StreamWidth > 0 && _video.StreamHeight > 0
-                        ? $"{_video.StreamWidth}×{_video.StreamHeight}"
-                        : $"{_settings.Width}×{_settings.Height}");
-                }
-
-                if ((_settings.OverlayItems & 1) != 0) { lines.Add($"{p.Fps:F0} fps"); }
-                if ((_settings.OverlayItems & 2) != 0)
-                {
-                    var (vc, hw) = _video.GetVideoInfo();
-                    var name = vc switch { 1 => "H264", 2 => "HEVC", 3 => "AV1", _ => _settings.Codec == 2 ? "HEVC" : _settings.Codec == 1 ? "H264" : "AV1" };
-                    lines.Add(hw ? name : "CPU");
-                }
-
-                if ((_settings.OverlayItems & 4) != 0) { lines.Add($"编码/解码：{p.EncodeMs:F1} ms/{p.DecodeMs:F1} ms"); }
-                if ((_settings.OverlayItems & 8) != 0) { lines.Add($"网络：{p.RttMs:F1} ms"); }
-                if ((_settings.OverlayItems & 16) != 0) { lines.Add($"丢包：{p.LossPercent:F1}%"); }
-                if ((_settings.OverlayItems & 32) != 0) { lines.Add($"{p.BitrateKbps / 1000.0:F1} Mbps"); }
-
-                // 性能信息改为画在视频画面上（HUD），不再用独立置顶卡片
-                _video.PerfUpdate(Array.Empty<string>(), true);
-            }
-            catch
-            {
-                // 定时器回调里绝不能把异常抛出去
-                _perfCardTimer?.Stop();
-            }
-        };
-        _perfCardTimer.Start();
-
-        // 手柄输入（P1）+ 震动（P2）
-        if (_gamepad is null && _video is not null)
-        {
-            _gamepad = new GamepadInput(_video);
-            _gamepad.Start();
-        }
-    }
 
     private bool _testResDone;
     private VideoSurface.PanelApplyDelegate? _panelApplyDelegate;
@@ -1886,7 +1810,6 @@ public sealed partial class StreamWindow : Window
                 _video.SetBackdrop(_settings.BackdropKind);   // 串流窗口材质跟主窗口一致
                 _video.SetLoggingEnabled(MainWindow.LoggingEnabled);   // 跟随设置页的诊断日志开关
                 _video.SetMoveCallback(RepositionPanelNow);   // 窗口一移动就实时挪面板
-                StartPerfCard();   // 性能信息卡片（原生分层窗口，设置里可配位置/项目）
             }
 
             if (rc2 == 0)
@@ -2095,8 +2018,8 @@ public sealed partial class StreamWindow : Window
         var (_, perfHw) = _video.GetVideoInfo();
         var perfAccel = perfHw ? "GPU" : "CPU";
         PerfCodec.Text = p.EncodeMs > 0
-            ? $"{decoder} ({perfAccel}) · 编解码 {p.EncodeMs:F1} / {p.DecodeMs:F1} ms"
-            : $"{decoder} ({perfAccel}) · 编解码 — / {p.DecodeMs:F1} ms";
+            ? $"{decoder} ({perfAccel}) · 编解码 {p.EncodeMs:F1} / {p.DecodeMs:F1} ms · 帧延迟 {p.FrameLatencyMs:F1} ms"
+            : $"{decoder} ({perfAccel}) · 编解码 — / {p.DecodeMs:F1} ms · 帧延迟 {p.FrameLatencyMs:F1} ms";
 
         PerfRtt.Text = $"网络 {p.RttMs:F1} ms";
         PerfLoss.Text = $"丢包 {p.LossPercent:F1}%";

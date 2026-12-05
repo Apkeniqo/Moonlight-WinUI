@@ -58,7 +58,7 @@ extern "C" void ML_PushPacket(const void* data, int len);
 extern "C" int ML_SetVideoFormat(int mlcFormat);
 
 // mlrender.cpp：解码统计（帧数 / 上一帧解码耗时 ms）
-extern "C" void ML_Stats(int* decodedFrames, double* lastDecodeMs);
+extern "C" void ML_Stats(int* decodedFrames, double* lastDecodeMs, double* lastFrameLatencyMs);
 // mlaudio.cpp：Opus 多流解码 + WASAPI 播放
 extern "C" int MA_Init(int audioConfiguration, const OPUS_MULTISTREAM_CONFIGURATION* cfg);
 extern "C" void MA_Start(void);
@@ -2231,14 +2231,15 @@ __declspec(dllexport) void MS_Perf(float* out)
         return;
     }
 
-    for (int i = 0; i < 6; i++)
+    for (int i = 0; i < 7; i++)
     {
         out[i] = 0;
     }
 
     int decodedFrames = 0;
     double lastDecodeMs = 0;
-    ML_Stats(&decodedFrames, &lastDecodeMs);
+    double frameLatencyMs = 0;
+    ML_Stats(&decodedFrames, &lastDecodeMs, &frameLatencyMs);
 
     const double now = PerfNowSeconds();
     const uint64_t bytes = (uint64_t)LiGetRTPVideoBytesReceived();
@@ -2274,6 +2275,7 @@ __declspec(dllexport) void MS_Perf(float* out)
     out[3] = rtt / 2.0f;    // MLC 给的是 RTT，单向按一半估
     out[4] = (float)LiGetEstimatedVideoFrameLossPercentage();
     out[5] = g_perfKbps;
+    out[6] = (float)frameLatencyMs;   // 单帧客户端延迟（解码 + 上屏）
 }
 
 } // extern "C"

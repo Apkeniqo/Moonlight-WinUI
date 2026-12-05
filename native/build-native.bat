@@ -26,7 +26,7 @@ cl /nologo /LD /MD /utf-8 /EHsc /std:c++17 /W3 /O2 ^
    /I"%PYRO%" ^
    /I"%PYRO%\third_party\Granite" ^
    /I"%PYRO%\third_party\Granite\third_party\khronos\vulkan-headers\include" ^
-   mlrender.cpp mlsession.cpp mlaudio.cpp hud.cpp streamwin.cpp panel.cpp perfcard.cpp ^
+   mlrender.cpp mlsession.cpp mlaudio.cpp hud.cpp streamwin.cpp panel.cpp ^
    "%OPENSSL%\include\openssl\applink.c" ^
    /Fe:mlrender.dll /link ^
    /LIBPATH:"%LIBS%\lib\x64" ^
