@@ -56,3 +56,36 @@ jobs:
           name: MoonlightForPC-Setup
           path: dist/MoonlightForPC-Setup-*.exe
           if-no-files-found: error
+
+      # 推 v* tag 时由 CI 直接发 Release：产物不用下载到本地再传一遍
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/MoonlightForPC-Setup-*.exe
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # 同一天发布的版本里只把最新一条标为正式版，其余标 Pre-release
+      - name: Mark same-day older releases as prerelease
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $current = "${{ github.ref_name }}"
+          $releases = gh release list --limit 20 --json tagName,createdAt,isPrerelease,isDraft | ConvertFrom-Json
+          $me = $releases | Where-Object { $_.tagName -eq $current } | Select-Object -First 1
+          if (-not $me) { Write-Output "current release not found"; exit 0 }
+          $myDay = ([datetime]$me.createdAt).ToUniversalTime().Date
+          foreach ($r in $releases) {
+            if ($r.tagName -eq $current -or $r.isPrerelease -or $r.isDraft) { continue }
+            $day = ([datetime]$r.createdAt).ToUniversalTime().Date
+            if ($day -eq $myDay) {
+              gh release edit $r.tagName --prerelease
+              Write-Output "marked $($r.tagName) prerelease"
+            }
+          }
