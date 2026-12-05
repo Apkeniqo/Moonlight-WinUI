@@ -36,6 +36,14 @@ WinUI 3 界面 + 原生 Win32 渲染窗口
 Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接运行
 [Sunshine](https://github.com/LizardByte/Sunshine) 的主机进行低延迟串流。
 
+**推荐服务端**：
+
+| 服务端 | 推荐度 | 说明 |
+|---|---|---|
+| [Foundation Sunshine](https://github.com/AlkaidLab/foundation-sunshine) | **首选** | 本项目的全部扩展能力（PyroWave、动态分辨率、剪贴板、显示缩放、性能指标）都以它为准开发；PyroWave 只有它支持 |
+| [LizardByte Sunshine](https://github.com/LizardByte/Sunshine) | 可用 | 标准 Moonlight 协议，基础串流、配对、应用列表正常；PyroWave 等实验特性不可用 |
+| NVIDIA GameStream | 兼容 | 老版本主机端协议，功能受限（无动态分辨率、无剪贴板同步） |
+
 - **界面层**：WinUI 3（Windows App SDK 1.7），原生 Mica / Acrylic 材质、系统标题栏深色适配、卡片式电脑与应用列表；
 - **渲染层**：独立的原生 Win32 窗口承载视频（D3D11VA 硬解 + D3D11 纹理上屏），避免 XAML 合成开销，保证延迟与稳定性；实验性的 PyroWave 路径支持 Vulkan 解码结果零拷贝进 D3D11 共享纹理；
 - **会话层**：复用 [`moonlight-common-c`](https://github.com/moonlight-stream/moonlight-common-c)，支持动态分辨率、剪贴板同步等扩展能力；
@@ -48,7 +56,7 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 | 能力 | 说明 |
 |---|---|
 | 视频解码 | H.264 / HEVC / AV1，D3D11VA 硬件解码 + 软件回退 |
-| PyroWave（实验） | 帧内编码实验路径：解码器输出直接上屏；GPU 零拷贝（Y/Cb/Cr 三张共享纹理，Vulkan → D3D11）默认关闭，设 `ML_PYROWAVE_GPU=1` 启用，否则走 CPU 回读 |
+| PyroWave（实验） | 帧内编码实验路径，**需要 Foundation Sunshine**；解码器输出直接上屏，GPU 零拷贝（Y/Cb/Cr 三张共享纹理，Vulkan → D3D11）默认关闭，设 `ML_PYROWAVE_GPU=1` 启用，否则走 CPU 回读 |
 | 音频 | Opus 解码 → WASAPI 共享模式输出 |
 | 分辨率 | 运行时动态切换（`0x5506`），可单独调整码率而不重连 |
 | 画面 | 保持宽高比、黑边填充窗口材质、窗口 / 全屏切换 |
@@ -100,6 +108,8 @@ MoonlightForPC-Setup-1.1.65.exe /silent /dir="D:\Apps\Moonlight For PC"
 ```
 
 ## 快速开始
+
+> 主机端推荐 [Foundation Sunshine](https://github.com/AlkaidLab/foundation-sunshine)（见上方对比表）。
 
 1. 在**主机**上安装并启动 Sunshine，添加需要串流的应用；
 2. 打开 Moonlight For PC → 点击「配对电脑」→ 输入主机 IP；
