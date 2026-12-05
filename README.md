@@ -123,6 +123,7 @@ MoonlightForPC-Setup-1.1.65.exe /silent /dir="D:\Apps\Moonlight For PC"
 - Visual Studio 2022+（.NET 桌面开发 + 使用 C++ 的桌面开发 + Windows SDK）
 - .NET 8 SDK
 - CMake（编译 `moonlight-common-c` 时使用，VS 安装目录自带）
+- PyroWave（可选，实验性帧内编码）：源码树放到仓库同级的 `_pyrowave`，或从 CI 依赖包解压；不装也能构建（`build-native.bat` 需要它，见下方 CI 说明）
 
 ### 1. 编译原生层
 
@@ -153,17 +154,42 @@ powershell -ExecutionPolicy Bypass -File tools\package-release.ps1
 
 产物输出到 `dist\MoonlightForPC-Setup-<version>.exe`。
 
+### 4. GitHub Actions（CI）
+
+推送到 `main` 或手动触发 `build` workflow 即可在云端完整构建：
+
+```text
+.github/workflows/build.yml
+  checkout → .NET 8 → 下载 PyroWave 依赖 → build-mlc.bat
+  → build-native.bat → package-release.ps1 → 上传安装包 artifact
+```
+
+PyroWave 的源码与 Granite 子模块体积很大，不放进仓库。CI 从 release tag
+`pyrowave-deps-v1` 下载 `pyrowave-deps.zip`（头文件 + 预编译静态库），解压到仓库同级的
+`_pyrowave` 目录后构建。改了 PyroWave 版本时用脚本重新生成依赖包：
+
+```powershell
+pwsh -File tools\bundle-pyrowave-deps.ps1   # 产物：dist\pyrowave-deps.zip
+```
+
+再把新包替换到 `pyrowave-deps-v1` 这个 release 的 asset 上。
+
 ## 项目结构
 
 ```
 MoonlightWinUI (C# / WinUI 3)
 ├── App.xaml(.cs)          应用入口、单实例互斥、Splash 与窗口启动
+├── .github/workflows/     GitHub Actions 构建流水线
 ├── src/
 │   ├── Windows/           主窗口、串流窗口、控制面板
 │   ├── Net/               主机 HTTP 与配对（HostApi / Pairing / NativeTls / HostStore / WakeOnLan）
 │   ├── Streaming/         串流封装与设置（VideoSurface / StreamSettings / GamepadInput / ScreenInfo）
 │   ├── Ui/                应用卡片与布局面板（FluentCard / HorizontalGridPanel / AdaptiveWrapPanel）
 │   └── Interop/           Win32 输入与窗口子类化
+├── tools/
+│   ├── installer/         安装器（单文件 exe，内嵌应用包）
+│   ├── package-release.ps1        全量清理 + 编译 + 打包
+│   └── bundle-pyrowave-deps.ps1   生成 CI 用的 PyroWave 依赖包
 ├── docs/                  开发文档（HANDOFF / CARD-LAYOUT / PROGRESS）与截图
 └── native/
     ├── mlrender.cpp       D3D11 解码、纹理上屏、子窗口与输入（含触控/鼠标转发）
@@ -200,12 +226,16 @@ HTTP 侧接口：
 - **无手柄输入**（XInput / DInput 尚未实现）；
 - **无 mDNS 自动发现**，主机需手动添加；
 - **多点触控依赖输入源**：客户端同时处理 `WM_TOUCH` 与 `WM_POINTER*` 两条上报路径，但触摸设备或转发层只产生单点时，系统侧只会派发一个触点；
-- **HDR 与麦克风**尚未支持。
+- **HDR 与麦克风**尚未支持；
+- **PyroWave GPU 零拷贝默认关闭**：需设环境变量 `ML_PYROWAVE_GPU=1` 启用，默认走 CPU 回读（更稳）；
+- **安装包未做代码签名**：SmartScreen 会提示「未知发布者」，选择「仍要运行」即可（正在申请 SignPath / Azure Trusted Signing）；
+- **设置保存在三个候选位置**：`%LOCALAPPDATA%\MoonlightForPC` → `%TEMP%\MoonlightForPC` → 程序目录，取第一个可写的。
 
 ## 路线图
 
 | 功能 | 状态 |
 |---|---|
+| 代码签名（SignPath / Azure Trusted Signing） | 准备中 |
 | 手柄支持（XInput / DInput） | 规划中 |
 | HDR 支持 | 规划中 |
 | 麦克风支持 | 规划中 |
