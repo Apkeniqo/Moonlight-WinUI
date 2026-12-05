@@ -1885,6 +1885,19 @@ public sealed partial class StreamWindow : Window
                 return;
             }
 
+            // PyroWave + HDR：主机侧颜色契约不满足时会卡在"启动音频流"不出画面，
+            // 这时先降级 SDR 重连一次，而不是直接判超时关闭
+            if (!_hdrFallbackTried && _settings.HdrMode != 0 && _settings.Codec == 4)
+            {
+                _hdrFallbackTried = true;
+                ChildDiag("连接超时（PyroWave + HDR），降级 SDR 重连");
+                _video.SetToast("HDR 不受主机支持，已切换为 SDR", 4000);
+                _settings.HdrMode = 0;
+                _ = RestartStreamCoreAsync();
+                StartConnectTimeout();   // 重新计时
+                return;
+            }
+
             _video.ShowWindowError("连接超时", "20 秒内没有收到视频画面，请检查主机是否在线或换一台试试。");
             Close();
         };
