@@ -615,7 +615,11 @@ static const UINT kStatusSpinTimerMs = 16;
 static std::wstring g_toastText;
 static unsigned long long g_toastUntilTick = 0;
 static const UINT_PTR kToastTimerId = 10;
-static const UINT kToastTimerMs = 100;
+static const UINT kToastTimerMs = 16;      // 16ms：够平滑地做淡入淡出
+static int g_toastAlpha = 0;               // 当前不透明度 0..255（淡入/淡出用）
+static const int kToastAlphaMax = 235;
+static const int kToastFadeStep = 26;      // 每拍变化量（约 150ms 淡入/淡出）
+static const int kToastFadeOutMs = 420;    // 到期前多久开始淡出
 static bool StatusModeIsToast()
 {
     return g_statusText.empty() && !g_toastText.empty() &&
@@ -882,20 +886,49 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (wp == kToastTimerId)
         {
-            // toast 到期：收起（如果还有状态遮罩，就交回给状态遮罩继续显示）
-            if (!g_toastText.empty() && GetTickCount64() >= g_toastUntilTick)
+            if (g_toastText.empty())
             {
-                g_toastText.clear();
                 KillTimer(hwnd, kToastTimerId);
-                if (g_statusText.empty())
-                {
-                    ShowWindow(hwnd, SW_HIDE);
-                }
-                else
-                {
-                    LayoutStatusOverlay();
-                }
+                return 0;
             }
+
+            const unsigned long long now = GetTickCount64();
+            const bool fadingOut = now + kToastFadeOutMs >= g_toastUntilTick;
+
+            if (fadingOut)
+            {
+                // 淡出：减到 0 再收起；如果还有状态遮罩，交回给状态遮罩
+                g_toastAlpha -= kToastFadeStep;
+                if (g_toastAlpha <= 0)
+                {
+                    g_toastAlpha = 0;
+                    g_toastText.clear();
+                    KillTimer(hwnd, kToastTimerId);
+                    if (g_statusText.empty())
+                    {
+                        ShowWindow(hwnd, SW_HIDE);
+                    }
+                    else
+                    {
+                        SetLayeredWindowAttributes(hwnd, 0, 170, LWA_ALPHA);
+                        LayoutStatusOverlay();
+                    }
+                    return 0;
+                }
+
+                SetLayeredWindowAttributes(hwnd, 0, (BYTE)g_toastAlpha, LWA_ALPHA);
+            }
+            else if (g_toastAlpha < kToastAlphaMax)
+            {
+                // 淡入：逐帧升到目标不透明度
+                g_toastAlpha += kToastFadeStep;
+                if (g_toastAlpha > kToastAlphaMax)
+                {
+                    g_toastAlpha = kToastAlphaMax;
+                }
+                SetLayeredWindowAttributes(hwnd, 0, (BYTE)g_toastAlpha, LWA_ALPHA);
+            }
+
             return 0;
         }
         break;
@@ -1498,6 +1531,7 @@ extern "C" __declspec(dllexport) void SUI_SetToast(const wchar_t* text, int dura
 
     g_toastText = next;
     g_toastUntilTick = GetTickCount64() + (durationMs > 0 ? (unsigned long long)durationMs : 3000ull);
+    g_toastAlpha = 0;   // 从全透明开始淡入
 
     // toast 优先：正在显示的「正在重连…」这类状态遮罩会让 toast 让位（否则永远看不到）
     g_statusText.clear();
@@ -1511,8 +1545,7 @@ extern "C" __declspec(dllexport) void SUI_SetToast(const wchar_t* text, int dura
     if (g_statusWin)
     {
         SetTimer(g_statusWin, kToastTimerId, kToastTimerMs, nullptr);
-        // toast 要 230/255 不透明才看得清；状态遮罩用 170 压暗画面
-        SetLayeredWindowAttributes(g_statusWin, 0, StatusModeIsToast() ? 230 : 170, LWA_ALPHA);
+        SetLayeredWindowAttributes(g_statusWin, 0, 0, LWA_ALPHA);   // 起始全透明，靠定时器淡入
         ShowWindow(g_statusWin, SW_SHOWNA);
         InvalidateRect(g_statusWin, nullptr, TRUE);
     }
