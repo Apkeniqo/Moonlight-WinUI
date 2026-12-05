@@ -309,6 +309,30 @@ SettingsHost(Grid)
 2. `SettingsViewport` 是 `Grid` 且无 `Background` → **不参与命中测试**，滚轮收不到。
    必须 `Background="Transparent"`。
 
+### 1.1.66 —— 配对流程重做 + 配置文件存储统一
+
+**配对流程**：
+- 对话框改成两阶段（同一个 Content，Grid 叠放）：
+  - 输入屏：IP / 端口 + 连接 / 取消
+  - 点连接后**滑入** PIN 大字屏（56px，可选中复制），连接按钮变「等待配对…」并禁用，取消始终可用
+  - 宽度固定 420；高度在输入屏首次加载时量一次并固定（`MinHeight = inputSection.ActualHeight`），切屏不跳
+- **取消配对**：`pairingCts.Cancel()` 中断 HTTP 请求 + `ClearPairingUid()` 作废本次 uid（**证书保留**，不影响其他主机）+ 关闭对话框
+- **删除电脑**：`ClearClientCertificate()` 作废证书 + uid，让主机重新要求 PIN
+- **新证书自动配新 uid**（`Pairing.PairAsync` 内统一生成）：主机认证书，证书换了 uid 不换会被当成已配对、直接放行
+- **不再盲目换 uid 重试**：409/403/429 如实提示「主机端还有未完成的配对请求，等 1 分钟或重启 Sunshine」。之前自动换 uid 会导致 PIN 与主机挂起会话对不上 → 403 rejected
+
+**两个真正的根因（排查了很久）**：
+1. **`MoonlightWinUI.csproj` 构建时复制 `native/creds/client.crt`** → 删除电脑后一构建旧证书就复活 → 永远跳过 PIN。已移除复制项并删掉预置证书
+2. **`native/pairtls.cpp` 的 SSL_CTX 按「证书路径」缓存** → 重建同名证书后复用旧上下文 → 配对 stage5 HTTPS 带旧证书 → `401 Certificate verification failed`。缓存键已加入证书/私钥的修改时间
+
+**配置存储**：
+- 新增 `src/Net/AppDataStore.cs`：原子写（tmp + Move）+ `%LOCALAPPDATA%` → `%TEMP%` → 程序目录三级降级 + 失败写 `storage-error.log`
+- `HostStore`（hosts.json）/ `StreamSettings`（settings.json）/ `DiagLog` 全部改走它
+- `FindExisting` 取**修改时间最新**的那份（主目录可能有旧文件，新数据落在 TEMP/程序目录）
+- `BuildDeviceCards` **不再重新 Load**：之前它用 `_hosts = HostStore.Load()` 覆盖内存，保存失败时会把刚删掉的电脑读回来（「删除电脑闪一下又出现」）
+
+**CS 侧清理**：删掉无效的 `HostApi.UnpairAsync`（Sunshine 的 `/unpair` 实测 404，qt 的清理代码在这个 fork 上也是空操作）
+
 ### 1.1.65 —— 设置持久化兜底 + GitHub Actions 构建流水线
 
 **已完成**：

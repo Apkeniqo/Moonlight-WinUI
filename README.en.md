@@ -5,7 +5,7 @@
 **A Moonlight / Sunshine streaming client for Windows**
 WinUI 3 shell + native Win32 render window
 
-![version](https://img.shields.io/badge/version-1.1.65-blue)
+![version](https://img.shields.io/badge/version-1.1.66-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
@@ -100,10 +100,10 @@ Silent install and uninstall:
 
 ```powershell
 # Silent install to the default path
-MoonlightForPC-Setup-1.1.65.exe /silent
+MoonlightForPC-Setup-1.1.66.exe /silent
 
 # Silent install to a custom path
-MoonlightForPC-Setup-1.1.65.exe /silent /dir="D:\Apps\Moonlight For PC"
+MoonlightForPC-Setup-1.1.66.exe /silent /dir="D:\Apps\Moonlight For PC"
 
 # Uninstall
 & "C:\Program Files\Moonlight For PC\Uninstall.exe" /uninstall

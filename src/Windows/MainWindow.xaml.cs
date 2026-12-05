@@ -2036,13 +2036,31 @@ public sealed partial class MainWindow : Window
             Spacing = 16,
             Visibility = Visibility.Collapsed,
             RenderTransform = waitSlide,
+            VerticalAlignment = VerticalAlignment.Center,
         };
         waitSection.Children.Add(pinText);
         waitSection.Children.Add(pinHint);
 
-        var panel = new StackPanel { Spacing = 12, MinWidth = 320 };
+        // Grid 叠放两屏，宽度固定；高度固定为输入屏的自然高度（首次加载时量一次），
+        // 切到 PIN 屏时对话框不会变高变矮
+        var panel = new Grid { Width = 420 };
         panel.Children.Add(inputSection);
         panel.Children.Add(waitSection);
+
+        var heightLocked = false;
+        inputSection.Loaded += (_, _) =>
+        {
+            if (heightLocked || inputSection.ActualHeight <= 0)
+            {
+                return;
+            }
+
+            heightLocked = true;
+            panel.MinHeight = inputSection.ActualHeight;
+        };
+        panel.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        Grid.SetRow(inputSection, 0);
+        Grid.SetRow(waitSection, 0);
 
         // 滑入：wait 区域从右侧 48px 位移归零
         void SlideIn(FrameworkElement element, TranslateTransform transform)
