@@ -1,0 +1,269 @@
+<div align="center">
+
+# Moonlight For PC
+
+**A Moonlight / Sunshine streaming client for Windows**
+WinUI 3 shell + native Win32 render window
+
+![version](https://img.shields.io/badge/version-1.1.65-blue)
+![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
+![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
+![license](https://img.shields.io/badge/license-GPLv3-green)
+
+[Download](https://github.com/Apkeniqo/Moonlight-WinUI/releases/latest) · [Issues](https://github.com/Apkeniqo/Moonlight-WinUI/issues) · [Changelog](https://github.com/Apkeniqo/Moonlight-WinUI/releases)
+
+**English** | [简体中文](README.md)
+
+</div>
+
+---
+
+## Contents
+
+- [Overview](#overview)
+- [Features](#features)
+- [Download & Install](#download--install)
+- [Quick Start](#quick-start)
+- [System Requirements](#system-requirements)
+- [Build from Source](#build-from-source)
+- [Project Layout](#project-layout)
+- [Protocol Extensions](#protocol-extensions)
+- [Known Limitations](#known-limitations)
+- [Roadmap](#roadmap)
+- [License](#license)
+- [Credits](#credits)
+
+## Overview
+
+Moonlight For PC is a Windows Moonlight client for low-latency streaming from
+[Sunshine](https://github.com/LizardByte/Sunshine) hosts.
+
+**Recommended host server**:
+
+| Server | Recommendation | Notes |
+|---|---|---|
+| [Foundation Sunshine](https://github.com/AlkaidLab/foundation-sunshine) | **Preferred** | All extensions in this project (PyroWave, dynamic resolution, clipboard, display scaling, performance metrics) are developed against it; PyroWave is only supported here |
+| [LizardByte Sunshine](https://github.com/LizardByte/Sunshine) | Supported | Standard Moonlight protocol: streaming, pairing and app lists work; experimental features such as PyroWave are unavailable |
+| NVIDIA GameStream | Compatible | Legacy host protocol with reduced feature set (no dynamic resolution, no clipboard sync) |
+
+- **UI layer**: WinUI 3 (Windows App SDK 1.7) with native Mica / Acrylic materials, dark system title bar and a card-based host/app browser;
+- **Render layer**: a dedicated native Win32 window hosts the video (D3D11VA hardware decode + D3D11 texture present) to avoid XAML composition overhead and keep latency and stability predictable. The experimental PyroWave path can zero-copy Vulkan decoder output into a D3D11 shared texture;
+- **Session layer**: built on [`moonlight-common-c`](https://github.com/moonlight-stream/moonlight-common-c), with extensions for dynamic resolution, clipboard sync and more;
+- **Distribution**: self-contained executable with the Windows App SDK runtime bundled — no extra dependencies after installation.
+
+## Features
+
+### Streaming
+
+| Capability | Details |
+|---|---|
+| Video decoding | H.264 / HEVC / AV1 with D3D11VA hardware decoding and software fallback |
+| PyroWave (experimental) | Intra-only experimental path, **requires Foundation Sunshine**. Decoder output is presented directly; GPU zero-copy (three shared textures for Y/Cb/Cr, Vulkan → D3D11) is off by default — set `ML_PYROWAVE_GPU=1` to enable, otherwise CPU readback is used |
+| Audio | Opus decoding → WASAPI shared-mode output |
+| Resolution | Runtime dynamic switching (`0x5506`); bitrate can be changed without reconnecting |
+| Display | Aspect-ratio preservation, letterbox filled with the window material, windowed / fullscreen switching |
+| Input | Keyboard and mouse (absolute / relative modes, automatic pointer lock, wheel, sensitivity, button swap) |
+| Cursor | Local cursor mode (host-pushed shape) or in-video composition |
+| Clipboard | Two-way text and image sync (`0x5508`) |
+| Touch | Multi-touch: `WM_TOUCH` + `WM_POINTER*` dual reporting (coordinates normalized to the video area) |
+| Performance overlay | FPS / bitrate / network latency / packet loss / decode time, with adjustable position and opacity |
+| Reconnect | Automatic reconnection (5 attempts) after host exit or network loss, with an overlay progress indicator |
+
+### UI
+
+- Four window materials: Mica / Mica Alt / Acrylic / solid color, shared by the main window and the stream window;
+- System title bar with extended content; window border follows the system dark theme;
+- Splash transition and page transitions following the Windows Page Refresh guidance;
+- Unified refresh button and online probing on both the host and app pages;
+- Pairing flow (PIN + client certificate), app list with covers, and remote termination of running apps;
+- Re-adding an already paired host updates its address instead of pairing again;
+- Single instance: launching again activates the existing window;
+- Settings page supports mouse wheel, scrollbar and touch dragging with inertia;
+- Wake-on-LAN.
+
+### Installation & maintenance
+
+- Custom dark split-pane installer with a configurable install path, pre-filled when already installed;
+- Detects a running instance and offers to close it before continuing;
+- Staged progress (extract / registry / shortcuts / uninstall entry);
+- The finish button switches to Open / Close with no extra dialogs;
+- Silent install and command-line uninstall are supported (see below).
+
+## Download & Install
+
+Grab `MoonlightForPC-Setup-<version>.exe` from
+[Releases](https://github.com/Apkeniqo/Moonlight-WinUI/releases/latest) and run it.
+
+> The installer is self-signed, so Windows SmartScreen may warn you — choose "Run anyway".
+
+Silent install and uninstall:
+
+```powershell
+# Silent install to the default path
+MoonlightForPC-Setup-1.1.65.exe /silent
+
+# Silent install to a custom path
+MoonlightForPC-Setup-1.1.65.exe /silent /dir="D:\Apps\Moonlight For PC"
+
+# Uninstall
+& "C:\Program Files\Moonlight For PC\Uninstall.exe" /uninstall
+```
+
+## Quick Start
+
+> [Foundation Sunshine](https://github.com/AlkaidLab/foundation-sunshine) is recommended on the host side (see the comparison table above).
+
+1. Install and start Sunshine on the **host** and add the apps you want to stream;
+2. Open Moonlight For PC → click "Pair PC" → enter the host IP;
+3. The Sunshine web UI shows a 4-digit PIN — enter it in the client to finish pairing;
+4. Confirm the host is online on the hosts page → open the host page → pick an app to start streaming;
+5. While streaming, move the mouse to the top-right corner to reveal the gear menu, or watch the performance overlay.
+
+## System Requirements
+
+| Item | Requirement |
+|---|---|
+| OS | Windows 10 1809+ / Windows 11 (x64) |
+| GPU | A GPU with D3D11VA hardware decoding (HEVC / AV1 need hardware support); PyroWave requires a Vulkan 1.1+ device |
+| Disk | About 200 MB |
+| Network | Wired gigabit LAN preferred; 5 GHz / Wi-Fi 6 for wireless |
+
+The client is self-contained: **no** .NET runtime or Windows App SDK runtime is required.
+
+## Build from Source
+
+### Prerequisites
+
+- Visual Studio 2022+ (.NET desktop development + Desktop development with C++ + Windows SDK)
+- .NET 8 SDK
+- CMake (used to build `moonlight-common-c`; the copy bundled with VS works)
+- PyroWave (optional, experimental intra codec): put the source tree in `_pyrowave` next to the repository, or extract the CI dependency bundle. `build-native.bat` requires it — see the CI section below
+
+### 1. Build the native layer
+
+```bat
+cd native
+build-mlc.bat         :: moonlight-common-c + enet -> native/mlc-build
+build-native.bat      :: mlrender.dll (must run after the step above)
+build-pairtls.bat     :: pairtls.dll (OpenSSL HTTPS client)
+```
+
+### 2. Build the app
+
+You can also run `build.bat` in the repository root, which locates the VS MSBuild and does a full `-restore` build.
+
+> You must use the MSBuild shipped with Visual Studio; `dotnet build` lacks the PriGen task and fails with `MSB4062`.
+
+```powershell
+& "C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe" `
+    -restore MoonlightWinUI.csproj /p:Configuration=Debug /p:Platform=x64
+```
+
+### 3. Package the installer
+
+```powershell
+# Clean -> build -> package (reads the VERSION file automatically)
+powershell -ExecutionPolicy Bypass -File tools\package-release.ps1
+```
+
+The output lands in `dist\MoonlightForPC-Setup-<version>.exe`.
+
+### 4. GitHub Actions (CI)
+
+Push to `main` or trigger the `build` workflow manually to build everything in the cloud:
+
+```text
+.github/workflows/build.yml
+  checkout → .NET 8 → download PyroWave deps → build-mlc.bat
+  → build-native.bat → package-release.ps1 → upload installer artifact
+```
+
+The PyroWave sources and Granite submodules are too large to keep in the repository, so CI downloads
+`pyrowave-deps.zip` (headers + prebuilt static libs) from the release tag `pyrowave-deps-v1` and extracts
+it into the `_pyrowave` directory next to the repository. When the PyroWave version changes, regenerate the
+bundle with:
+
+```powershell
+pwsh -File tools\bundle-pyrowave-deps.ps1   # output: dist\pyrowave-deps.zip
+```
+
+Then replace the asset on the `pyrowave-deps-v1` release.
+
+## Project Layout
+
+```
+MoonlightWinUI (C# / WinUI 3)
+├── App.xaml(.cs)          App entry, single-instance mutex, splash and window startup
+├── .github/workflows/     GitHub Actions build pipeline
+├── src/
+│   ├── Windows/           Main window, stream window, control panel
+│   ├── Net/               Host HTTP and pairing (HostApi / Pairing / NativeTls / HostStore / WakeOnLan)
+│   ├── Streaming/         Streaming plumbing and settings (VideoSurface / StreamSettings / GamepadInput / ScreenInfo)
+│   ├── Ui/                App cards and layout panels (FluentCard / HorizontalGridPanel / AdaptiveWrapPanel)
+│   └── Interop/           Win32 input and window subclassing
+├── tools/
+│   ├── installer/         Installer (single-file exe with the app payload embedded)
+│   ├── package-release.ps1        Clean + build + package
+│   └── bundle-pyrowave-deps.ps1   Builds the CI PyroWave dependency bundle
+├── docs/                  Development notes (HANDOFF / CARD-LAYOUT / PROGRESS) and screenshots
+└── native/
+    ├── mlrender.cpp       D3D11 decoding, texture present, child window and input (touch/mouse forwarding)
+    ├── mlsession.cpp      moonlight-common-c session wrapper, extension messages
+    ├── mlaudio.cpp        Opus decoding + WASAPI playback
+    ├── streamwin.cpp      Win32 stream window (title bar, fullscreen, aspect, material, reconnect overlay)
+    ├── hud.cpp            Performance overlay
+    ├── perfcard.cpp       Floating performance card
+    ├── pairtls.cpp        OpenSSL HTTPS requests (pairing / clipboard)
+    └── third_party/       Third-party dependencies (moonlight-common-c, FFmpeg headers, ...)
+```
+
+## Protocol Extensions
+
+| Message | Purpose |
+|---|---|
+| `0x5506` | Dynamic parameters (resolution, bitrate, HDR white point) |
+| `0x5507` | Resolution change notification (host → client, triggers decoder rebuild) |
+| `0x5508` | Clipboard sync (text / PNG / blob references) |
+| `VIDEO_FORMAT_PYROWAVE` (`0x00010000`) | Experimental PyroWave intra codec, negotiated through SDP `x-ss-pyrowave.*` attributes (protocol / bitstream / payload versions, capability bits, max packet size) |
+
+HTTP endpoints:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /serverinfo` (47989) | Host information and pairing state |
+| `GET /applist` (47984, requires client certificate) | App list and covers |
+| `POST /api/v1/clipboard/blob` | Upload clipboard image |
+| `GET /api/v1/clipboard/blob/<id>` | Download clipboard image |
+| `POST /display-scale` | Host display scaling |
+
+## Known Limitations
+
+- **Windows x64 only**;
+- **No gamepad input** (XInput / DInput not implemented yet);
+- **No mDNS discovery** — hosts must be added manually;
+- **HDR and microphone** are not supported yet;
+- **PyroWave GPU zero-copy is off by default**: set `ML_PYROWAVE_GPU=1` to enable it; CPU readback is the default for reliability;
+- **The installer is not code-signed**: SmartScreen will warn about an unknown publisher — choose "Run anyway" (SignPath / Azure Trusted Signing applications are in progress);
+- **Settings may live in three candidate locations**: `%LOCALAPPDATA%\MoonlightForPC` → `%TEMP%\MoonlightForPC` → the program directory, using the first one that is writable.
+
+## Roadmap
+
+| Feature | Status |
+|---|---|
+| Code signing (SignPath / Azure Trusted Signing) | In preparation |
+| Gamepad support (XInput / DInput) | Planned |
+| HDR support | Planned |
+| Microphone support | Planned |
+
+## License
+
+This project is licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE).
+
+Bundled components such as `moonlight-common-c`, FFmpeg and OpenSSL remain under their own licenses.
+
+## Credits
+
+- [moonlight-common-c](https://github.com/moonlight-stream/moonlight-common-c) — session protocol library
+- [Sunshine](https://github.com/LizardByte/Sunshine) — host implementation
+- [moonlight-qt](https://github.com/moonlight-stream/moonlight-qt) — desktop client reference
+- [moonlight-vplus](https://github.com/qiin2333/moonlight-vplus) — protocol extensions and touch implementation reference
