@@ -85,6 +85,9 @@ public sealed class StreamSettings
     /// <summary>当前主机的 HTTP 端口（Sunshine 默认 47989）。非 47989 的主机必须用它算 HTTPS/RTSP。</summary>
     public int HostPort { get; set; } = 47989;
 
+    /// <summary>当前主机的证书 SHA256（配对时记录）。非空时连接会校验对端证书，防止连到同域名下的另一台机器。</summary>
+    public string HostCertSha256 { get; set; } = string.Empty;
+
     /// <summary>用户自定义的分辨率（"宽x高"），下拉框里追加显示。</summary>
     public List<string> CustomResolutions { get; set; } = new();
 

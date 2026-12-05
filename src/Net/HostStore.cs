@@ -25,6 +25,13 @@ public sealed class HostEntry
     /// <summary>网卡 MAC（唤醒用），从 /serverinfo 里拿，可能为空。</summary>
     public string Mac { get; set; } = string.Empty;
 
+    /// <summary>
+    /// 配对时拿到的服务器证书 SHA256（hex，小写）。
+    /// 连接时用它校验对端证书：同一个域名/端口后面可能挂不同机器（FRP 端口映射），
+    /// 不校验的话会连到没配对过的那台。空 = 老记录，首次连接时补记。
+    /// </summary>
+    public string ServerCertSha256 { get; set; } = string.Empty;
+
     [JsonIgnore]
     public int HttpsPort => Math.Max(1, Port - 5);
 }
@@ -140,6 +147,25 @@ public static class HostStore
             }
             catch { }
         }
+    }
+
+    /// <summary>记录某台主机的服务器证书指纹（hex 小写）。</summary>
+    public static void SetServerCertFingerprint(List<HostEntry> hosts, string address, int port, string fingerprint)
+    {
+        var entry = hosts.FirstOrDefault(h =>
+            string.Equals(h.Address, address, StringComparison.OrdinalIgnoreCase) && h.Port == port);
+        if (entry is not null)
+        {
+            entry.ServerCertSha256 = fingerprint ?? string.Empty;
+        }
+    }
+
+    /// <summary>按 地址 + 端口 查已记录的证书指纹；没有则返回空串。</summary>
+    public static string GetServerCertFingerprint(IEnumerable<HostEntry> hosts, string address, int port)
+    {
+        var entry = hosts.FirstOrDefault(h =>
+            string.Equals(h.Address, address, StringComparison.OrdinalIgnoreCase) && h.Port == port);
+        return entry?.ServerCertSha256 ?? string.Empty;
     }
 
     /// <summary>加一台电脑（按地址去重）；返回 true 表示是新加的。</summary>

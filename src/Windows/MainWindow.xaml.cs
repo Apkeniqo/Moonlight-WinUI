@@ -926,11 +926,13 @@ public sealed partial class MainWindow : Window
         window.Activate();
     }
 
-    /// <summary>复制一份设置并带上当前主机端口（非 47989 的主机要按它的端口算 HTTPS/RTSP）。</summary>
+    /// <summary>复制一份设置并带上当前主机端口/证书指纹（非 47989 的主机要按它的端口算 HTTPS/RTSP）。</summary>
     private StreamSettings MakeStreamSettings()
     {
         var copy = _settings.Clone();
         copy.HostPort = _currentHostPort + 5;   // _currentHostPort 是 HTTPS（HTTP - 5）
+        copy.HostCertSha256 = HostStore.GetServerCertFingerprint(
+            _hosts, _currentHost ?? string.Empty, copy.HostPort);
         return copy;
     }
 
@@ -2165,6 +2167,7 @@ public sealed partial class MainWindow : Window
         {
             pairingInProgress = true;
             var succeeded = false;
+            string? pairedServerCertPem = null;
             try
             {
                 // 真配对状态 = 主机是否接受本机的客户端证书。明文 HTTP 的 <PairStatus> 不可靠：
@@ -2202,8 +2205,9 @@ public sealed partial class MainWindow : Window
                     dialog.PrimaryButtonText = "等待配对…";
                     dialog.IsPrimaryButtonEnabled = false;
 
-                    var (success, message) = await RunPairingAsync(host, pin, port, pairingCts.Token);
+                    var (success, message, serverCertPem) = await RunPairingAsync(host, pin, port, pairingCts.Token);
                     succeeded = success;
+                    pairedServerCertPem = serverCertPem;
 
                     if (!success)
                     {
@@ -2225,7 +2229,7 @@ public sealed partial class MainWindow : Window
                 pairingInProgress = false;
                 if (succeeded)
                 {
-                    await AddHostAfterPairingAsync(host, port);
+                    await AddHostAfterPairingAsync(host, port, pairedServerCertPem);
                     await Task.Delay(300);
                     dialog.Hide();
                 }
@@ -2240,8 +2244,9 @@ public sealed partial class MainWindow : Window
         await dialog.ShowAsync();
     }
 
-    /// <summary>配对成功后把这台电脑写进 hosts.json，并重建卡片（显示名优先用主机自己报的 hostname）。</summary>
-    private async Task AddHostAfterPairingAsync(string address, int port = 47989)
+    /// <summary>配对成功后把这台电脑写进 hosts.json，并重建卡片（显示名优先用主机自己报的 hostname）。
+    /// 同时记录主机证书指纹：同一个域名/端口后面可能挂不同机器（FRP 映射），连接时要校验。</summary>
+    private async Task AddHostAfterPairingAsync(string address, int port = 47989, string? serverCertPem = null)
     {
         if (string.IsNullOrWhiteSpace(address))
         {
@@ -2253,9 +2258,37 @@ public sealed partial class MainWindow : Window
         HostStore.Save(_hosts);
         BuildDeviceCards();
         PairingLog($"host list {(added ? "+" : "~")} {address}:{port}（{name ?? "未知主机名"}）");
+
+        var fp = CertFingerprint(serverCertPem);
+        if (fp.Length > 0)
+        {
+            HostStore.SetServerCertFingerprint(_hosts, address, port, fp);
+            HostStore.Save(_hosts);
+            PairingLog($"host cert pin {address}:{port} = {fp[..16]}…");
+        }
     }
 
-    private async Task<(bool Success, string Message)> RunPairingAsync(
+    /// <summary>PEM 证书 → SHA256 指纹（hex 小写）；无效返回空串。</summary>
+    private static string CertFingerprint(string? pem)
+    {
+        if (string.IsNullOrWhiteSpace(pem))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            using var cert = System.Security.Cryptography.X509Certificates.X509Certificate2.CreateFromPem(pem);
+            return Convert.ToHexString(cert.GetCertHash(System.Security.Cryptography.HashAlgorithmName.SHA256))
+                .ToLowerInvariant();
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    private async Task<(bool Success, string Message, string? ServerCertPem)> RunPairingAsync(
         string host, string pin, int httpPort = 47989, CancellationToken cancellationToken = default)
     {
         var baseDir = AppContext.BaseDirectory;
@@ -2290,7 +2323,7 @@ public sealed partial class MainWindow : Window
         catch (OperationCanceledException)
         {
             PairingLog("配对已被用户取消");
-            return (false, "已取消");
+            return (false, "已取消", null);
         }
 
         // 主机对同一个 uniqueid 只保留一个"等待 PIN"的会话，上一次没完成时再配对会 409。
@@ -2300,7 +2333,7 @@ public sealed partial class MainWindow : Window
         if (!result.Success && result.Message.Contains("429", StringComparison.Ordinal))
         {
             PairingLog("主机返回 429（挂起配对请求过多），本次不重试");
-            return (false, "主机端挂起的配对请求太多，请等 1–2 分钟（或重启主机上的 Sunshine）再试");
+            return (false, "主机端挂起的配对请求太多，请等 1–2 分钟（或重启主机上的 Sunshine）再试", null);
         }
 
         if (!result.Success &&
@@ -2308,11 +2341,11 @@ public sealed partial class MainWindow : Window
              result.Message.Contains("403", StringComparison.Ordinal)))
         {
             PairingLog("主机拒绝了配对请求（409/403），提示用户清理主机端挂起会话");
-            return (false, "主机端还有未完成的配对请求（或 PIN 和请求对不上）。请等 1 分钟让主机超时，或重启主机上的 Sunshine 后再试");
+            return (false, "主机端还有未完成的配对请求（或 PIN 和请求对不上）。请等 1 分钟让主机超时，或重启主机上的 Sunshine 后再试", null);
         }
 
         PairingLog($"result host={host} port={httpPort} pin={pin} success={result.Success} message={result.Message}");
-        return (result.Success, result.Message);
+        return (result.Success, result.Message, result.ServerCertPem);
     }
 
     /// <summary>ML_PAIR=&lt;host&gt; [ML_PAIR_PIN=1234]：不点界面，直接配对，结束后退出（脚本用）。</summary>
@@ -2326,7 +2359,7 @@ public sealed partial class MainWindow : Window
 
         PairingLog($"headless start host={host} pin={pin}");
 
-        var (success, message) = await RunPairingAsync(host, pin);
+        var (success, message, _) = await RunPairingAsync(host, pin);
         PairingLog($"headless done success={success} message={message}");
         await Task.Delay(300);
         DispatcherQueue.TryEnqueue(() => Application.Current.Exit());

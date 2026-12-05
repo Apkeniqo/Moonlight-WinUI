@@ -335,10 +335,11 @@ public sealed class VideoSurface : IDisposable
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern int ML_GetHdrFormat();
 
-    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern int MS_Start(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string host,
-        int width, int height, int fps, int bitrateKbps, int appId, int httpPort);
+        int width, int height, int fps, int bitrateKbps, int appId, int httpPort,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string serverCertSha256);
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern void MS_Stop();
@@ -774,7 +775,7 @@ public sealed class VideoSurface : IDisposable
     /// </summary>
     public int StartStream(string host, int width = 1920, int height = 1080,
                            int fps = 60, int bitrateKbps = 20000, int appId = 1, int codec = 0,
-                           int hdrMode = 0, int httpPort = 47989)
+                           int hdrMode = 0, int httpPort = 47989, string serverCertSha256 = "")
     {
         if (!_initialized)
         {
@@ -802,7 +803,7 @@ public sealed class VideoSurface : IDisposable
         // 0=SDR 1=HDR10/PQ 2=HLG；同样要在 MS_Start 之前
         MS_SetHdrMode(hdrMode);
 
-        return MS_Start(host, width, height, fps, bitrateKbps, appId, httpPort);
+        return MS_Start(host, width, height, fps, bitrateKbps, appId, httpPort, serverCertSha256 ?? string.Empty);
     }
 
     public void StopStream()

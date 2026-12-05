@@ -619,6 +619,45 @@ DECODER_RENDERER_CALLBACKS g_videoCb;
 AUDIO_RENDERER_CALLBACKS g_audioCb;
 bool g_callbacksReady = false;
 
+// 主机证书 pin：配对时记录的服务器证书 SHA256（hex 小写）。空 = 未 pin（老记录），放行。
+std::string g_pinnedCertSha256;
+
+// TLS 校验回调：对端证书的 SHA256 必须与 pin 一致，否则拒绝连接。
+int VerifyPinnedCert(int preverify, X509_STORE_CTX* ctx)
+{
+    (void)preverify;
+    if (g_pinnedCertSha256.empty())
+    {
+        return 1;
+    }
+
+    X509* cert = X509_STORE_CTX_get_current_cert(ctx);
+    if (!cert)
+    {
+        return 0;
+    }
+
+    unsigned char md[EVP_MAX_MD_SIZE] = {};
+    unsigned int mdLen = 0;
+    if (X509_digest(cert, EVP_sha256(), md, &mdLen) != 1 || mdLen == 0)
+    {
+        return 0;
+    }
+
+    char hex[EVP_MAX_MD_SIZE * 2 + 1] = {};
+    for (unsigned int i = 0; i < mdLen; i++)
+    {
+        sprintf_s(hex + i * 2, 3, "%02x", md[i]);
+    }
+
+    const bool ok = g_pinnedCertSha256 == hex;
+    if (!ok)
+    {
+        SLog("主机证书不匹配！pin=%s 实际=%s", g_pinnedCertSha256.c_str(), hex);
+    }
+    return ok ? 1 : 0;
+}
+
 // ---------------------------------------------------------------- 日志
 
 // 和 mlrender 一样写 exe 目录的 decoder.log，方便一次看到网络 + 解码两条线
@@ -1960,8 +1999,10 @@ __declspec(dllexport) int MS_Init(const char* certPemPath, const char* keyPemPat
         return -11;
     }
 
-    // Sunshine 用的是自签证书，链和主机名都不校验；身份由客户端证书证明
-    SSL_CTX_set_verify(g_tls, SSL_VERIFY_NONE, nullptr);
+    // Sunshine 用的是自签证书，链和主机名都不校验；身份由客户端证书证明。
+    // 但主机证书必须 pin：同一域名/端口后面可能挂不同机器（FRP 端口映射），
+    // 不校验会连到没配对过的那台。指纹来自 hosts.json（配对时记录）。
+    SSL_CTX_set_verify(g_tls, g_pinnedCertSha256.empty() ? SSL_VERIFY_NONE : SSL_VERIFY_PEER, VerifyPinnedCert);
     SSL_CTX_set_security_level(g_tls, 0); // 兼容老自签证书的弱参数
 
     if (SSL_CTX_use_certificate_chain_file(g_tls, g_certPath.c_str()) != 1)
@@ -2029,7 +2070,7 @@ __declspec(dllexport) void MS_SetHdrMode(int mode)
     SLog("HDR 模式：%d（0=SDR 1=HDR10/PQ 2=HLG）", mode);
 }
 
-__declspec(dllexport) int MS_Start(const char* host, int width, int height, int fps, int bitrateKbps, int appId, int httpPort)
+__declspec(dllexport) int MS_Start(const char* host, int width, int height, int fps, int bitrateKbps, int appId, int httpPort, const char* serverCertSha256)
 {
     if (g_busy)
     {
@@ -2047,6 +2088,11 @@ __declspec(dllexport) int MS_Start(const char* host, int width, int height, int 
     {
         return -4;
     }
+
+    // 主机证书 pin（配对时记录）：空 = 老记录不校验；非空 = 必须匹配，防止连到同域名下的另一台机器
+    g_pinnedCertSha256 = (serverCertSha256 && *serverCertSha256) ? serverCertSha256 : "";
+    SSL_CTX_set_verify(g_tls, g_pinnedCertSha256.empty() ? SSL_VERIFY_NONE : SSL_VERIFY_PEER, VerifyPinnedCert);
+    SLog("主机证书 pin：%s", g_pinnedCertSha256.empty() ? "(未记录，不校验)" : g_pinnedCertSha256.c_str());
 
     // 主机的 HTTP 端口（默认 47989）；HTTPS = HTTP - 5。非标准端口的 Sunshine 靠这里对齐，
     // 否则 serverinfo/launch 会连到错误的端口（甚至同 IP 上的另一台主机）。
