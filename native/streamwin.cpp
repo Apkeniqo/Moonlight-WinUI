@@ -778,12 +778,13 @@ static void PaintStatus()
 
     if (toastMode && !g_toastText.empty())
     {
-        // 圆角半透明黑条 + 白字，摆在窗口正中（窗口本身已经缩到中下方那条）
+        // 胶囊状：圆角半径取高度的一半，两端正好半圆
         SetBkMode(dc, TRANSPARENT);
         HBRUSH bar = CreateSolidBrush(RGB(24, 26, 32));
         HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
         HGDIOBJ oldBrush = SelectObject(dc, bar);
-        RoundRect(dc, 0, 0, rc.right, rc.bottom, 18, 18);
+        const int capsule = rc.bottom / 2;
+        RoundRect(dc, 0, 0, rc.right, rc.bottom, capsule, capsule);
         SelectObject(dc, oldBrush);
         SelectObject(dc, oldPen);
         DeleteObject(bar);
@@ -917,6 +918,7 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
 
                 SetLayeredWindowAttributes(hwnd, 0, (BYTE)g_toastAlpha, LWA_ALPHA);
+                InvalidateRect(hwnd, nullptr, TRUE);   // layered 窗口改 alpha 必须重绘才可见
             }
             else if (g_toastAlpha < kToastAlphaMax)
             {
@@ -927,6 +929,7 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     g_toastAlpha = kToastAlphaMax;
                 }
                 SetLayeredWindowAttributes(hwnd, 0, (BYTE)g_toastAlpha, LWA_ALPHA);
+                InvalidateRect(hwnd, nullptr, TRUE);
             }
 
             return 0;
