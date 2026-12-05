@@ -83,10 +83,23 @@ float4 PS(VSOut i) : SV_Target
     float  y  = texY.Sample(samp, i.uv).r;
     float2 uv = texUV.Sample(samp, i.uv).rg;
 
-    y = (y - 16.0 / 255.0) * 1.164383;
-    // PyroWave 的 R8G8 色度平面写入顺序是 (V,U)，与 NV12 的 (U,V) 相反
-    float u = (swapUV > 0.5 ? uv.g : uv.r) - 128.0 / 255.0;
-    float v = (swapUV > 0.5 ? uv.r : uv.g) - 128.0 / 255.0;
+    float u;
+    float v;
+
+    if (swapUV > 0.5)
+    {
+        // PyroWave 双平面：解码器输出 full range + 色度是 (V,U)；
+        // 按 limited 减 16 会把白位顶出去（过曝），这里直出。
+        u = uv.g - 0.5;
+        v = uv.r - 0.5;
+    }
+    else
+    {
+        // NV12 / P010（HEVC、H.264）：limited range BT.709
+        y = (y - 16.0 / 255.0) * 1.164383;
+        u = uv.r - 128.0 / 255.0;
+        v = uv.g - 128.0 / 255.0;
+    }
 
     float3 rgb;
     rgb.r = y + 1.792741 * v;
@@ -218,14 +231,17 @@ float4 PS(VSOut i) : SV_Target
     float u = texU.Sample(samp, i.uv).r;
     float v = texV.Sample(samp, i.uv).r;
 
-    y = (y - 16.0 / 255.0) * 1.164383;
-    u = u - 128.0 / 255.0;
-    v = v - 128.0 / 255.0;
+    // PyroWave 解码器输出的是 **full range**（pyrowave_ycbcr_range 默认 FULL），
+    // 不能按 limited 减 16/乘 1.164，否则白位溢出（过曝）。
+    // 色彩空间也用 BT.709（主机 PyroWaveSession 契约就是 BT.709），不是 BT.601。
+    u -= 0.5;
+    v -= 0.5;
 
     float3 rgb;
-    rgb.r = y + 1.792741 * v;
-    rgb.g = y - 0.213249 * u - 0.532909 * v;
-    rgb.b = y + 2.112402 * u;
+    // BT.709 full range（BT.601 的系数是 1.402/0.344/0.714，PyroWave 契约是 BT.709）
+    rgb.r = y + 1.5748 * v;
+    rgb.g = y - 0.1873 * u - 0.4681 * v;
+    rgb.b = y + 1.8556 * u;
     return float4(saturate(rgb), 1.0);
 }
 )";
