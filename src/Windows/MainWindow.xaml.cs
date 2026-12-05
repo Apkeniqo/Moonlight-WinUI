@@ -2096,20 +2096,7 @@ public sealed partial class MainWindow : Window
 
     private static void PairingLog(string line)
     {
-        try
-        {
-            // 日志统一写 %LOCALAPPDATA%\MoonlightForPC（安装版 exe 目录不可写）
-            var dir = System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "MoonlightForPC");
-            System.IO.Directory.CreateDirectory(dir);
-            System.IO.File.AppendAllText(
-                System.IO.Path.Combine(dir, "pairing.log"),
-                $"{DateTime.Now:HH:mm:ss.fff} {line}{Environment.NewLine}");
-        }
-        catch
-        {
-        }
+        DiagLog.Write("pairing.log", line);
     }
 
     /// <summary>ML_TLS_TEST=&lt;host&gt;：只验客户端证书 + HTTPS，结束退出。</summary>
