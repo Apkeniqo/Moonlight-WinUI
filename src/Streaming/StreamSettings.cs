@@ -98,44 +98,121 @@ public sealed class StreamSettings
     // 和 hosts.json 一样放到 %LOCALAPPDATA%：Program Files 下写不进去
     public static string FilePath => HostStore.ResolveDataPath("settings.json");
 
+    // 兜底路径链：主路径写不进去时依次尝试（某些环境里 %LOCALAPPDATA%\MoonlightForPC 会整个被拒写）
+    private static IEnumerable<string> FallbackPaths
+    {
+        get
+        {
+            yield return Path.Combine(Path.GetTempPath(), "MoonlightForPC", "settings.json");
+            yield return Path.Combine(AppContext.BaseDirectory, "settings.json");
+        }
+    }
+
     public static StreamSettings Load()
     {
-        try
+        foreach (var path in AllPaths())
         {
-            if (File.Exists(FilePath))
+            try
             {
-                var loaded = JsonSerializer.Deserialize<StreamSettings>(File.ReadAllText(FilePath));
-                if (loaded is not null)
+                if (File.Exists(path))
                 {
-                    return loaded.Normalized();
+                    var loaded = JsonSerializer.Deserialize<StreamSettings>(File.ReadAllText(path));
+                    if (loaded is not null)
+                    {
+                        return loaded.Normalized();
+                    }
                 }
             }
-        }
-        catch
-        {
-            // 配置坏了就用默认值，不至于起不来
+            catch
+            {
+                // 配置坏了就用默认值，不至于起不来
+            }
         }
 
         return new StreamSettings();
     }
 
+    private static IEnumerable<string> AllPaths()
+    {
+        yield return FilePath;
+        foreach (var p in FallbackPaths)
+        {
+            yield return p;
+        }
+    }
+
     /// <summary>设置被保存时触发；串流窗口用它实时跟随材质等改动。</summary>
     public static event Action<StreamSettings>? Saved;
 
+    // 上一次写入成功的路径（进程内缓存）：避免每次保存都去试探被拒的主路径，
+    // 那些失败的尝试（尤其是带重试等待）会让改设置时明显卡顿
+    private static string? _cachedSavePath;
+    private static readonly object SaveLock = new();
+
     public void Save()
     {
+        string json;
         try
         {
-            File.WriteAllText(
-                FilePath,
-                JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
+            json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
         }
         catch
         {
-            // 只读目录/权限不足时静默失败，界面里仍按当前选择生效
+            return;
+        }
+
+        lock (SaveLock)
+        {
+            var candidates = _cachedSavePath is not null
+                ? new[] { _cachedSavePath }
+                : AllPaths().ToArray();
+
+            foreach (var target in candidates)
+            {
+                try
+                {
+                    var tmp = target + ".tmp";
+                    File.WriteAllText(tmp, json);
+                    File.Move(tmp, target, overwrite: true);
+
+                    if (_cachedSavePath != target)
+                    {
+                        _cachedSavePath = target;
+                        if (target != FilePath)
+                        {
+                            TryLogError($"主路径不可写，已回退保存到 {target}");
+                        }
+                    }
+
+                    try { Saved?.Invoke(this); } catch { }
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    try { File.Delete(target + ".tmp"); } catch { }
+                    if (target == FilePath && _cachedSavePath is null)
+                    {
+                        TryLogError($"主路径不可写（{ex.GetType().Name}: {ex.Message}），尝试回退");
+                    }
+                }
+            }
+
+            // 全部失败：清缓存，下次重新探测
+            _cachedSavePath = null;
         }
 
         try { Saved?.Invoke(this); } catch { }
+    }
+
+    private static void TryLogError(string message)
+    {
+        try
+        {
+            File.AppendAllText(
+                Path.Combine(AppContext.BaseDirectory, "settings_save_error.log"),
+                $"{DateTime.Now:HH:mm:ss.fff} {message}{Environment.NewLine}");
+        }
+        catch { }
     }
 
     public StreamSettings Clone() => (StreamSettings)MemberwiseClone();

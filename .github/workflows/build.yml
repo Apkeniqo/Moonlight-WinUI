@@ -1,0 +1,58 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      # PyroWave + Granite 预编译依赖（头文件 + 静态库）。
+      # 由 tools/bundle-pyrowave-deps.ps1 在本地生成，挂在 tag pyrowave-deps-v1 的 release 上。
+      - name: Download PyroWave deps
+        shell: pwsh
+        run: |
+          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/${{ github.repository }}/releases/tags/pyrowave-deps-v1' -Headers @{ 'User-Agent' = 'gh-actions' }
+          $asset = $rel.assets | Where-Object { $_.name -eq 'pyrowave-deps.zip' } | Select-Object -First 1
+          if (-not $asset) { throw 'pyrowave-deps.zip asset not found' }
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "$env:RUNNER_TEMP\pyrowave-deps.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\pyrowave-deps.zip" -DestinationPath "$env:GITHUB_WORKSPACE\..\_pyrowave" -Force
+
+      - name: Build moonlight-common-c
+        shell: cmd
+        working-directory: native
+        run: build-mlc.bat
+
+      - name: Build native (mlrender.dll)
+        shell: cmd
+        working-directory: native
+        env:
+          PYROWAVE_ROOT: ${{ github.workspace }}\..\_pyrowave
+        run: build-native.bat
+
+      - name: Build app + installer
+        shell: pwsh
+        run: ./tools/package-release.ps1
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoonlightForPC-Setup
+          path: dist/MoonlightForPC-Setup-*.exe
+          if-no-files-found: error

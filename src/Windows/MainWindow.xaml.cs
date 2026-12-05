@@ -145,6 +145,10 @@ public sealed partial class MainWindow : Window
 
         BuildDeviceCards();
         InitSettingsControls();
+        LogDiag($"设置加载：res={_settings.Width}x{_settings.Height} fps={_settings.Fps} bitrate={_settings.BitrateKbps} codec={_settings.Codec} file={StreamSettings.FilePath}");
+
+        // NumberBox 只在 Enter/失焦提交，补一个文本变化即落盘的兜底
+        BitrateBox.RegisterPropertyChangedCallback(NumberBox.TextProperty, BitrateBox_TextPropertyChanged);
 
         // 无头配对：ML_PAIR=<host> 启动即配对，结束后自动退出（方便脚本/批处理）
         var pairHost = Environment.GetEnvironmentVariable("ML_PAIR");
@@ -1497,7 +1501,17 @@ public sealed partial class MainWindow : Window
             ResolutionBox.SelectedIndex = ResolutionBox.Items.Count - 1;
         }
 
-        var fpsIndex = Array.IndexOf(StreamSettings.RefreshRates, _settings.Fps);
+        // 刷新率同样要按 Tag 找：自定义刷新率（如 165 Hz）不在内置数组里，
+        // 直接用 Array.IndexOf 会返回 -1 而回退到 60，看起来像"设置被还原"。
+        var fpsIndex = -1;
+        for (var i = 0; i < FpsBox.Items.Count; i++)
+        {
+            if (FpsBox.Items[i] is ComboBoxItem fpsItem && fpsItem.Tag is int tagFps && tagFps == _settings.Fps)
+            {
+                fpsIndex = i;
+                break;
+            }
+        }
         FpsBox.SelectedIndex = fpsIndex >= 0 ? fpsIndex : 1;                        // 默认 60
 
         AboutVersionText.Text = $"本体版本 v{AppVersion.Current}";
@@ -1596,6 +1610,41 @@ public sealed partial class MainWindow : Window
         _settings.BitrateKbps = (int)Math.Round(e.NewValue) * 1000;
         UpdateBitrateText();
         PersistSettings($"{_settings.BitrateKbps / 1000.0:F0} Mbps");
+        _streamWindow?.ApplyStreamSettings(_settings.Width, _settings.Height, _settings.BitrateKbps, _settings.FullScreen);
+    }
+
+    /// <summary>
+    /// NumberBox 的 Value 要按 Enter 或失焦才提交。用户改完码率直接切页/关窗，
+    /// ValueChanged 不触发，值就没保存 —— 打开设置页时看起来"被还原"。
+    /// NumberBox 没有 TextChanged 事件，用 TextProperty 回调代替（输入即时落盘）。
+    /// </summary>
+    private void BitrateBox_TextPropertyChanged(DependencyObject sender, DependencyProperty dp)
+    {
+        CommitBitrateFromText();
+    }
+
+    private void CommitBitrateFromText()
+    {
+        if (!_settingsReady)
+        {
+            return;
+        }
+
+        if (!double.TryParse(BitrateBox.Text, out var mbps) || mbps <= 0)
+        {
+            return;
+        }
+
+        var kbps = (int)Math.Round(Math.Clamp(mbps, 1, 1000)) * 1000;
+        LogDiag($"码率提交：text={BitrateBox.Text} parsedMbps={mbps} kbps={kbps} current={_settings.BitrateKbps}");
+        if (kbps == _settings.BitrateKbps)
+        {
+            return;
+        }
+
+        _settings.BitrateKbps = kbps;
+        UpdateBitrateText();
+        PersistSettings($"{kbps / 1000.0:F0} Mbps");
         _streamWindow?.ApplyStreamSettings(_settings.Width, _settings.Height, _settings.BitrateKbps, _settings.FullScreen);
     }
     private void CodecBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1843,6 +1892,7 @@ public sealed partial class MainWindow : Window
     {
         _settings.Save();
         SettingsStatusText.Text = $"已保存：{summary}";
+        LogDiag($"设置保存：{summary} | res={_settings.Width}x{_settings.Height} fps={_settings.Fps} bitrate={_settings.BitrateKbps} codec={_settings.Codec}");
     }
 
     private void ResetSettings_Click(object sender, RoutedEventArgs e)
@@ -2337,17 +2387,33 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        try
+        var line = $"{DateTime.Now:HH:mm:ss.fff} {message}{Environment.NewLine}";
+
+        // 依次尝试：%LOCALAPPDATA%\MoonlightForPC → exe 目录 → %TEMP%
+        // （非打包 WinUI 应用里 GetFolderPath(LocalApplicationData) 偶发返回空串，
+        //  这时 Path.Combine 会算出相对路径，写盘静默失败）
+        var candidates = new List<string>();
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(localAppData))
         {
-            var dir = System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "MoonlightForPC");
-            System.IO.Directory.CreateDirectory(dir);
-            System.IO.File.AppendAllText(
-                System.IO.Path.Combine(dir, "app.log"),
-                $"{DateTime.Now:HH:mm:ss.fff} {message}{Environment.NewLine}");
+            candidates.Add(System.IO.Path.Combine(localAppData, "MoonlightForPC"));
         }
-        catch { }
+        candidates.Add(AppContext.BaseDirectory);
+        candidates.Add(System.IO.Path.GetTempPath());
+
+        foreach (var dir in candidates)
+        {
+            try
+            {
+                System.IO.Directory.CreateDirectory(dir);
+                System.IO.File.AppendAllText(System.IO.Path.Combine(dir, "app.log"), line);
+                return;
+            }
+            catch
+            {
+                // 换下一个候选目录
+            }
+        }
     }
 
     /// <summary>设置页开关控制的日志总开关（主窗口与串流窗口共享）。</summary>

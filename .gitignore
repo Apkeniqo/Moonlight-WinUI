@@ -47,3 +47,4 @@ tools/installer/bin/
 tools/installer/obj/
 dist/custom-build/
 dist/custom-stage/
+CON
