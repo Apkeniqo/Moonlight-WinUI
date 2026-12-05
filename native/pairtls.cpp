@@ -57,6 +57,43 @@ namespace
     std::string g_contextKey;
     bool g_wsaReady = false;
 
+    // 主机证书 pin（hex 小写 SHA256）。空 = 不校验；非空 = 对端证书必须一致。
+    // 同一域名/端口后面可能挂不同机器（FRP 端口映射），不校验会连到没配对过的那台。
+    std::string g_pinnedCertSha256;
+
+    int VerifyPinnedCert(int preverify, X509_STORE_CTX* ctx)
+    {
+        (void)preverify;
+        if (g_pinnedCertSha256.empty())
+        {
+            return 1;
+        }
+
+        X509* cert = X509_STORE_CTX_get_current_cert(ctx);
+        if (!cert)
+        {
+            return 0;
+        }
+
+        unsigned char md[EVP_MAX_MD_SIZE] = {};
+        unsigned int mdLen = 0;
+        if (X509_digest(cert, EVP_sha256(), md, &mdLen) != 1 || mdLen == 0)
+        {
+            return 0;
+        }
+
+        std::string hex;
+        hex.reserve(mdLen * 2);
+        char byte[3] = {};
+        for (unsigned int i = 0; i < mdLen; i++)
+        {
+            std::snprintf(byte, sizeof(byte), "%02x", md[i]);
+            hex += byte;
+        }
+
+        return g_pinnedCertSha256 == hex ? 1 : 0;
+    }
+
     bool EnsureWinsock(std::string& error)
     {
         if (g_wsaReady)
@@ -248,6 +285,11 @@ namespace
             return -1;
         }
 
+        // 每次请求前按当前 pin 设校验（SSL_CTX 是复用的，不能只在创建时设一次）
+        SSL_CTX_set_verify(g_context,
+                           g_pinnedCertSha256.empty() ? SSL_VERIFY_NONE : SSL_VERIFY_PEER,
+                           VerifyPinnedCert);
+
         SOCKET sock = INVALID_SOCKET;
         const int timeoutMs = 15000;
         if (!ConnectSocket(host, port, 10000, sock))
@@ -429,4 +471,11 @@ extern "C" __declspec(dllexport) int PT_Request(
 {
     return DoRequest(method, contentType, extraHeaders, requestBody, requestBodyLength, host, port, target,
                      certPath, keyPath, bodyOut, bodyCap, errOut, errCap);
+}
+
+// 设置主机证书 pin（hex 小写 SHA256；传空串 = 不校验）。
+// 请求前调用，决定下一次（以及之后直到再次设置）请求是否校验对端证书。
+extern "C" __declspec(dllexport) void PT_SetPinnedCert(const char* sha256Hex)
+{
+    g_pinnedCertSha256 = (sha256Hex && *sha256Hex) ? sha256Hex : "";
 }

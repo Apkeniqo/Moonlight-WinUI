@@ -13,6 +13,39 @@ internal static class NativeTls
     private const string Dll = "pairtls.dll";
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    private static extern void PT_SetPinnedCert(string sha256Hex);
+
+    /// <summary>设置下一次请求要校验的主机证书指纹（hex 小写；空 = 不校验）。
+    /// 同一个域名/端口后面可能挂不同机器（FRP 映射），不校验会连到没配对过的那台。</summary>
+    public static void SetPinnedCert(string? sha256Hex)
+    {
+        try
+        {
+            PT_SetPinnedCert(sha256Hex ?? string.Empty);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            // 旧版 pairtls.dll 没有这个导出：静默降级为不校验
+        }
+        catch
+        {
+        }
+    }
+
+    /// <summary>按主机 + 端口从 hosts.json 取指纹并套用（请求前调用）。</summary>
+    public static void ApplyHostPin(string host, int port)
+    {
+        try
+        {
+            var fp = HostStore.GetServerCertFingerprint(HostStore.Load(), host, port);
+            SetPinnedCert(fp);
+        }
+        catch
+        {
+        }
+    }
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern int PT_Get(
         string host, int port, string target, string certPath, string keyPath,
         byte[] bodyOut, int bodyCap, byte[] errOut, int errCap);
@@ -29,6 +62,7 @@ internal static class NativeTls
         {
             var buffer = new byte[4 * 1024 * 1024];
             var errorBuffer = new byte[1024];
+            ApplyHostPin(host, port);
             var length = PT_Get(host, port, target, certPath, keyPath,
                 buffer, buffer.Length, errorBuffer, errorBuffer.Length);
 
@@ -75,6 +109,7 @@ internal static class NativeTls
         {
             var buffer = new byte[16 * 1024];
             var errorBuffer = new byte[1024];
+            ApplyHostPin(host, port);
             var length = PT_Request("POST", host, port, "/api/v1/clipboard/blob", certPath, keyPath,
                 mime, $"X-Clipboard-Mime: {mime}\r\n", data, data.Length,
                 buffer, buffer.Length, errorBuffer, errorBuffer.Length);
@@ -124,6 +159,7 @@ internal static class NativeTls
         {
             var buffer = new byte[32 * 1024 * 1024];
             var errorBuffer = new byte[1024];
+            ApplyHostPin(host, port);
             var length = PT_Get(host, port, "/api/v1/clipboard/blob/" + id, certPath, keyPath,
                 buffer, buffer.Length, errorBuffer, errorBuffer.Length);
 
@@ -173,6 +209,7 @@ internal static class NativeTls
             var payload = Encoding.UTF8.GetBytes(json);
             var buffer = new byte[64 * 1024];
             var errorBuffer = new byte[1024];
+            ApplyHostPin(host, port);
             var length = PT_Request("POST", host, port, target, certPath, keyPath,
                 "application/json; charset=utf-8", "Content-Type: application/json\r\n",
                 payload, payload.Length, buffer, buffer.Length, errorBuffer, errorBuffer.Length);
@@ -209,6 +246,7 @@ internal static class NativeTls
         {
             var bodyBuffer = new byte[64 * 1024];
             var errorBuffer = new byte[1024];
+            ApplyHostPin(host, port);
             var length = PT_Get(host, port, target, certPath, keyPath,
                 bodyBuffer, bodyBuffer.Length, errorBuffer, errorBuffer.Length);
 
