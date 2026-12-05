@@ -312,6 +312,26 @@ struct Renderer
 
 Renderer g;
 
+// 串流子窗口状态（定义放这里，供前面 ML_SetHdrOutput 重建交换链时访问）
+struct HostWindowState
+{
+    HWND parent = nullptr;
+    HWND child = nullptr;
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    IDXGISwapChain1* swap = nullptr;
+    int x = 0, y = 0, w = 0, h = 0;
+    HCURSOR cursor = nullptr;
+    HCURSOR lastCursor = nullptr;
+    int cursorId = -1;
+};
+
+HostWindowState g_host;
+
+// 实现在文件后半段
+bool CreateHostSwapChain();
+bool CreateRenderTarget();
+
 extern "C" void LiRequestIdrFrame(void);
 
 // 请求主机补发关键帧（换解码器 / 分辨率变化后用），后台线程延迟 200ms 发，避免打断当前流程
@@ -1075,12 +1095,46 @@ __declspec(dllexport) int ML_GetHdrFormat(void)
     return g.hdrFormat;
 }
 
-// 设 HDR 输出（必须在 ML_HostChild 之前调用，交换链格式和色彩空间由此决定）：
-// 1 = 10-bit 交换链 + BT.2020/PQ。返回 0 成功。
+// 设 HDR 输出：1 = 10-bit 交换链 + BT.2020/PQ；0 = 8-bit SDR。
+// 串流窗口是复用的，交换链格式必须跟着变，否则 SDR 内容会画到 10-bit HDR 交换链上（黑屏/错色）。
 __declspec(dllexport) int ML_SetHdrOutput(int enabled)
 {
-    g.hdrOutput = enabled != 0;
-    Log("ML_SetHdrOutput: %d（%s）", enabled, g.hdrOutput ? "10-bit + BT.2020/PQ" : "8-bit SDR");
+    const bool next = enabled != 0;
+    if (g.hdrOutput == next)
+    {
+        return 0;
+    }
+
+    g.hdrOutput = next;
+    Log("ML_SetHdrOutput: %d（%s）", enabled, next ? "10-bit + BT.2020/PQ" : "8-bit SDR");
+
+    if (!g_host.swap)
+    {
+        return 0;   // 还没建窗口，下次创建时会按新格式来
+    }
+
+    // 重建交换链：先放掉 rtv 和旧 swap（g.swap 是独立引用，也要放）
+    if (g.rtv) { g.rtv->Release(); g.rtv = nullptr; }
+    if (g.swap) { g.swap->Release(); g.swap = nullptr; }
+    g_host.swap->Release();
+    g_host.swap = nullptr;
+
+    if (!CreateHostSwapChain())
+    {
+        Log("HDR 切换：交换链重建失败");
+        return -1;
+    }
+
+    g.swap = g_host.swap;
+    g.swap->AddRef();
+
+    if (!CreateRenderTarget())
+    {
+        Log("HDR 切换：RTV 重建失败");
+        return -1;
+    }
+
+    Log("交换链已重建：%s", next ? "10-bit HDR" : "8-bit SDR");
     return 0;
 }
 
@@ -1568,21 +1622,6 @@ static int KeyModifiers()
     if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) { mods |= 0x08; }
     return mods;
 }
-
-struct HostWindowState
-{
-    HWND parent = nullptr;
-    HWND child = nullptr;
-    ID3D11Device* dev = nullptr;
-    ID3D11DeviceContext* ctx = nullptr;
-    IDXGISwapChain1* swap = nullptr;
-    int x = 0, y = 0, w = 0, h = 0;
-    HCURSOR cursor = nullptr;
-    HCURSOR lastCursor = nullptr;
-    int cursorId = -1;
-};
-
-HostWindowState g_host;
 
 // 指针锁定（游戏内）：WM_MOUSEMOVE 改发相对位移，不再发绝对坐标。
 // C# 侧负责 ClipCursor + 把指针钉在中心 + 藏光标；这里只把"位置变化"翻译成相对移动。
