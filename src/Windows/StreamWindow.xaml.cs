@@ -1802,6 +1802,8 @@ public sealed partial class StreamWindow : Window
             var winW = 0;
             var winH = 0;
             _video ??= VideoSurface.CreateWin32Stream();
+            // HDR 输出必须在建串流窗口之前告诉原生层（决定交换链格式与色彩空间）
+            _video.SetHdrOutput(_settings.HdrMode != 0);
             var rc2 = _video.CreateStreamWindow($"Moonlight 串流 - {_host}", winW, winH);
             ChildDiag($"CreateStreamWindow rc={rc2}");
 

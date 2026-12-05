@@ -96,6 +96,105 @@ float4 PS(VSOut i) : SV_Target
 }
 )";
 
+const char* kShaderHdr = R"(
+// HDR 专用：源是 HDR10（PQ 传输、BT.2020 原色），YUV→RGB 后仍在 PQ 域，
+// 直接送 10-bit HDR 交换链，不做额外 EOTF/OETF。
+struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+
+VSOut VS(uint id : SV_VertexID)
+{
+    VSOut o;
+    float2 p = float2((id << 1) & 2, id & 2);
+    o.uv = p;
+    o.pos = float4(p * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+
+Texture2D<float>  texY  : register(t0);
+Texture2D<float2> texUV : register(t1);
+SamplerState      samp  : register(s0);
+cbuffer SwapCB : register(b0) { float swapUV; float3 pad0; };
+
+// SMPTE ST 2084 PQ OETF：输入是"显示参考线性亮度"（0..1 = 0..10000 nits）
+float3 linearToPq(float3 lin)
+{
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 p = pow(max(lin, 0.0), m1);
+    return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
+}
+
+float4 PS(VSOut i) : SV_Target
+{
+    // BT.2020 limited range 反量化（与 BT.709 的 1.164383 不同）
+    float y = (texY.Sample(samp, i.uv).r - 16.0 / 255.0) * 1.1689;
+
+    float2 uv = texUV.Sample(samp, i.uv).rg;
+    float u = (swapUV > 0.5 ? uv.g : uv.r) - 128.0 / 255.0;
+    float v = (swapUV > 0.5 ? uv.r : uv.g) - 128.0 / 255.0;
+
+    float3 rgb;
+    rgb.r = y + 1.67867 * v;
+    rgb.g = y - 0.18733 * u - 0.65042 * v;
+    rgb.b = y + 1.85564 * u;
+    return float4(saturate(rgb), 1.0);
+}
+)";
+
+// HDR 交换链 + SDR 内容：把 SDR 的 sRGB 值转成 PQ 域再输出（避免过曝）。
+// 参考 BT.2408：SDR 参考白取 203 nits。
+const char* kShaderHdrFromSdr = R"(
+struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+
+VSOut VS(uint id : SV_VertexID)
+{
+    VSOut o;
+    float2 p = float2((id << 1) & 2, id & 2);
+    o.uv = p;
+    o.pos = float4(p * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+
+Texture2D<float>  texY  : register(t0);
+Texture2D<float2> texUV : register(t1);
+SamplerState      samp  : register(s0);
+cbuffer SwapCB : register(b0) { float swapUV; float3 pad0; };
+
+float3 linearToPq(float3 lin)
+{
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 p = pow(max(lin, 0.0), m1);
+    return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
+}
+
+float4 PS(VSOut i) : SV_Target
+{
+    // 源是 SDR：BT.709 limited range 反量化
+    float y = (texY.Sample(samp, i.uv).r - 16.0 / 255.0) * 1.164383;
+
+    float2 uv = texUV.Sample(samp, i.uv).rg;
+    float u = (swapUV > 0.5 ? uv.g : uv.r) - 128.0 / 255.0;
+    float v = (swapUV > 0.5 ? uv.r : uv.g) - 128.0 / 255.0;
+
+    float3 rgb;
+    rgb.r = y + 1.792741 * v;
+    rgb.g = y - 0.213249 * u - 0.532909 * v;
+    rgb.b = y + 2.112402 * u;
+    rgb = saturate(rgb);
+
+    // sRGB → 线性（约 gamma 2.2）→ 按 203 nits 白点映射到 PQ 绝对亮度
+    float3 lin = pow(rgb, 2.2) * (203.0 / 10000.0);
+    return float4(linearToPq(lin), 1.0);
+}
+)";
+
 const char* kShaderPyro = R"(
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 
@@ -181,6 +280,10 @@ struct Renderer
     int copyW = 0;
     int copyH = 0;
     bool copyTenBit = false;   // copyTex 是 P010（HDR/10-bit）还是 NV12
+    bool hdrOutput = false;    // 交换链用 10-bit + HDR10 色彩空间（PQ/BT.2020）
+    bool hdrContent = false;   // 当前流内容本身是 HDR（主机发了 HDR 元数据/协商了 HDR）
+    ID3D11PixelShader* psHdr = nullptr;    // HDR 内容 → PQ 直出
+    ID3D11PixelShader* psHdrFromSdr = nullptr;   // SDR 内容 → 转 PQ 输出（避免过曝）
     int swW = 0;
     int swH = 0;
     int swFormat = -1;
@@ -363,6 +466,34 @@ bool CreateRenderTarget()
     }
     if (pyroErr) { pyroErr->Release(); }
     if (pyroBlob) { pyroBlob->Release(); }
+
+    // HDR 专用 PS（BT.2020 矩阵、PQ 域直出到 10-bit 交换链）
+    ID3DBlob* hdrBlob = nullptr;
+    ID3DBlob* hdrErr = nullptr;
+    if (SUCCEEDED(D3DCompile(kShaderHdr, strlen(kShaderHdr), nullptr, nullptr, nullptr, "PS", "ps_5_0", 0, 0, &hdrBlob, &hdrErr)))
+    {
+        g.dev->CreatePixelShader(hdrBlob->GetBufferPointer(), hdrBlob->GetBufferSize(), nullptr, &g.psHdr);
+    }
+    else if (hdrErr)
+    {
+        Log("HDR PS 编译失败：%s", (const char*)hdrErr->GetBufferPointer());
+    }
+    if (hdrErr) { hdrErr->Release(); }
+    if (hdrBlob) { hdrBlob->Release(); }
+
+    // HDR 交换链 + SDR 内容的 PS（SDR→PQ 转换，避免过曝）
+    ID3DBlob* sdr2pqBlob = nullptr;
+    ID3DBlob* sdr2pqErr = nullptr;
+    if (SUCCEEDED(D3DCompile(kShaderHdrFromSdr, strlen(kShaderHdrFromSdr), nullptr, nullptr, nullptr, "PS", "ps_5_0", 0, 0, &sdr2pqBlob, &sdr2pqErr)))
+    {
+        g.dev->CreatePixelShader(sdr2pqBlob->GetBufferPointer(), sdr2pqBlob->GetBufferSize(), nullptr, &g.psHdrFromSdr);
+    }
+    else if (sdr2pqErr)
+    {
+        Log("SDR→PQ PS 编译失败：%s", (const char*)sdr2pqErr->GetBufferPointer());
+    }
+    if (sdr2pqErr) { sdr2pqErr->Release(); }
+    if (sdr2pqBlob) { sdr2pqBlob->Release(); }
 
     return SUCCEEDED(hr);
 }
@@ -684,7 +815,18 @@ void PresentFrame()
     }
     else
     {
-    g.ctx->PSSetShader(g.ps, nullptr, 0);
+    // HDR 输出时按内容类型选 PS：
+    //   内容 HDR → PQ 直出；内容 SDR → SDR→PQ 转换（否则会过曝）
+    if (g.hdrOutput)
+    {
+        if (g.hdrContent && g.psHdr) { g.ctx->PSSetShader(g.psHdr, nullptr, 0); }
+        else if (g.psHdrFromSdr) { g.ctx->PSSetShader(g.psHdrFromSdr, nullptr, 0); }
+        else { g.ctx->PSSetShader(g.ps, nullptr, 0); }
+    }
+    else
+    {
+        g.ctx->PSSetShader(g.ps, nullptr, 0);
+    }
     g.ctx->PSSetShaderResources(0, 1, &g.srvY);
     g.ctx->PSSetShaderResources(1, 1, &g.srvUV);
     g.ctx->PSSetSamplers(0, 1, &g.samp);
@@ -911,9 +1053,31 @@ __declspec(dllexport) int ML_Init(void* device, void* context, void* swapChain, 
     return 0;
 }
 
+// 设内容是否 HDR（主机协商出 HDR 时才 1）。和交换链的 HDR 能力分开：
+// 内容 SDR + HDR 交换链时要走 SDR→PQ 转换，否则过曝。
+__declspec(dllexport) int ML_SetHdrContent(int hdr)
+{
+    const bool next = hdr != 0;
+    if (g.hdrContent != next)
+    {
+        g.hdrContent = next;
+        Log("ML_SetHdrContent: %d（内容%s）", hdr, next ? "HDR" : "SDR");
+    }
+    return 0;
+}
+
+// 设 HDR 输出（必须在 ML_HostChild 之前调用，交换链格式和色彩空间由此决定）：
+// 1 = 10-bit 交换链 + BT.2020/PQ。返回 0 成功。
+__declspec(dllexport) int ML_SetHdrOutput(int enabled)
+{
+    g.hdrOutput = enabled != 0;
+    Log("ML_SetHdrOutput: %d（%s）", enabled, g.hdrOutput ? "10-bit + BT.2020/PQ" : "8-bit SDR");
+    return 0;
+}
+
 // mlsession 在视频协商（setup 回调）里调它切编码器。
 // 参数用 MLC 的 VIDEO_FORMAT_* 值：H264=0x0001，H265=0x0100，H265_MAIN10=0x0200，AV1_MAIN8=0x1000。
-// Main10 暂按 8-bit 解（上屏还是 NV12）；AV1 走软件解码（dav1d）。
+// Main10 解到 P010；HDR 输出和 SDR 输出共用同一条管线。
 __declspec(dllexport) int ML_SetVideoFormat(int mlcFormat)
 {
     // 还没 ML_Init（比如控制台探针不建 D3D 设备）时，只报告不切换
@@ -1298,6 +1462,7 @@ __declspec(dllexport) void ML_Close(void)
     if (g.copyTex) { g.copyTex->Release(); g.copyTex = nullptr; }
     if (g.samp) { g.samp->Release(); g.samp = nullptr; }
     if (g.ps) { g.ps->Release(); g.ps = nullptr; }
+    if (g.psHdr) { g.psHdr->Release(); g.psHdr = nullptr; }
     if (g.vs) { g.vs->Release(); g.vs = nullptr; }
     if (g.rtv) { g.rtv->Release(); g.rtv = nullptr; }
     if (g.swap) { g.swap->Release(); g.swap = nullptr; }
@@ -2011,7 +2176,8 @@ bool CreateHostSwapChain()
         DXGI_SWAP_CHAIN_DESC1 desc = {};
         desc.Width = (UINT)g_host.w;
         desc.Height = (UINT)g_host.h;
-        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        // HDR 输出必须是 10-bit 交换链（DXGI 不会把 8-bit 交换链当 HDR）
+        desc.Format = g.hdrOutput ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.SampleDesc.Count = 1;
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.BufferCount = 2;
@@ -2022,6 +2188,44 @@ bool CreateHostSwapChain()
         ok = SUCCEEDED(factory->CreateSwapChainForHwnd(
             g_host.dev, g_host.child, &desc, nullptr, nullptr, &g_host.swap));
         factory->Release();
+
+        // 设成 HDR10 色彩空间（BT.2020 + SMPTE ST 2084 / PQ）
+        if (ok && g.hdrOutput)
+        {
+            IDXGISwapChain3* sc3 = nullptr;
+            if (SUCCEEDED(g_host.swap->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc3)) && sc3)
+            {
+                const HRESULT hrcs = sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+
+                // SetHDRMetaData 在 IDXGISwapChain4 上（3 只有色彩空间）
+                DXGI_HDR_METADATA_HDR10 meta = {};
+                // BT.2020 原色（归一化到 50000）
+                meta.RedPrimary[0] = 70800; meta.RedPrimary[1] = 29200;
+                meta.GreenPrimary[0] = 17000; meta.GreenPrimary[1] = 79700;
+                meta.BluePrimary[0] = 13100; meta.BluePrimary[1] = 4600;
+                meta.WhitePoint[0] = 31270; meta.WhitePoint[1] = 32900;
+                meta.MaxMasteringLuminance = 10000000u;   // 1000 nits（单位 0.0001 nit）
+                meta.MinMasteringLuminance = 50u;         // 0.005 nits
+                meta.MaxContentLightLevel = 1000;
+                meta.MaxFrameAverageLightLevel = 400;
+
+                HRESULT hrmd = E_NOINTERFACE;
+                IDXGISwapChain4* sc4 = nullptr;
+                if (SUCCEEDED(g_host.swap->QueryInterface(__uuidof(IDXGISwapChain4), (void**)&sc4)) && sc4)
+                {
+                    hrmd = sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(meta), &meta);
+                    sc4->Release();
+                }
+
+                sc3->Release();
+                Log("HDR 交换链：10-bit + BT.2020/PQ（colorspace hr=0x%08X, metadata hr=0x%08X）",
+                    (unsigned)hrcs, (unsigned)hrmd);
+            }
+            else
+            {
+                Log("HDR 交换链：SetColorSpace1 不可用（QueryInterface IDXGISwapChain3 失败）");
+            }
+        }
     }
 
     if (adapter) { adapter->Release(); }

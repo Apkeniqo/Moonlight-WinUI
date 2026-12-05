@@ -87,6 +87,9 @@ public sealed class VideoSurface : IDisposable
     /// <summary>建纯 Win32 串流窗口（Mica 背景 + 视频子窗口）。</summary>
     public int CreateStreamWindow(string title, int width, int height) => SUI_Create(title, width, height);
 
+    /// <summary>HDR 输出开关：必须在 <see cref="CreateStreamWindow"/> 之前调用（决定交换链格式/色彩空间）。</summary>
+    public void SetHdrOutput(bool enabled) => ML_SetHdrOutput(enabled ? 1 : 0);
+
     /// <summary>设置串流窗口材质（0=Mica 1=Mica Alt 2=Acrylic 3=无），与主窗口保持一致。</summary>
     public void SetBackdrop(int kind) => SUI_SetBackdrop(kind);
 
@@ -322,6 +325,9 @@ public sealed class VideoSurface : IDisposable
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern void MS_SetHdrMode(int mode);
+
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int ML_SetHdrOutput(int enabled);
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern int MS_Start(
