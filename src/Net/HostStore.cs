@@ -88,9 +88,11 @@ public static class HostStore
     {
         try
         {
-            if (File.Exists(FilePath))
+            // 读也要走候选链：主目录可能写不进（或历史上只写到了 TEMP / 程序目录）
+            var existing = AppDataStore.FindExisting("hosts.json");
+            if (existing is not null)
             {
-                var list = JsonSerializer.Deserialize<List<HostEntry>>(File.ReadAllText(FilePath), JsonOptions);
+                var list = JsonSerializer.Deserialize<List<HostEntry>>(File.ReadAllText(existing), JsonOptions);
                 if (list is { Count: > 0 })
                 {
                     var cleaned = list
@@ -127,13 +129,16 @@ public static class HostStore
 
     private static void TrySave(IReadOnlyList<HostEntry> hosts)
     {
-        try
+        var json = JsonSerializer.Serialize(hosts, JsonOptions);
+        if (!AppDataStore.TryWrite("hosts.json", json))
         {
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(hosts, JsonOptions));
-        }
-        catch
-        {
-            // 低完整性目录偶尔写不了：卡片照样能用，只是记不住
+            try
+            {
+                File.AppendAllText(
+                    Path.Combine(AppContext.BaseDirectory, "hoststore-error.log"),
+                    $"{DateTime.Now:HH:mm:ss.fff} 所有候选目录都写不进去（count={hosts.Count}）{Environment.NewLine}");
+            }
+            catch { }
         }
     }
 

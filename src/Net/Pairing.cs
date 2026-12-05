@@ -31,6 +31,43 @@ internal static class Pairing
     private static string DeviceName =>
         string.IsNullOrWhiteSpace(Environment.MachineName) ? "Moonlight" : Environment.MachineName;
 
+    /// <summary>
+    /// 确保客户端证书存在（不存在就生成一对新的自签名证书）。
+    /// 返回 true 表示这次是**新生成**的——调用方必须同时换一个新的 uniqueid：
+    /// 主机端认的是证书，证书换了但 uid 没换时，主机仍会当成已配对、跳过 PIN。
+    /// </summary>
+    private static bool EnsureClientCertificate(string certPath, string keyPath)
+    {
+        if (System.IO.File.Exists(certPath) && System.IO.File.Exists(keyPath))
+        {
+            return false;
+        }
+
+        var dir = System.IO.Path.GetDirectoryName(certPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            System.IO.Directory.CreateDirectory(dir);
+        }
+
+        using var rsa = System.Security.Cryptography.RSA.Create(2048);
+        var request = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+            "CN=Moonlight For PC",
+            rsa,
+            System.Security.Cryptography.HashAlgorithmName.SHA256,
+            System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+
+        using var cert = request.CreateSelfSigned(
+            DateTimeOffset.Now.AddDays(-1),
+            DateTimeOffset.Now.AddYears(10));
+
+        System.IO.File.WriteAllText(certPath, cert.ExportCertificatePem());
+        System.IO.File.WriteAllText(keyPath, rsa.ExportPkcs8PrivateKeyPem());
+        return true;
+    }
+
+    /// <summary>生成一个 16 位十六进制设备 ID（和原有格式一致）。</summary>
+    internal static string NewUniqueId() => Guid.NewGuid().ToString("N")[..16];
+
     /// <summary>完整配对流程。host 可以是主机名或 IP；httpPort 是主机的 HTTP 端口（默认 47989，HTTPS 取 -5）。</summary>
     public static async Task<Result> PairAsync(
         string host,
@@ -52,6 +89,38 @@ internal static class Pairing
         if (pin.Length != 4 || !int.TryParse(pin, out _))
         {
             return new Result(false, "PIN 必须是 4 位数字", null);
+        }
+
+        // 证书不存在时先自动生成（删除电脑会清掉证书，目的是让主机端重新要求 PIN）
+        bool certificateRenewed;
+        try
+        {
+            certificateRenewed = EnsureClientCertificate(certPath, keyPath);
+        }
+        catch (Exception ex)
+        {
+            return new Result(false, "生成客户端证书失败：" + ex.Message, null);
+        }
+
+        // 新证书必须配新 uid：主机认证书，证书换了但 uid 没换会被当成同一台已配对设备。
+        // uid 为空（比如取消配对时被作废）也要现场生成一个。
+        if (certificateRenewed || string.IsNullOrWhiteSpace(uniqueId))
+        {
+            uniqueId = NewUniqueId();
+            try
+            {
+                var uidDir = System.IO.Path.GetDirectoryName(certPath);
+                if (!string.IsNullOrEmpty(uidDir))
+                {
+                    System.IO.File.WriteAllText(System.IO.Path.Combine(uidDir, "uniqueid.txt"), uniqueId);
+                }
+            }
+            catch
+            {
+                // 写不进去就用内存里的新 uid，本次配对仍然有效
+            }
+
+            Log($"新证书配新 uid：{uniqueId}");
         }
 
         X509Certificate2 clientCert;
@@ -198,7 +267,13 @@ internal static class Pairing
             }
             catch (TaskCanceledException)
             {
-                return new Result(false, "配对超时（PIN 没在主机网页确认？）", null);
+                // 区分「用户点取消」和「HTTP 超时」：两者都抛 TaskCanceledException
+                return new Result(
+                    false,
+                    cancellationToken.IsCancellationRequested
+                        ? "已取消"
+                        : "配对超时（PIN 没在主机网页确认？）",
+                    null);
             }
             catch (Exception ex)
             {
