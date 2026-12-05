@@ -192,17 +192,15 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 
 ## 5. 已知问题 / 限制
 
-1. **多点触控取决于输入源**：客户端按 `WM_TOUCH` 上报的触点发送；若触摸设备/转发层只产生单点
-   （部分虚拟数字化仪实测 `count=1` 且只有 PRIMARY），画图软件同样只有一条线 —— 是输入源限制。
-2. **无手柄支持**：只实现键鼠与触控。
-3. **无 mDNS 自动发现**：主机需手动添加；电脑页的「刷新」只做 TCP 端口探测。
-4. **HDR / HEVC Main10**：需要 P010 上屏，尚未实现。
-5. **换 IP 判定依赖 hostname**：如果主机名也改了，仍会走一次配对（可用 `PairStatus` 兜底，
+1. **无手柄支持**：只实现键鼠与触控。
+2. **无 mDNS 自动发现**：主机需手动添加；电脑页的「刷新」只做 TCP 端口探测。
+3. **HDR / HEVC Main10**：需要 P010 上屏，尚未实现。
+4. **换 IP 判定依赖 hostname**：如果主机名也改了，仍会走一次配对（可用 `PairStatus` 兜底，
    但那个字段不可靠，只能当第三备选）。
-6. **卡片悬停倍数与 slot 挂钩**：`FluentCard.HoverScale` 被 `AppEntry.SlotWidth/SlotHeight` 和
+5. **卡片悬停倍数与 slot 挂钩**：`FluentCard.HoverScale` 被 `AppEntry.SlotWidth/SlotHeight` 和
    `UpdateAppCardSize`（`ItemWidth = ceil(封面宽×HoverScale)`）共同引用；不要再把槽位尺寸写成卡片尺寸，
    否则悬停放大又会被裁。
-7. **演示模式**需要自备 `test-1080p60.mp4`（未入库）。
+6. **演示模式**需要自备 `test-1080p60.mp4`（未入库）。
 
 ---
 
