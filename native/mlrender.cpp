@@ -127,8 +127,8 @@ VSOut VS(uint id : SV_VertexID)
 Texture2D<float>  texY  : register(t0);
 Texture2D<float2> texUV : register(t1);
 SamplerState      samp  : register(s0);
-// swapUV: PyroWave 双平面色度是 (V,U)；hlgMode: 内容是 HLG 而不是 HDR10/PQ
-cbuffer SwapCB : register(b0) { float swapUV; float hlgMode; float2 pad0; };
+// swapUV: PyroWave 双平面色度是 (V,U)；hdrFormat: 0=SDR 1=HDR10/PQ 2=HLG
+cbuffer SwapCB : register(b0) { float swapUV; float hdrFormat; float2 pad0; };
 
 // SMPTE ST 2084 PQ OETF：输入是"显示参考线性亮度"（0..1 = 0..10000 nits）
 float3 linearToPq(float3 lin)
@@ -157,10 +157,10 @@ float4 PS(VSOut i) : SV_Target
     rgb.b = y + 1.85564 * u;
     rgb = saturate(rgb);
 
-    // hlgMode > 0.5：内容是 HLG（主机 dynamicRange=2），交换链是 PQ。
+    // hdrFormat == 2：内容是 HLG（主机 dynamicRange=2），交换链是 PQ。
     // 必须先把 HLG 的 gamma 转成显示参考线性，再按 1000 nits 归一到 PQ 域，
     // 否则 HLG 值被当成 PQ 直接输出 → 整屏过曝。
-    if (hlgMode > 0.5)
+    if (hdrFormat > 1.5)
     {
         const float hl_a = 0.17883277;
         const float hl_b = 0.28466892;
@@ -271,6 +271,90 @@ float4 PS(VSOut i) : SV_Target
 }
 )";
 
+// PyroWave 三平面 + 10-bit HDR 交换链：三平面 R8 是 SDR/HLG 编码值，
+// 直接画到 PQ 交换链会整屏过曝，必须先按内容类型做传输函数转换。
+// cbuffer.hdrFormat: 0=内容 SDR，1=HDR10/PQ，2=HLG。
+const char* kShaderPyroHdr = R"(
+struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+
+VSOut VS(uint id : SV_VertexID)
+{
+    VSOut o;
+    float2 p = float2((id << 1) & 2, id & 2);
+    o.uv = p;
+    o.pos = float4(p * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+
+Texture2D<float> texY  : register(t0);
+Texture2D<float> texU  : register(t1);
+Texture2D<float> texV  : register(t2);
+SamplerState     samp  : register(s0);
+cbuffer SwapCB : register(b0) { float swapUV; float hdrFormat; float2 pad0; };
+
+float3 linearToPq(float3 lin)
+{
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 p = pow(max(lin, 0.0), m1);
+    return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
+}
+
+float4 PS(VSOut i) : SV_Target
+{
+    float yRaw = texY.Sample(samp, i.uv).r;
+    float uRaw = texU.Sample(samp, i.uv).r - 128.0 / 255.0;
+    float vRaw = texV.Sample(samp, i.uv).r - 128.0 / 255.0;
+
+    float3 rgb;
+    if (hdrFormat > 0.5)
+    {
+        // 非零内容格式都是 BT.2020 原色（HDR10/HLG/主机降级后的 10-bit SDR）
+        float y = (yRaw - 16.0 / 255.0) * 1.1689;
+        rgb.r = y + 1.67867 * vRaw;
+        rgb.g = y - 0.18733 * uRaw - 0.65042 * vRaw;
+        rgb.b = y + 1.85564 * uRaw;
+    }
+    else
+    {
+        // BT.709 limited（SDR 会话契约）
+        float y = (yRaw - 16.0 / 255.0) * 1.164383;
+        rgb.r = y + 1.5748 * vRaw;
+        rgb.g = y - 0.1873 * uRaw - 0.4681 * vRaw;
+        rgb.b = y + 1.8556 * uRaw;
+    }
+    rgb = saturate(rgb);
+
+    if (hdrFormat > 1.5 && hdrFormat < 2.5)
+    {
+        // HLG：反 OETF 到显示参考线性（1.0 = 1000 nits），再按 1000/10000 归一到 PQ
+        const float hl_a = 0.17883277;
+        const float hl_b = 0.28466892;
+        const float hl_c = 0.55991073;
+        float3 lin;
+        [unroll]
+        for (int ch = 0; ch < 3; ch++)
+        {
+            float e = saturate(rgb[ch]);
+            lin[ch] = e <= 0.5 ? (e * e / 3.0) : ((exp((e - hl_c) / hl_a) + hl_b) / 12.0);
+        }
+        return float4(linearToPq(saturate(lin * 0.1)), 1.0);
+    }
+
+    if (hdrFormat > 0.5 && hdrFormat < 1.5)
+    {
+        // HDR10 / PQ 内容：值已在 PQ 域，直出
+        return float4(rgb, 1.0);
+    }
+
+    // SDR 内容（含主机 PyroWave 的 10-bit SDR）→ 线性 → BT.2408 的 203 nits 参考白 → PQ
+    return float4(linearToPq(pow(rgb, 2.2) * (203.0 / 10000.0)), 1.0);
+}
+)";
+
 double NowSeconds()
 {
     static LARGE_INTEGER freq = {};
@@ -291,6 +375,8 @@ struct Renderer
     ID3D11PixelShader* ps = nullptr;
     // PyroWave GPU 双平面路径专用：三张单通道纹理（Y / Cb / Cr）
     ID3D11PixelShader* psPyro = nullptr;
+    ID3D11PixelShader* psPyroHdr = nullptr;   // 三平面 + HDR 交换链（按内容类型转 PQ）
+    ID3D11Buffer* swapCb = nullptr;           // {swapUV, hdrFormat} 常量缓冲（两分支共用）
     ID3D11ShaderResourceView* srvCb = nullptr;
     ID3D11ShaderResourceView* srvCr = nullptr;
     ID3D11SamplerState* samp = nullptr;
@@ -529,6 +615,20 @@ bool CreateRenderTarget()
     }
     if (pyroErr) { pyroErr->Release(); }
     if (pyroBlob) { pyroBlob->Release(); }
+
+    // PyroWave 三平面 + HDR 交换链的 PS（内容 SDR/HLG/PQ 三种都转成 PQ 输出）
+    ID3DBlob* pyroHdrBlob = nullptr;
+    ID3DBlob* pyroHdrErr = nullptr;
+    if (SUCCEEDED(D3DCompile(kShaderPyroHdr, strlen(kShaderPyroHdr), nullptr, nullptr, nullptr, "PS", "ps_5_0", 0, 0, &pyroHdrBlob, &pyroHdrErr)))
+    {
+        g.dev->CreatePixelShader(pyroHdrBlob->GetBufferPointer(), pyroHdrBlob->GetBufferSize(), nullptr, &g.psPyroHdr);
+    }
+    else if (pyroHdrErr)
+    {
+        Log("PyroWave HDR PS 编译失败：%s", (const char*)pyroHdrErr->GetBufferPointer());
+    }
+    if (pyroHdrErr) { pyroHdrErr->Release(); }
+    if (pyroHdrBlob) { pyroHdrBlob->Release(); }
 
     // HDR 专用 PS（BT.2020 矩阵、PQ 域直出到 10-bit 交换链）
     ID3DBlob* hdrBlob = nullptr;
@@ -866,6 +966,9 @@ void Notify(const std::string& text)
         return;
     }
 
+    // 诊断：确认事件真的入队了（C# 侧取不到时靠这行区分"没入队"还是"没轮询"）
+    Log("Notify 入队：%s", text.c_str());
+
     std::lock_guard<std::mutex> lock(g_noticeLock);
     // 最多积压 8 条，避免 UI 没轮询时无限增长
     while (g_notices.size() >= 8)
@@ -876,7 +979,10 @@ void Notify(const std::string& text)
 }
 
 // C# 轮询：取一条待提示消息（空 = 没有）。UTF-8 写入，返回 1 表示有消息。
-__declspec(dllexport) int ML_PollNotice(char* buf, int cap)
+// 必须 extern "C"：否则导出名会被 C++ 修饰（?ML_PollNotice@@...），
+// C# 的 DllImport("ML_PollNotice") 找不到，EntryPointNotFoundException 被
+// VideoSurface 静默吞掉 → 所有 native 提示都永远不显示。
+extern "C" __declspec(dllexport) int ML_PollNotice(char* buf, int cap)
 {
     if (!buf || cap <= 1)
     {
@@ -911,8 +1017,36 @@ void PresentFrame()
 
     if (g.pyrowaveActive.load() == 2 && g.psPyro && g.srvCb && g.srvCr)
     {
-        // PyroWave GPU 三平面路径：Y / Cb / Cr 各自一张单通道纹理
-        g.ctx->PSSetShader(g.psPyro, nullptr, 0);
+        // PyroWave GPU 三平面路径：Y / Cb / Cr 各自一张单通道纹理。
+        // HDR 交换链下必须换 HDR 版 PS：三平面里是 SDR/HLG 编码值，
+        // 用 SDR 版直接画到 PQ 交换链会整屏过曝（PyroWave + HDR 首进过曝的根因）。
+        const bool usePyroHdr = g.hdrOutput && g.psPyroHdr;
+        {
+            // 诊断：记录本条路径的实际条件（一次运行就能判定是否走了 HDR 版 PS）
+            static int diagKey = -1;
+            const int key = (g.hdrOutput ? 100 : 0) + g.hdrFormat * 10 + (g.psPyroHdr ? 1 : 0);
+            if (diagKey != key)
+            {
+                diagKey = key;
+                Log("Pyro 渲染路径：hdrOutput=%d hdrFormat=%d psPyroHdr=%d → %s",
+                    g.hdrOutput ? 1 : 0, g.hdrFormat, g.psPyroHdr ? 1 : 0,
+                    usePyroHdr ? "PyroHdr" : "Pyro");
+            }
+        }
+        if (usePyroHdr)
+        {
+            static int pyroHdrLogged = -1;
+            if (pyroHdrLogged != g.hdrFormat)
+            {
+                pyroHdrLogged = g.hdrFormat;
+                Log("PyroWave HDR 输出：PS=PyroHdr 内容格式=%d（0=SDR 1=HDR10 2=HLG）", g.hdrFormat);
+            }
+            g.ctx->PSSetShader(g.psPyroHdr, nullptr, 0);
+        }
+        else
+        {
+            g.ctx->PSSetShader(g.psPyro, nullptr, 0);
+        }
         g.ctx->PSSetShaderResources(0, 1, &g.srvY);
         g.ctx->PSSetShaderResources(1, 1, &g.srvCb);
         g.ctx->PSSetShaderResources(2, 1, &g.srvCr);
@@ -941,25 +1075,24 @@ void PresentFrame()
 
     // PyroWave GPU 双平面路径的色度是 (V,U)，需要交换；其它路径（NV12）保持原样
     {
-        static ID3D11Buffer* swapCB = nullptr;
-        if (!swapCB)
+        if (!g.swapCb)
         {
             D3D11_BUFFER_DESC bd = {};
             bd.ByteWidth = 16;
             bd.Usage = D3D11_USAGE_DEFAULT;
             bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-            g.dev->CreateBuffer(&bd, nullptr, &swapCB);
+            g.dev->CreateBuffer(&bd, nullptr, &g.swapCb);
         }
-        if (swapCB)
+        if (g.swapCb)
         {
             // [0] swapUV：PyroWave 双平面色度是 (V,U)
-            // [1] hlgMode：内容是 HLG（主机 dynamicRange=2）时着色器要做 HLG→PQ，否则过曝
+            // [1] hdrFormat：0=SDR 1=HDR10/PQ 2=HLG（着色器据此做传输函数转换，否则过曝）
             const float swap[4] = {
                 g.pyrowaveActive.load() == 2 ? 1.0f : 0.0f,
-                g.hdrFormat == 2 ? 1.0f : 0.0f,
+                (float)g.hdrFormat,
                 0.0f, 0.0f };
-            g.ctx->UpdateSubresource(swapCB, 0, nullptr, swap, 0, 0);
-            ID3D11Buffer* cbs[1] = { swapCB };
+            g.ctx->UpdateSubresource(g.swapCb, 0, nullptr, swap, 0, 0);
+            ID3D11Buffer* cbs[1] = { g.swapCb };
             g.ctx->PSSetConstantBuffers(0, 1, cbs);
         }
     }
@@ -1055,13 +1188,30 @@ void DrawFrame(AVFrame* frame)
         return;
     }
 
-    // 软件解码出来的 YUV420P（AV1）/ NV12
+    // 软件解码出来的 YUV420P（AV1/软解 HEVC）/ NV12
     if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_NV12 ||
         frame->format == AV_PIX_FMT_YUVJ420P)
     {
         if (UploadSoftwareFrame(frame))
         {
             PresentFrame();
+        }
+        else
+        {
+            static std::atomic<int> upFail{ 0 };
+            if (upFail.fetch_add(1) < 5)
+            {
+                Log("软件帧上传失败：fmt=%d %dx%d", (int)frame->format, frame->width, frame->height);
+            }
+        }
+        return;
+    }
+
+    {
+        static std::atomic<int> fmtLog{ 0 };
+        if (fmtLog.fetch_add(1) < 5)
+        {
+            Log("未处理的解码帧格式：fmt=%d %dx%d", (int)frame->format, frame->width, frame->height);
         }
     }
 }
@@ -1193,17 +1343,20 @@ __declspec(dllexport) int ML_Init(void* device, void* context, void* swapChain, 
     return 0;
 }
 
-// 设内容 HDR 格式（主机协商出 HDR 时才非 0）：0=SDR，1=HDR10/PQ，2=HLG。
-// 和交换链的 HDR 能力分开：内容 SDR + HDR 交换链时要走 SDR→PQ 转换，否则过曝。
+// 设内容格式：0=SDR(BT.709)，1=HDR10/PQ，2=HLG，3=10-bit SDR(BT.2020 原色 + SDR 传输)。
+// 3 是 Windows 主机 PyroWave 在"请求 HDR"时的实际契约（主机日志：
+// encode color contract: colorspace=BT.2020/SDR, bitDepth=10, dynamicRange=1）：
+// 值不是 PQ，按 PQ 直出会整屏过曝，必须走 SDR→PQ 转换。
 __declspec(dllexport) int ML_SetHdrContent(int mode)
 {
-    const int next = mode < 0 ? 0 : (mode > 2 ? 2 : mode);
+    const int next = (mode < 0 || mode > 3) ? 0 : mode;
     if (g.hdrFormat != next)
     {
         g.hdrFormat = next;
-        g.hdrContent = next != 0;
+        g.hdrContent = (next == 1 || next == 2);
         Log("ML_SetHdrContent: %d（内容%s）", next,
-            next == 1 ? "HDR10/PQ" : next == 2 ? "HLG" : "SDR");
+            next == 1 ? "HDR10/PQ" : next == 2 ? "HLG" :
+            next == 3 ? "10bit SDR/BT.2020" : "SDR");
     }
     return 0;
 }
@@ -1323,7 +1476,7 @@ __declspec(dllexport) int ML_SetVideoFormat(int mlcFormat)
         const char* codecName = want == AV_CODEC_ID_AV1 ? "AV1" :
                                 want == AV_CODEC_ID_HEVC ? "HEVC" : "H.264";
         Log("%s 硬解不可用，回退软解", codecName);
-        Notify(std::string(codecName) + " 硬件解码不可用，已回退为 CPU 解码（CPU 占用会升高）");
+        Notify(std::string(codecName) + " 硬件解码器不可用，本次串流使用软件解码");
         ok = OpenDecoder(want, false);
     }
     if (ok)
@@ -1477,7 +1630,8 @@ __declspec(dllexport) int ML_Frame(void)
         const uint64_t n = ++frameTick;
         if (n % 120 == 0)
         {
-            if (PipeProbe()) Log("frame=%llu queue=%d", (unsigned long long)n, (int)g.queueDepth);
+            // 无条件打一条：判断 Render 到底有没有进到 native 这一层
+            Log("frame=%llu queue=%d dec=%d", (unsigned long long)n, (int)g.queueDepth, g.dec ? 1 : 0);
         }
     }
     {
@@ -1636,7 +1790,10 @@ __declspec(dllexport) int ML_Frame(void)
         drew = true;
         if (dn % 120 == 0)
         {
-            if (PipeProbe()) Log("draw=%llu queue=%d", (unsigned long long)dn, (int)g.queueDepth);
+            // 无条件打一条：软解不出画面时用它区分"没到上屏这一层"还是"上传/格式不对"
+            Log("draw=%llu queue=%d fmt=%d %dx%d",
+                (unsigned long long)dn, (int)g.queueDepth,
+                (int)g.hold->format, g.hold->width, g.hold->height);
         }
         av_frame_unref(g.hold);
     }
@@ -1760,6 +1917,10 @@ __declspec(dllexport) void ML_Close(void)
     if (g.samp) { g.samp->Release(); g.samp = nullptr; }
     if (g.ps) { g.ps->Release(); g.ps = nullptr; }
     if (g.psHdr) { g.psHdr->Release(); g.psHdr = nullptr; }
+    if (g.psHdrFromSdr) { g.psHdrFromSdr->Release(); g.psHdrFromSdr = nullptr; }
+    if (g.psPyro) { g.psPyro->Release(); g.psPyro = nullptr; }
+    if (g.psPyroHdr) { g.psPyroHdr->Release(); g.psPyroHdr = nullptr; }
+    if (g.swapCb) { g.swapCb->Release(); g.swapCb = nullptr; }
     if (g.vs) { g.vs->Release(); g.vs = nullptr; }
     if (g.rtv) { g.rtv->Release(); g.rtv = nullptr; }
     if (g.swap) { g.swap->Release(); g.swap = nullptr; }

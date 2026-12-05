@@ -181,10 +181,11 @@ static int DrSetupPyrowave(int width, int height, int redrawRate)
     g_pyroHeight = height;
     g_pyroFrames = 0;
 
-    // PyroWave 也走 HDR 色彩契约：告诉渲染层当前内容是 PQ / HLG / SDR，
-    // 否则 g.hdrFormat 一直是 0，HLG 内容会被当 SDR 输出（过曝）。
-    ML_SetHdrContent(g_hdrMode);
-    SLog("PyroWave：内容 HDR 模式 = %d（0=SDR 1=HDR10/PQ 2=HLG）", g_hdrMode);
+    // 内容格式初值：解码出首帧后由 pyrowave_decoder_get_color_metadata 用主机
+    // 真正的颜色契约纠正（见 DrSubmitPyrowave）。这里只是首帧之前的兜底。
+    const int pyroContentMode = (g_hdrMode != 0) ? 3 : 0;
+    ML_SetHdrContent(pyroContentMode);
+    SLog("PyroWave：内容模式初值 = %d（0=SDR 1=HDR10/PQ 2=HLG 3=10bit SDR/BT.2020）", pyroContentMode);
 
     // 双 GPU 机器上必须让 Vulkan 和上屏 D3D11 是同一块显卡，否则共享纹理导入会失败。
     unsigned char luidBytes[8] = {};
@@ -401,6 +402,33 @@ static int DrSubmitPyrowave(PDECODE_UNIT du)
     if (!pyrowave_decoder_decode_is_ready(g_pyroDec, true))
     {
         return DR_OK;
+    }
+
+    // 按主机真正下发的 PyroWave 颜色契约判定内容格式（不靠客户端猜）：
+    //   PQ              → 1 HDR10/PQ 直出
+    //   HLG             → 2 HLG→PQ 转换
+    //   BT.2020 + BT.709 传输 → 3 十位 SDR（主机“请求 HDR 但捕获侧没有 HDR”时的降级，
+    //                            按 PQ 直出会整屏过曝）
+    //   BT.709          → 0 SDR
+    {
+        static int lastTransfer = -1;
+        static int lastPrimaries = -1;
+        pyrowave_color_metadata cm = {};
+        if (pyrowave_decoder_get_color_metadata(g_pyroDec, &cm))
+        {
+            if ((int)cm.transfer != lastTransfer || (int)cm.primaries != lastPrimaries)
+            {
+                lastTransfer = (int)cm.transfer;
+                lastPrimaries = (int)cm.primaries;
+                const int contentMode =
+                    cm.transfer == PYROWAVE_TRANSFER_PQ ? 1 :
+                    cm.transfer == PYROWAVE_TRANSFER_HLG ? 2 :
+                    (cm.primaries == PYROWAVE_COLOR_PRIMARIES_BT2020 ? 3 : 0);
+                SLog("PyroWave 颜色契约：primaries=%d transfer=%d transform=%d range=%d → 内容格式 %d",
+                     (int)cm.primaries, (int)cm.transfer, (int)cm.transform, (int)cm.range, contentMode);
+                ML_SetHdrContent(contentMode);
+            }
+        }
     }
 
     if (g_pyroGpu)
@@ -1804,13 +1832,19 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     auto requestLaunch = [&](const char* verb, int launchAppId, HttpResponse& result) -> bool
     {
         char query[2048] = {};
+        // hdrMode 必须带上：主机的 display_device 只按这个查询参数决定是否把
+        // 显示器/虚拟显示器切到 HDR（Sunshine nvhttp: enable_hdr = args["hdrMode"]）。
+        // 不带的话主机一直认为客户端要 SDR：VDD 保持 SDR → is_hdr()=false →
+        // PyroWave 的颜色契约被降级成 BT.2020/SDR（"cannot satisfy the negotiated
+        // signal"），HDR 永远起不来。
         sprintf_s(query,
                   "/%s?appid=%d&mode=%dx%dx%d&additionalStates=1&sops=0&clientname=MoonlightWinUI"
                   "&rikey=%s&rikeyid=%d&localAudioPlayMode=0"
-                  "&surroundAudioInfo=%d&remoteControllersBitmap=0&gcmap=0&gcpersist=0%s",
+                  "&surroundAudioInfo=%d&remoteControllersBitmap=0&gcmap=0&gcpersist=0&hdrMode=%d%s",
                   verb, launchAppId, width, height, fps,
                   riKeyHex.c_str(), riKeyId,
                   SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(sc.audioConfiguration),
+                  g_hdrMode,
                   LiGetLaunchUrlQueryParameters());
 
         SLog("%s 请求：%.240s…", verb, query);

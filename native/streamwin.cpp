@@ -620,6 +620,90 @@ static int g_toastAlpha = 0;               // 当前不透明度 0..255（淡入
 static const int kToastAlphaMax = 235;
 static const int kToastFadeStep = 26;      // 每拍变化量（约 150ms 淡入/淡出）
 static const int kToastFadeOutMs = 420;    // 到期前多久开始淡出
+// 顶层分层窗口用 UpdateLayeredWindow（32 位预乘 ARGB）而不是色键：
+// 色键抠图是二值匹配，抗锯齿的圆角边缘永远抠不干净（边缘毛刺），
+// 而 32 位 alpha 表面能给出真正的半透明圆角。
+static const int kOverlayStatusAlpha = 170;
+static int g_overlayAlpha = 0;                  // 0..255，每帧写进 BLENDFUNCTION
+static int g_overlayX = 0, g_overlayY = 0;      // 屏幕坐标，由 LayoutStatusOverlay 算
+static int g_overlayW = 100, g_overlayH = 100;
+
+struct LayeredSurface
+{
+    HDC dc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ old = nullptr;
+    void* bits = nullptr;
+    int w = 0;
+    int h = 0;
+};
+
+static LayeredSurface s_layer;
+
+static void ReleaseLayeredSurface()
+{
+    if (s_layer.dc)
+    {
+        if (s_layer.old) { SelectObject(s_layer.dc, s_layer.old); }
+        if (s_layer.bmp) { DeleteObject(s_layer.bmp); }
+        DeleteDC(s_layer.dc);
+    }
+    s_layer = {};
+}
+
+static bool EnsureLayeredSurface(HDC refDc, int w, int h)
+{
+    if (w <= 0) { w = 1; }
+    if (h <= 0) { h = 1; }
+
+    if (s_layer.dc && s_layer.w == w && s_layer.h == h)
+    {
+        return true;
+    }
+
+    ReleaseLayeredSurface();
+
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;      // 自上而下
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    HDC mem = CreateCompatibleDC(refDc);
+    void* bits = nullptr;
+    HBITMAP bmp = mem ? CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!mem || !bmp || !bits)
+    {
+        if (bmp) { DeleteObject(bmp); }
+        if (mem) { DeleteDC(mem); }
+        return false;
+    }
+
+    s_layer.dc = mem;
+    s_layer.bmp = bmp;
+    s_layer.old = SelectObject(mem, bmp);
+    s_layer.bits = bits;
+    s_layer.w = w;
+    s_layer.h = h;
+    return true;
+}
+
+// 状态遮罩用「子窗口 + 整窗 alpha」：子窗口随主窗口自动跟随，坐标就是客户区坐标，
+// 不会像顶层弹窗那样去和 DPI/窗口位置打架。
+static void SetOverlayAlpha(HWND hwnd, int alpha)
+{
+    if (!hwnd)
+    {
+        return;
+    }
+
+    if (alpha < 0) { alpha = 0; }
+    if (alpha > 255) { alpha = 255; }
+    SetLayeredWindowAttributes(hwnd, 0, (BYTE)alpha, LWA_ALPHA);
+}
+
 static bool StatusModeIsToast()
 {
     return g_statusText.empty() && !g_toastText.empty() &&
@@ -691,14 +775,13 @@ static void EnsureBootFont()
 }
 
 /// <summary>GDI+ 抗锯齿渐变弧（字体不可用时的后备）。</summary>
-static void PaintSpinner(HDC dc, int cx, int cy, int r)
+static void PaintSpinnerOn(Gdiplus::Graphics& g, int cx, int cy, int r)
 {
     if (!g_gdiplusReady)
     {
         return;
     }
 
-    Gdiplus::Graphics g(dc);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
 
     const int segs = 40;
@@ -760,50 +843,11 @@ static void PaintStatus()
 
     HDC dc = s_bufDc;
 
-    // toast 模式：只画那条横幅，不填充整窗（否则整窗半透明会压暗画面）
-    const bool toastMode = StatusModeIsToast();
-    if (!toastMode)
-    {
-        HBRUSH bg = CreateSolidBrush(RGB(12, 14, 20));
-        FillRect(dc, &rc, bg);
-        DeleteObject(bg);
-    }
-    else
-    {
-        // 清成透明（用色键，见 EnsureStatusWindow 的 SetLayeredWindowAttributes）
-        HBRUSH clear = CreateSolidBrush(RGB(1, 2, 3));
-        FillRect(dc, &rc, clear);
-        DeleteObject(clear);
-    }
+    HBRUSH bg = CreateSolidBrush(RGB(12, 14, 20));
+    FillRect(dc, &rc, bg);
+    DeleteObject(bg);
 
-    if (toastMode && !g_toastText.empty())
-    {
-        // 胶囊状：圆角半径取高度的一半，两端正好半圆
-        SetBkMode(dc, TRANSPARENT);
-        HBRUSH bar = CreateSolidBrush(RGB(24, 26, 32));
-        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-        HGDIOBJ oldBrush = SelectObject(dc, bar);
-        const int capsule = rc.bottom / 2;
-        RoundRect(dc, 0, 0, rc.right, rc.bottom, capsule, capsule);
-        SelectObject(dc, oldBrush);
-        SelectObject(dc, oldPen);
-        DeleteObject(bar);
-
-        HFONT font = CreateFontW(-20, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                 CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-        HGDIOBJ oldFont = SelectObject(dc, font);
-        SetTextColor(dc, RGB(240, 242, 248));
-        RECT tr = rc;
-        tr.left += 18;
-        tr.right -= 18;
-        DrawTextW(dc, g_toastText.c_str(), -1, &tr,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        SelectObject(dc, oldFont);
-        DeleteObject(font);
-    }
-
-    if (!toastMode && !g_statusText.empty())
+    if (!g_statusText.empty())
     {
         EnsureGdiplus();
 
@@ -829,7 +873,7 @@ static void PaintStatus()
         const int cx = rc.right / 2;
         const int cy = top + ringR;
 
-        // 优先用 Win11 开机转圈字体（逐帧字形），不可用时回退到 GDI+ 弧
+        // 优先用 Win11 开机转圈字体（逐帧字形），不可用时回退 GDI+ 弧
         EnsureBootFont();
         if (g_bootFontOk && g_bootFont)
         {
@@ -847,7 +891,8 @@ static void PaintStatus()
         }
         else
         {
-            PaintSpinner(dc, cx, cy, ringR);
+            Gdiplus::Graphics g(dc);
+            PaintSpinnerOn(g, cx, cy, ringR);
         }
 
         RECT box = rc;
@@ -911,14 +956,14 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                     else
                     {
-                        SetLayeredWindowAttributes(hwnd, 0, 170, LWA_ALPHA);
+                        SetOverlayAlpha(hwnd, 170);
                         LayoutStatusOverlay();
                     }
                     return 0;
                 }
 
-                SetLayeredWindowAttributes(hwnd, 0, (BYTE)g_toastAlpha, LWA_ALPHA);
-                InvalidateRect(hwnd, nullptr, TRUE);   // layered 窗口改 alpha 必须重绘才可见
+                SetOverlayAlpha(hwnd, g_toastAlpha);
+                LayoutStatusOverlay();   // alpha 变了要重排：胶囊淡入时一起上滑
             }
             else if (g_toastAlpha < kToastAlphaMax)
             {
@@ -928,8 +973,8 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 {
                     g_toastAlpha = kToastAlphaMax;
                 }
-                SetLayeredWindowAttributes(hwnd, 0, (BYTE)g_toastAlpha, LWA_ALPHA);
-                InvalidateRect(hwnd, nullptr, TRUE);
+                SetOverlayAlpha(hwnd, g_toastAlpha);
+                LayoutStatusOverlay();   // 同上：淡入过程中同步滑动位置并重绘
             }
 
             return 0;
@@ -976,7 +1021,10 @@ static void EnsureStatusWindow()
         return;
     }
 
-    // 做成串流窗口的子窗口：父窗口移动/缩放时自动跟随，且始终在客户区内
+    // 用「顶层分层弹窗 + owner=主窗口」而不是 WS_CHILD：
+    // 分层子窗口在 Win11 上画出来的内容常常被父窗口绘制盖掉（toast/遮罩整块不显示），
+    // 顶层 layered 窗口 + LWA_COLORKEY 是唯一稳定的做法。
+    // owner 关系保证主窗口最小化/销毁时它跟着走，位置在 LayoutStatusOverlay 里按屏幕坐标同步。
     g_statusWin = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
         L"MoonlightStatusOverlay", L"",
@@ -986,7 +1034,7 @@ static void EnsureStatusWindow()
     if (g_statusWin)
     {
         // 整窗半透明：既能看清下面定格的画面，又能压暗它
-        SetLayeredWindowAttributes(g_statusWin, 0, 170, LWA_ALPHA);
+        SetOverlayAlpha(g_statusWin, 170);
     }
 }
 
@@ -1007,20 +1055,6 @@ static void LayoutStatusOverlay()
     }
 
     // 子窗口坐标相对父客户区；HWND_TOP 遮罩压在视频子窗口之上
-    if (StatusModeIsToast())
-    {
-        // toast：只占中下方一条，绝不满屏，避免压暗画面
-        const int maxW = w - 80 > 200 ? w - 80 : w;
-        const int barH = 56;
-        const int barW = min(maxW, 720);
-        const int x = (w - barW) / 2;
-        const int y = h - barH - (h / 6);   // 中下方（离底 1/6 处）
-        SetWindowPos(g_statusWin, HWND_TOP, x, y, barW, barH,
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        InvalidateRect(g_statusWin, nullptr, TRUE);
-        return;
-    }
-
     SetWindowPos(g_statusWin, HWND_TOP, 0, 0, w, h,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_statusWin, nullptr, TRUE);
@@ -1475,6 +1509,9 @@ extern "C" __declspec(dllexport) void* SUI_GetHwnd(void)
     return g_win;
 }
 
+// hud.cpp 导出的 toast（和性能栏同一套分层窗口机制）
+extern "C" void HudSetToast(const wchar_t* text, int durationMs);
+
 extern "C" __declspec(dllexport) void SUI_SetStatus(const wchar_t* text)
 {
     const std::wstring next = text ? text : L"";
@@ -1504,7 +1541,7 @@ extern "C" __declspec(dllexport) void SUI_SetStatus(const wchar_t* text)
     if (g_statusWin)
     {
         // 状态遮罩用 170 压暗画面；toast 用 230 保证可读
-        SetLayeredWindowAttributes(g_statusWin, 0, StatusModeIsToast() ? 230 : 170, LWA_ALPHA);
+        SetOverlayAlpha(g_statusWin, StatusModeIsToast() ? 230 : 170);
         SetTimer(g_statusWin, kStatusSpinTimerId, kStatusSpinTimerMs, nullptr);
         Diag("SUI_SetStatus: overlay hwnd=%p visible=%d text-set",
              (void*)g_statusWin, (int)IsWindowVisible(g_statusWin));
@@ -1515,43 +1552,13 @@ extern "C" __declspec(dllexport) void SUI_SetStatus(const wchar_t* text)
     }
 }
 
+// 轻提示（toast）改走 hud.cpp 那套分层窗口（和性能栏同一机制）：
+// 每帧 UpdateLayeredWindow + 32 位 alpha，能稳定压在视频上，圆角也平滑。
+// 状态遮罩窗口只负责连接阶段的"正在启动视频流…"。
 extern "C" __declspec(dllexport) void SUI_SetToast(const wchar_t* text, int durationMs)
 {
-    std::wstring next = text ? text : L"";
-    if (next.empty())
-    {
-        g_toastText.clear();
-        if (g_statusWin)
-        {
-            KillTimer(g_statusWin, kToastTimerId);
-            if (g_statusText.empty())
-            {
-                ShowWindow(g_statusWin, SW_HIDE);
-            }
-        }
-        return;
-    }
-
-    g_toastText = next;
-    g_toastUntilTick = GetTickCount64() + (durationMs > 0 ? (unsigned long long)durationMs : 3000ull);
-    g_toastAlpha = 0;   // 从全透明开始淡入
-
-    // toast 优先：正在显示的「正在重连…」这类状态遮罩会让 toast 让位（否则永远看不到）
-    g_statusText.clear();
-    if (g_statusWin)
-    {
-        KillTimer(g_statusWin, kStatusSpinTimerId);
-    }
-
-    EnsureStatusWindow();
-    LayoutStatusOverlay();
-    if (g_statusWin)
-    {
-        SetTimer(g_statusWin, kToastTimerId, kToastTimerMs, nullptr);
-        SetLayeredWindowAttributes(g_statusWin, 0, 0, LWA_ALPHA);   // 起始全透明，靠定时器淡入
-        ShowWindow(g_statusWin, SW_SHOWNA);
-        InvalidateRect(g_statusWin, nullptr, TRUE);
-    }
+    Diag("SUI_SetToast: len=%d", text ? (int)wcslen(text) : -1);
+    HudSetToast(text, durationMs);
 }
 
 extern "C" __declspec(dllexport) void SUI_SetVideoReady(int ready)

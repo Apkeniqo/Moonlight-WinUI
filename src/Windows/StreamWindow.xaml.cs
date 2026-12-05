@@ -2164,7 +2164,7 @@ public sealed partial class StreamWindow : Window
                 var (vc, hw) = _video.GetVideoInfo();
                 var codecName = vc switch { 1 => "H264", 2 => "HEVC", 3 => "AV1", 4 => "PyroWave", _ => _settings.Codec == 2 ? "HEVC" : _settings.Codec == 1 ? "H264" : "AV1" };
                 // HDR 内容：解码器后面带上传输函数（HEVC HLG (GPU) / HEVC HDR10 (GPU)），SDR 不加
-                var hdrName = _video.GetHdrFormat() switch { 1 => "HDR10 ", 2 => "HLG ", _ => "" };
+                var hdrName = _video.GetHdrFormat() switch { 1 => "HDR10 ", 2 => "HLG ", 3 => "SDR10 ", _ => "" };
                 hudParts.Add($"{codecName} {hdrName}({(hw ? "GPU" : "CPU")})");
             }
             if ((_settings.OverlayItems & 4) != 0) { hudParts.Add($"编码/解码：{p.EncodeMs:F1} ms/{p.DecodeMs:F1} ms"); }
@@ -2628,6 +2628,22 @@ public sealed partial class StreamWindow : Window
         RenderTick();
     }
 
+    /// <summary>取一条 native 侧的降级/回退提示并显示（每帧调用，开销只是一次加锁取队列）。</summary>
+    private void TryShowNativeNotice()
+    {
+        try
+        {
+            if (_video?.PollNotice() is { Length: > 0 } notice)
+            {
+                ChildDiag($"notice: {notice}");
+                _video.SetToast(notice, 4000);
+            }
+        }
+        catch
+        {
+        }
+    }
+
     private void RenderTick()
     {
         if (_video is null)
@@ -2648,6 +2664,10 @@ public sealed partial class StreamWindow : Window
 
         System.Threading.Interlocked.Exchange(ref _lastRenderTickMs, Environment.TickCount64);
 
+        // native 侧的降级/回退事件（硬解回退软解等）每帧取一次：
+        // 不能等 streamState>=1，回退发生在视频流建立阶段，短命会话可能还没到 1 就结束。
+        TryShowNativeNotice();
+
         var t0 = _clock.Elapsed.TotalMilliseconds;
         try
         {
@@ -2655,6 +2675,7 @@ public sealed partial class StreamWindow : Window
         }
         catch (Exception ex)
         {
+            ChildDiag($"Render 异常：{ex.GetType().Name}: {ex.Message}");
             ShowStatus("渲染失败：" + ex.Message);
             _video = null;
             return;
@@ -2688,12 +2709,7 @@ public sealed partial class StreamWindow : Window
                 ApplyRemoteCursorMode();
             }
 
-            // native 侧的降级/回退事件（GPU 解码回退 CPU 等）复用 toast 提示
-            if (streamState >= 1 && _video.PollNotice() is { Length: > 0 } notice)
-            {
-                ChildDiag($"notice: {notice}");
-                _video.SetToast(notice, 4000);
-            }
+            // native 侧的降级/回退事件在 TryShowNativeNotice 里每帧取（不能等 state>=1）
 
             // D3D 设备丢失（0x887A0005）后画面会永久冻结，且重启串流也不会自愈：
             // 提示用户并停止轮询，避免一直黑屏干等

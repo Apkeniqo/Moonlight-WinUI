@@ -13,9 +13,13 @@
 //   HudDraw(swapChain, width, height)         // 每帧调用：内容变了才重画
 
 #include <windows.h>
+#include <gdiplus.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdarg>
 #include <string>
+
+#pragma comment(lib, "gdiplus.lib")
 
 namespace {
 
@@ -33,6 +37,20 @@ struct HudState
 
 HudState g_hud;
 volatile LONG g_gearClicked = 0;
+
+// 轻提示（toast）：和性能栏共用同一套分层窗口 + 每帧 UpdateLayeredWindow 的机制，
+// 所以它能稳定压在视频上、跟着视频窗口移动，并且天然支持淡入淡出。
+struct ToastState
+{
+    std::wstring text;
+    unsigned long long startTick = 0;
+    unsigned long long untilTick = 0;
+    int lastAlpha = -1;
+    int lastSlide = -1;
+};
+
+ToastState g_toast;
+HWND g_toastWnd = nullptr;
 
 bool g_gearDragging2 = false;
 bool g_gearMoved2 = false;
@@ -60,8 +78,21 @@ void HudLog(const char* fmt, ...)
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
 
+    // 统一写 %LOCALAPPDATA%\MoonlightForPC\hud.log：安装版在 Program Files，
+    // 相对路径的日志会落到 CWD（通常是 System32）而丢失
+    char path[MAX_PATH] = {};
+    const char* la = getenv("LOCALAPPDATA");
+    if (la && la[0])
+    {
+        sprintf_s(path, sizeof(path), "%s\\MoonlightForPC\\hud.log", la);
+    }
+    else
+    {
+        strcpy_s(path, sizeof(path), "hud.log");
+    }
+
     FILE* f = nullptr;
-    if (fopen_s(&f, "hud.log", "a") == 0 && f)
+    if (fopen_s(&f, path, "a") == 0 && f)
     {
         SYSTEMTIME st;
         GetLocalTime(&st);
@@ -72,11 +103,22 @@ void HudLog(const char* fmt, ...)
 
 void RenderGearHud();
 void RenderTextHud();
+void UpdateToastAnim();
+
+// toast 定时器：不依赖视频帧也能做淡入淡出（解码/连接阶段没有帧时同样要能显示提示）
+static const UINT_PTR kHudToastTimerId = 1;
+static const UINT kHudToastTimerMs = 16;
 
 const wchar_t* kHudClass = L"MoonlightHudLayer";
 
 LRESULT CALLBACK HudWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == WM_TIMER && wp == kHudToastTimerId)
+    {
+        UpdateToastAnim();
+        return 0;
+    }
+
     if (hwnd == g_gearWnd)
     {
         switch (msg)
@@ -403,6 +445,264 @@ void RenderGearHud()
 
 }  // namespace
 
+// ---------------- toast（复用性能栏的分层窗口机制） ----------------
+namespace {
+
+ULONG_PTR g_hudGdiplusToken = 0;
+bool g_hudGdiplusReady = false;
+
+void EnsureHudGdiplus()
+{
+    if (g_hudGdiplusReady)
+    {
+        return;
+    }
+
+    Gdiplus::GdiplusStartupInput input;
+    if (Gdiplus::GdiplusStartup(&g_hudGdiplusToken, &input, nullptr) == Gdiplus::Ok)
+    {
+        g_hudGdiplusReady = true;
+    }
+}
+
+void PushLayerAlpha(HWND wnd, HDC memDc, HBITMAP bitmap, int width, int height,
+                    int screenX, int screenY, int alpha)
+{
+    if (!wnd || !memDc || !bitmap)
+    {
+        return;
+    }
+
+    auto screenDc = GetDC(nullptr);
+    auto oldBitmap = SelectObject(memDc, bitmap);
+
+    POINT src = { 0, 0 };
+    POINT dst = { screenX, screenY };
+    SIZE size = { width, height };
+    int a = alpha < 0 ? 0 : (alpha > 255 ? 255 : alpha);
+    BLENDFUNCTION blend = { AC_SRC_OVER, 0, (BYTE)a, AC_SRC_ALPHA };
+
+    UpdateLayeredWindow(wnd, screenDc, &dst, &size, memDc, &src, 0, &blend, ULW_ALPHA);
+
+    SelectObject(memDc, oldBitmap);
+    ReleaseDC(nullptr, screenDc);
+}
+
+// 画面中下方居中的胶囊：GDI+ 画到 32 位预乘 ARGB，边缘天然平滑
+void RenderToastHud(int alpha, int slide)
+{
+    if (!g_toastWnd || !g_owner || g_toast.text.empty())
+    {
+        return;
+    }
+
+    EnsureHudGdiplus();
+    if (!g_hudGdiplusReady)
+    {
+        return;
+    }
+
+    auto screenDc = GetDC(nullptr);
+    auto memDc = CreateCompatibleDC(screenDc);
+    ReleaseDC(nullptr, screenDc);
+    if (!memDc)
+    {
+        return;
+    }
+
+    // 用 GDI+ 自己量文字宽度：GDI 的 DT_CALCRECT 比 GDI+ 实际排版窄，
+    // 按它算出来的胶囊宽度会让右边被裁掉一截。
+    Gdiplus::Font textFont(L"Segoe UI", 20.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat measureFmt;
+    measureFmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+    Gdiplus::RectF measured(0.0f, 0.0f, 0.0f, 0.0f);
+    {
+        Gdiplus::Bitmap probe(1, 1, PixelFormat32bppPARGB);
+        Gdiplus::Graphics mg(&probe);
+        mg.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        mg.MeasureString(g_toast.text.c_str(), -1, &textFont,
+                         Gdiplus::PointF(0.0f, 0.0f), &measureFmt, &measured);
+    }
+
+    const int padX = 26;      // 胶囊两端留白（含半圆半径）
+    const int height = 56;
+    int width = (int)(measured.Width + 0.5f) + padX * 2 + 8;
+    if (width < 260) { width = 260; }
+    if (width > 760) { width = 760; }
+
+    RECT ownerRc = {};
+    GetClientRect(g_owner, &ownerRc);
+    const int vw = (int)ownerRc.right;
+    const int vh = (int)ownerRc.bottom;
+    if (vw < 64 || vh < 64)
+    {
+        DeleteDC(memDc);
+        return;
+    }
+
+    // 绘制表面四周留 2px 透明边距：路径正好贴着位图边界时，
+    // 抗锯齿过渡和 1px 描边会被裁在外侧，看着就是"圆角被切了一块"。
+    constexpr int kMargin = 2;
+    const int surfW = width + kMargin * 2;
+    const int surfH = height + kMargin * 2;
+
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = surfW;
+    bi.bmiHeader.biHeight = -surfH;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    auto bitmap = CreateDIBSection(memDc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap || !bits)
+    {
+        if (bitmap) { DeleteObject(bitmap); }
+        DeleteDC(memDc);
+        return;
+    }
+
+    auto oldBitmap = SelectObject(memDc, bitmap);
+    memset(bits, 0, (size_t)surfW * (size_t)surfH * 4u);
+
+    {
+        Gdiplus::Bitmap surface(surfW, surfH, surfW * 4, PixelFormat32bppPARGB, (BYTE*)bits);
+        Gdiplus::Graphics g(&surface);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+
+        const float left = (float)kMargin;
+        const float top = (float)kMargin;
+        const float d = (float)height;
+        const float right = left + (float)width;
+        const float bottom = top + (float)height;
+
+        Gdiplus::GraphicsPath path;
+        path.AddArc(left, top, d, d, 180.0f, 90.0f);
+        path.AddArc(right - d, top, d, d, 270.0f, 90.0f);
+        path.AddArc(right - d, bottom - d, d, d, 0.0f, 90.0f);
+        path.AddArc(left, bottom - d, d, d, 90.0f, 90.0f);
+        path.CloseFigure();
+
+        // 胶囊本身半透明：能透出下面的画面，但不影响文字可读性
+        Gdiplus::SolidBrush fill(Gdiplus::Color(200, 26, 28, 36));
+        g.FillPath(&fill, &path);
+        Gdiplus::Pen edge(Gdiplus::Color(120, 96, 100, 118), 1.0f);
+        g.DrawPath(&edge, &path);
+
+        Gdiplus::StringFormat fmt;
+        fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+        fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+        fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+        Gdiplus::SolidBrush textBrush(Gdiplus::Color(255, 240, 242, 248));
+        Gdiplus::RectF box(left + (float)padX, top, (float)(width - padX * 2), (float)height);
+        g.DrawString(g_toast.text.c_str(), -1, &textFont, box, &fmt, &textBrush);
+    }
+
+    POINT origin = { 0, 0 };
+    ClientToScreen(g_owner, &origin);
+    const int x = (vw - width) / 2 - kMargin;
+    const int y = vh - height - (vh / 6) + slide - kMargin;   // 居中偏下，离底 1/6
+
+    PushLayerAlpha(g_toastWnd, memDc, bitmap, surfW, surfH, origin.x + x, origin.y + y, alpha);
+    ShowWindow(g_toastWnd, SW_SHOWNOACTIVATE);
+
+    SelectObject(memDc, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(memDc);
+}
+
+// 每帧由 HudDraw 推进：淡入 160ms、到期前 420ms 淡出、淡入时从下方 12px 滑上来
+void UpdateToastAnim()
+{
+    if (g_toast.text.empty() || !g_toastWnd)
+    {
+        return;
+    }
+
+    const unsigned long long now = GetTickCount64();
+    if (now >= g_toast.untilTick)
+    {
+        g_toast.text.clear();
+        g_toast.lastAlpha = -1;
+        g_toast.lastSlide = -1;
+        if (g_toastWnd)
+        {
+            KillTimer(g_toastWnd, kHudToastTimerId);
+        }
+        ShowWindow(g_toastWnd, SW_HIDE);
+        return;
+    }
+
+    constexpr unsigned long long fadeInMs = 160;
+    constexpr unsigned long long fadeOutMs = 420;
+
+    int alpha = 255;
+    const unsigned long long elapsed = now - g_toast.startTick;
+    if (elapsed < fadeInMs)
+    {
+        alpha = (int)(255ull * elapsed / fadeInMs);
+    }
+
+    const unsigned long long left = g_toast.untilTick - now;
+    if (left < fadeOutMs)
+    {
+        const int fade = (int)(255ull * left / fadeOutMs);
+        if (fade < alpha) { alpha = fade; }
+    }
+
+    if (alpha < 0) { alpha = 0; }
+    if (alpha > 255) { alpha = 255; }
+
+    const int slide = (12 * (255 - alpha)) / 255;
+
+    if (alpha != g_toast.lastAlpha || slide != g_toast.lastSlide)
+    {
+        g_toast.lastAlpha = alpha;
+        g_toast.lastSlide = slide;
+        RenderToastHud(alpha, slide);
+    }
+}
+
+}  // namespace
+
+extern "C" __declspec(dllexport) void HudSetToast(const wchar_t* text, int durationMs)
+{
+    if (!text || !text[0])
+    {
+        g_toast.text.clear();
+        if (g_toastWnd)
+        {
+            KillTimer(g_toastWnd, kHudToastTimerId);
+            ShowWindow(g_toastWnd, SW_HIDE);
+        }
+        return;
+    }
+
+    if (!g_toastWnd && g_owner)
+    {
+        g_toastWnd = CreateLayerWindow(false);
+    }
+    if (!g_toastWnd)
+    {
+        HudLog("HudSetToast: no layer window (owner=%p)", g_owner);
+        return;
+    }
+
+    g_toast.text = text;
+    g_toast.startTick = GetTickCount64();
+    g_toast.untilTick = g_toast.startTick + (durationMs > 0 ? (unsigned long long)durationMs : 3000ull);
+    g_toast.lastAlpha = -1;
+    g_toast.lastSlide = -1;
+
+    SetTimer(g_toastWnd, kHudToastTimerId, kHudToastTimerMs, nullptr);
+    UpdateToastAnim();   // 立刻画一帧，避免等下一帧视频
+
+    HudLog("HudSetToast ok len=%u owner=%p wnd=%p", (unsigned)g_toast.text.size(), g_owner, g_toastWnd);
+}
+
 extern "C" __declspec(dllexport) int HudInit(void* d3dDevice)
 {
     (void)d3dDevice;
@@ -434,6 +734,7 @@ extern "C" __declspec(dllexport) void HudSetOwner(void* videoHwnd)
     // 必须拆掉重建，否则性能栏永远不出现。
     if (g_textWnd) { DestroyWindow(g_textWnd); g_textWnd = nullptr; }
     if (g_gearWnd) { DestroyWindow(g_gearWnd); g_gearWnd = nullptr; }
+    if (g_toastWnd) { DestroyWindow(g_toastWnd); g_toastWnd = nullptr; }
 
     g_lastHudW = 0;
     g_lastHudH = 0;
@@ -443,8 +744,11 @@ extern "C" __declspec(dllexport) void HudSetOwner(void* videoHwnd)
     g_lastOriginX = g_lastOriginY = -99999;
 
     g_textWnd = CreateLayerWindow(false);
+    g_toastWnd = CreateLayerWindow(false);
+    g_toast.text.clear();
+    g_toast.lastAlpha = -1;
 
-    HudLog("HudSetOwner owner=%p text=%p gear=%p", g_owner, g_textWnd, g_gearWnd);
+    HudLog("HudSetOwner owner=%p text=%p gear=%p toast=%p", g_owner, g_textWnd, g_gearWnd, g_toastWnd);
 }
 
 extern "C" __declspec(dllexport) void HudSetAlign(int align)
@@ -556,6 +860,9 @@ extern "C" __declspec(dllexport) void HudSetVisible(int visible)
 extern "C" __declspec(dllexport) void HudDraw(void* swapChain, int width, int height)
 {
     (void)swapChain;
+
+    // toast 和性能栏开关无关：每帧推进淡入淡出/上滑
+    UpdateToastAnim();
 
     if (!g_owner || !g_hudVisible || (!g_textWnd && !g_gearWnd))
     {
