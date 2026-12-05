@@ -187,9 +187,6 @@ public sealed class VideoSurface : IDisposable
     private static extern int ML_StartFile(string path, double fps);
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void ML_PushPacket(IntPtr data, int length);
-
-    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern void ML_Queue(out int depth, out long pushed, out long dropped);
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
@@ -514,25 +511,6 @@ public sealed class VideoSurface : IDisposable
     public long PacketsPushed { get; private set; }
     public long PacketsDropped { get; private set; }
 
-    /// <summary>真实串流时由网络线程/回调调用（对应 moonlight-common-c 的解码回调）。</summary>
-    public void PushPacket(byte[] accessUnit)
-    {
-        if (accessUnit is null || accessUnit.Length == 0)
-        {
-            return;
-        }
-
-        var handle = System.Runtime.InteropServices.GCHandle.Alloc(accessUnit, System.Runtime.InteropServices.GCHandleType.Pinned);
-        try
-        {
-            ML_PushPacket(handle.AddrOfPinnedObject(), accessUnit.Length);
-        }
-        finally
-        {
-            handle.Free();
-        }
-    }
-
     /// <summary>原生子窗口模式：视频和光标都在一个 Win32 子 HWND 里（绕过 WinUI 的光标限制）。</summary>
     private VideoSurface()
     {
@@ -615,7 +593,7 @@ public sealed class VideoSurface : IDisposable
             throw new InvalidOperationException($"ML_Init 失败：{hr}");
         }
 
-        // 演示用：把测试流按 60fps 当"网络包"推进来；真串流时改成 ML_PushPacket
+        // 演示用：把测试流按 60fps 当"网络包"推进来；真串流走 MS_Start 由 native 直接推包
         hr = ML_StartFile(videoPath, 60.0);
         if (hr != 0)
         {
@@ -762,33 +740,13 @@ public sealed class VideoSurface : IDisposable
 
     // ---------------- 真串流 ----------------
 
-    /// <summary>停掉演示用的"文件喂包"线程；切到真串流前先调。</summary>
-    public void StopDemo()
-    {
-        if (_initialized)
-        {
-            ML_StopFile();
-        }
-    }
-
     /// <summary>
     /// 原生子窗口模式下的演示流：直接把本地 H.264 裸流按 fps 推进解码队列。
-    /// （子窗口模式不走 SwapChainPanel 那套初始化，所以不能复用 StartDemo。）
+    /// （子窗口模式不走 SwapChainPanel 那套初始化。）
     /// </summary>
     public bool StartDemoFile(string h264Path, double fps)
     {
         return ML_StartFile(h264Path, fps) == 0;
-    }
-    /// <summary>回到演示模式：按 fps 把本地 H.264 裸流当网络包推进来。</summary>
-    public void StartDemo(string h264Path, double fps)
-    {
-        if (!_initialized)
-        {
-            return;
-        }
-
-        ML_StopFile();
-        ML_StartFile(h264Path, fps);
     }
 
     /// <summary>

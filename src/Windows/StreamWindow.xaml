@@ -94,10 +94,6 @@
                     </StackPanel>
                 </Border>
 
-                <!-- 客户端自己画的光标（Parsec 式：主机不再画，形状由 LI_CURSOR_UPDATE 驱动） -->
-                <Image x:Name="CursorImage" Visibility="Collapsed" IsHitTestVisible="False"
-                       Stretch="Fill" Width="32" Height="32" />
-
                 <Border x:Name="ControlButton" Width="40" Height="40" CornerRadius="20"
                         Background="#73000000" BorderBrush="#40FFFFFF" BorderThickness="1"
                         Opacity="0.8"

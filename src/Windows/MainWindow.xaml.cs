@@ -43,7 +43,6 @@ public sealed partial class MainWindow : Window
     public static MainWindow? Instance { get; private set; }
     private FrameworkElement? _activePage;
     private bool _settingsReady;
-    private long _lastAppLoadTick;
     private int _cardRowsRetries;   // 面板没生成时的有限重试次数
     private double _lastCardAvailable = -1;
     private int _lastCardRows = -1;
@@ -550,7 +549,6 @@ public sealed partial class MainWindow : Window
         HostStatus.Text = string.Empty;
 
         var result = await Task.Run(() => HostApi.GetAppList(host, httpsPort));
-        _lastAppLoadTick = Environment.TickCount64;
 
         LogDiag($"LoadApps: host={host} success={result.Success} apps={result.Apps.Count} hostVisible={HostPage.Visibility}");
 
@@ -1197,20 +1195,6 @@ public sealed partial class MainWindow : Window
             XamlRoot = Content.XamlRoot,
         };
         await dialog.ShowAsync();
-    }
-
-    private async Task<bool> ShowConfirmDialogAsync(string title, string message, string yes, string no)
-    {
-        var dialog = new ContentDialog
-        {
-            Title = title,
-            Content = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap },
-            PrimaryButtonText = yes,
-            CloseButtonText = no,
-            DefaultButton = ContentDialogButton.Primary,
-            XamlRoot = Content.XamlRoot,
-        };
-        return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
 
     /// <summary>下载安装包到临时目录，完成后可立即运行。</summary>
@@ -2415,9 +2399,6 @@ public sealed partial class MainWindow : Window
     private double _settingsWheelSpeed;
     private DispatcherTimer? _settingsWheelStopTimer;
     private DispatcherTimer? _settingsAnimTimer;
-    private double _settingsAnimFrom;
-    private double _settingsAnimTo;
-    private long _settingsAnimStartMs;
 
     private void InitSettingsSmoothScroll()
     {

@@ -108,40 +108,6 @@ internal static class FluentCard
         return slot;
     }
 
-    /// <summary>点击时的「按下回弹」动画：放大到悬停尺寸再弹回静止尺寸。</summary>
-    public static void Pulse(FrameworkElement card)
-    {
-        if (card is null || !Attached.Contains(card))
-        {
-            return;
-        }
-
-        var visual = ElementCompositionPreview.GetElementVisual(card);
-        var compositor = visual.Compositor;
-        var easing = compositor.CreateCubicBezierEasingFunction(
-            new System.Numerics.Vector2(0.2f, 0.9f),
-            new System.Numerics.Vector2(0.2f, 1f));
-
-        var scale = compositor.CreateVector3KeyFrameAnimation();
-        scale.InsertKeyFrame(0.35f, new System.Numerics.Vector3(HoverScale, HoverScale, 1f), easing);
-        scale.InsertKeyFrame(1f, new System.Numerics.Vector3(RestScale, RestScale, 1f), easing);
-        scale.Duration = TimeSpan.FromMilliseconds(280);
-        visual.StartAnimation("Scale", scale);
-    }
-
-    /// <summary>按 slot 找里面的卡片并播放点击动画。</summary>
-    public static void PulseSlot(Grid? slot)
-    {
-        if (slot is null || slot.Children.Count == 0)
-        {
-            return;
-        }
-
-        if (slot.Children[0] is FrameworkElement card)
-        {
-            Pulse(card);
-        }
-    }
     /// <summary>已经在界面里的卡片：原地替换成 slot（应用卡片用）。</summary>
     public static void AttachInPlace(Border card, int index = 0)
     {

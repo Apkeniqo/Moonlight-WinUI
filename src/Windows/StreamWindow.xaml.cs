@@ -269,7 +269,6 @@ public sealed partial class StreamWindow : Window
 
     // ---- 性能浮窗：每 0.5s 取一次 native 的 6 个指标 ----
     // ---- 悬浮按钮：贴边停靠，不用时半隐藏 ----
-    private bool _overlayPlaced;
     private bool _draggingButton;
     private bool _buttonMoved;
     private Windows.Foundation.Point _dragStartPoint;
@@ -332,7 +331,6 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
-        _overlayPlaced = true;
         ApplyDock(_peeked);
     }
 
@@ -1027,7 +1025,6 @@ public sealed partial class StreamWindow : Window
         _cursorModeApplied = false;
         _cursorModeAttempts = 0;
         _appliedCursorShape = -1;
-        _localCursorHidden = false;
 
         if (rc == 0)
         {
@@ -1045,42 +1042,6 @@ public sealed partial class StreamWindow : Window
     private readonly DispatcherTimer _cursorTimer = new() { Interval = TimeSpan.FromMilliseconds(33) };
     private int _appliedCursorShape = -1;
 
-    /// <summary>跟随主机光标：可见性 + 形状（主机在本地光标模式下推 LI_CURSOR_UPDATE）。</summary>
-    private Microsoft.UI.Xaml.Media.Imaging.WriteableBitmap? _cursorBitmap;
-
-    /// <summary>主机推来的 BGRA 像素 → WriteableBitmap（尺寸变了就重建）。</summary>
-    /// <summary>光标跟着主机：形状用主机推的位图自己画，系统指针藏起来（Parsec 式）。</summary>
-
-    /// <summary>从主机位图猜一个最接近的系统光标形状（WinUI 只支持内置形状）。</summary>
-
-
-    private readonly DispatcherTimer _cursorVisibilityTimer = new() { Interval = TimeSpan.FromMilliseconds(40) };
-    private bool _localCursorHidden;
-
-    /// <summary>只同步「可见性」：主机光标不可见时把本地指针隐藏，可见时恢复（形状不管）。</summary>
-    private void CursorVisibility_Tick(object? sender, object e)
-    {
-        if (_video is null)
-        {
-            return;
-        }
-
-        var state = _video.GetCursorState();
-        if (!state.Visible)
-        {
-            if (!_localCursorHidden)
-            {
-                _localCursorHidden = true;
-                // 计数可能被 XAML 加过，循环压到 -1
-                while (NativeMouse.ShowCursor(false) >= 0) { }
-            }
-        }
-        else if (_localCursorHidden)
-        {
-            _localCursorHidden = false;
-            while (NativeMouse.ShowCursor(true) < 0) { }
-        }
-    }
     private void CursorTimer_Tick(object? sender, object e)
     {
         if (!_cursorModeApplied || _video is null)
@@ -1127,7 +1088,6 @@ public sealed partial class StreamWindow : Window
     [DllImport("user32.dll")]
     private static extern bool GetClientRect(IntPtr hwnd, out WinRect rect);
 
-    private bool _cursorLocalMode;
     private bool _firstFrameShown;
     private GamepadInput? _gamepad;
     private DispatcherTimer? _perfCardTimer;
@@ -1222,7 +1182,6 @@ public sealed partial class StreamWindow : Window
     private VideoSurface.PanelApplyDelegate? _panelApplyDelegate;
 
     private bool _hudGearInitialized;
-    private int _hudLastW;
 
     private IntPtr _streamHwnd;
     // 默认用 Win32 弹窗渲染（光标可控、HUD 可用）；设 ML_CHILDVIDEO=0 退回纯 WinUI3
@@ -1356,17 +1315,11 @@ public sealed partial class StreamWindow : Window
 
         // 原生窗口模式一律用本地光标：零延迟，形状由 WM_SETCURSOR 同步
         var wantLocal = _useChildVideo || (_settings.AbsoluteMouse && _settings.HideRemoteCursor);
-        _cursorLocalMode = wantLocal;
         var rc = _video.SetCursorMode(wantLocal ? 1 : 0);
         _cursorModeAttempts++;
         if (rc == 0 && wantLocal)
         {
             _cursorModeApplied = true;
-
-            // 可见性同步（两种模式都做）；形状同步只有原生弹窗模式能做
-            // 可见性同步已停用（ShowCursor 会造成指针闪烁）
-            // _cursorVisibilityTimer.Tick += CursorVisibility_Tick;
-            // _cursorVisibilityTimer.Start();
 
             // Win32 窗口模式：形状同步交给视频窗口自己的 WM_SETCURSOR。
             // 这个 33ms 定时器是从 UI 线程 SetCursor 的，全局生效 —— 会连带主窗口一起闪。
@@ -1584,7 +1537,6 @@ public sealed partial class StreamWindow : Window
             _cursorModeApplied = false;
             _cursorModeAttempts = 0;
             _appliedCursorShape = -1;
-            _localCursorHidden = false;
             if (rc == 0)
             {
                 DispatcherQueue.TryEnqueue(ApplyRemoteCursorMode);
@@ -2254,7 +2206,6 @@ public sealed partial class StreamWindow : Window
             if (!_hudGearInitialized)
             {
                 _hudGearInitialized = true;
-                _hudLastW = w;
                 _video.SetHudGear((int)Math.Max(8, w - 56), 12, true);
             }
 
@@ -2526,7 +2477,6 @@ public sealed partial class StreamWindow : Window
 
     private const uint IMAGE_ICON = 1;
     private const uint LR_LOADFROMFILE = 0x10;
-    private const uint LR_DEFAULTSIZE = 0x40;
     private const uint WM_SETICON = 0x0080;
 
     /// <summary>给原生串流窗口设置标题栏/任务栏图标（Win32 模式下 AppWindow.SetIcon 不管用）。</summary>
@@ -2790,9 +2740,6 @@ public sealed partial class StreamWindow : Window
     }
 
     // ---------------- 指针锁定（relative capture） ----------------
-
-    private const string PointerHintDefault = "点一下画面：给焦点并锁定指针（Ctrl+Alt+Shift+Q 释放）";
-    private const string PointerHintLocked = "指针已锁定 · Ctrl+Alt+Shift+Q 释放，或切走窗口";
 
     private readonly HashSet<int> _keysDown = new();
     private readonly HashSet<int> _mouseButtonsDown = new();
