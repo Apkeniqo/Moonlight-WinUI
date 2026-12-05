@@ -228,7 +228,6 @@ HTTP 侧接口：
 - **仅支持 Windows x64**；
 - **无手柄输入**（XInput / DInput 尚未实现）；
 - **无 mDNS 自动发现**，主机需手动添加；
-- **多点触控依赖输入源**：客户端同时处理 `WM_TOUCH` 与 `WM_POINTER*` 两条上报路径，但触摸设备或转发层只产生单点时，系统侧只会派发一个触点；
 - **HDR 与麦克风**尚未支持；
 - **PyroWave GPU 零拷贝默认关闭**：需设环境变量 `ML_PYROWAVE_GPU=1` 启用，默认走 CPU 回读（更稳）；
 - **安装包未做代码签名**：SmartScreen 会提示「未知发布者」，选择「仍要运行」即可（正在申请 SignPath / Azure Trusted Signing）；
