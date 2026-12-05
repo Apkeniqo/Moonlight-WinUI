@@ -199,7 +199,7 @@ public sealed class VideoSurface : IDisposable
     private static extern void ML_Size(out int width, out int height);
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void ML_Stats(out int decodedFrames, out double lastDecodeMs);
+    private static extern void ML_Stats(out int decodedFrames, out double lastDecodeMs, out double lastFrameLatencyMs);
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern void ML_StreamSize(out int width, out int height);
@@ -507,6 +507,8 @@ public sealed class VideoSurface : IDisposable
     }
     public int DecodedFrames { get; private set; }
     public double LastDecodeMs { get; private set; }
+    /// <summary>单帧客户端延迟：解码 + 上屏（不含网络）。</summary>
+    public double LastFrameLatencyMs { get; private set; }
     public int QueueDepth { get; private set; }
     public long PacketsPushed { get; private set; }
     public long PacketsDropped { get; private set; }
@@ -699,7 +701,7 @@ public sealed class VideoSurface : IDisposable
         }
 
         bool drew = ML_Frame() != 0;
-        ML_Stats(out int decoded, out double ms);
+        ML_Stats(out int decoded, out double ms, out double frameLatencyMs);
         ML_Queue(out int depth, out long pushed, out long dropped);
         QueueDepth = depth;
         PacketsPushed = pushed;
@@ -712,6 +714,7 @@ public sealed class VideoSurface : IDisposable
         }
         DecodedFrames = decoded;
         LastDecodeMs = ms;
+        LastFrameLatencyMs = frameLatencyMs;
         return drew;
     }
 
@@ -810,7 +813,17 @@ public sealed class VideoSurface : IDisposable
         return (packets, bytes, connected != 0);
     }
 
-    /// <summary>性能浮窗的 6 个指标（fps / 编码 / 解码 / 网络 / 丢包 / 码率）。</summary>
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int ML_GetVideoInfo(out int codec, out int hardware);
+
+    /// <summary>当前解码器：codec 1=H264 2=HEVC 3=AV1 4=PyroWave；hardware=1 表示硬解/GPU。</summary>
+    public (int Codec, bool Hardware) GetVideoInfo()
+    {
+        ML_GetVideoInfo(out var c, out var h);
+        return (c, h == 1);
+    }
+
+    /// <summary>性能浮窗的指标（fps / 编码 / 解码 / 网络 / 丢包 / 码率 / 帧延迟）。</summary>
     [StructLayout(LayoutKind.Sequential)]
     public struct PerfStats
     {
@@ -820,71 +833,9 @@ public sealed class VideoSurface : IDisposable
         public float RttMs;
         public float LossPercent;
         public float BitrateKbps;
+        /// <summary>单帧客户端延迟：解码 + 上屏（不含网络）。</summary>
+        public float FrameLatencyMs;
     }
-
-    // ---- 性能信息卡片（原生分层窗口） ----
-    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void PERF_Init(IntPtr ownerRoot);
-
-    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void PERF_SetConfig(int pos, int items, int cornerSingle, double opacity);
-
-    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void PERF_Update(IntPtr lines, int count, int singleLine);
-
-    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void PERF_Destroy();
-
-    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
-    private static extern int ML_GetVideoInfo(out int codec, out int hardware);
-
-    /// <summary>当前解码器：codec 1=H264 2=HEVC 3=AV1；hardware=1 表示 d3d11va 硬解。</summary>
-    public (int Codec, bool Hardware) GetVideoInfo()
-    {
-        ML_GetVideoInfo(out var c, out var h);
-        return (c, h == 1);
-    }
-
-    public void PerfInit(IntPtr ownerRoot) => PERF_Init(ownerRoot);
-
-    public void PerfConfig(int pos, int items, bool cornerSingle, double opacity)
-        => PERF_SetConfig(pos, items, cornerSingle ? 1 : 0, opacity);
-
-    /// <summary>更新卡片内容；单行用空格分隔。</summary>
-    public void PerfUpdate(string[] lines, bool singleLine)
-    {
-        var handles = new IntPtr[lines.Length];
-        try
-        {
-            for (var i = 0; i < lines.Length; i++)
-            {
-                handles[i] = Marshal.StringToHGlobalUni(lines[i]);
-            }
-
-            var buf = Marshal.AllocHGlobal(IntPtr.Size * handles.Length);
-            try
-            {
-                Marshal.Copy(handles, 0, buf, handles.Length);
-                PERF_Update(buf, lines.Length, singleLine ? 1 : 0);
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(buf);
-            }
-        }
-        finally
-        {
-            foreach (var h in handles)
-            {
-                if (h != IntPtr.Zero)
-                {
-                    Marshal.FreeHGlobal(h);
-                }
-            }
-        }
-    }
-
-    public void PerfDestroy() => PERF_Destroy();
 
     public PerfStats GetPerf()
     {
