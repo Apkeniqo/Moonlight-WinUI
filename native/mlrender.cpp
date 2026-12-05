@@ -199,6 +199,8 @@ struct Renderer
     std::atomic<double> lastDecodeMs{0};
     // 单帧客户端延迟：本 tick 从开始解码到上屏完成（解码 + 提交 + Present）
     std::atomic<double> lastFrameLatencyMs{0};
+    // 最近一次 PresentFrame 的耗时（PyroWave/软解等不走 ML_Frame 解码循环的路径靠它）
+    std::atomic<double> lastPresentMs{0};
     std::atomic<int> pyrowaveActive{0};   // PyroWave 解码在 mlsession，这里只存标志给 UI 查
     std::atomic<int> queueDepth{0};
 };
@@ -656,6 +658,7 @@ static bool g_presentPending = false;
 
 void PresentFrame()
 {
+    const double presentStart = NowSeconds();
     D3D11_VIEWPORT vp = { 0, 0, (float)g.w, (float)g.h, 0, 1 };
     g.ctx->OMSetRenderTargets(1, &g.rtv, nullptr);
     g.ctx->RSSetViewports(1, &vp);
@@ -726,6 +729,8 @@ void PresentFrame()
         }
         return;
     }
+
+    g.lastPresentMs = (NowSeconds() - presentStart) * 1000.0;
 
     if (FAILED(phr))
     {
@@ -1235,11 +1240,11 @@ __declspec(dllexport) void ML_StreamSize(int* width, int* height)
     if (height) { *height = g.streamH.load(); }
 }
 
-__declspec(dllexport) void ML_Stats(int* decodedFrames, double* lastDecodeMs, double* lastFrameLatencyMs)
+__declspec(dllexport) void ML_Stats(int* decodedFrames, double* lastDecodeMs, double* lastPresentMs)
 {
     if (decodedFrames) { *decodedFrames = (int)g.decoded.load(); }
     if (lastDecodeMs) { *lastDecodeMs = g.lastDecodeMs.load(); }
-    if (lastFrameLatencyMs) { *lastFrameLatencyMs = g.lastFrameLatencyMs.load(); }
+    if (lastPresentMs) { *lastPresentMs = g.lastPresentMs.load(); }
 }
 
 __declspec(dllexport) void ML_Queue(int* depth, long long* pushed, long long* dropped)

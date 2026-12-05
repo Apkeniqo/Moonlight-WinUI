@@ -58,7 +58,7 @@ extern "C" void ML_PushPacket(const void* data, int len);
 extern "C" int ML_SetVideoFormat(int mlcFormat);
 
 // mlrender.cpp：解码统计（帧数 / 上一帧解码耗时 ms）
-extern "C" void ML_Stats(int* decodedFrames, double* lastDecodeMs, double* lastFrameLatencyMs);
+extern "C" void ML_Stats(int* decodedFrames, double* lastDecodeMs, double* lastPresentMs);
 // mlaudio.cpp：Opus 多流解码 + WASAPI 播放
 extern "C" int MA_Init(int audioConfiguration, const OPUS_MULTISTREAM_CONFIGURATION* cfg);
 extern "C" void MA_Start(void);
@@ -2238,8 +2238,8 @@ __declspec(dllexport) void MS_Perf(float* out)
 
     int decodedFrames = 0;
     double lastDecodeMs = 0;
-    double frameLatencyMs = 0;
-    ML_Stats(&decodedFrames, &lastDecodeMs, &frameLatencyMs);
+    double presentMs = 0;
+    ML_Stats(&decodedFrames, &lastDecodeMs, &presentMs);
 
     const double now = PerfNowSeconds();
     const uint64_t bytes = (uint64_t)LiGetRTPVideoBytesReceived();
@@ -2269,13 +2269,27 @@ __declspec(dllexport) void MS_Perf(float* out)
     uint32_t rttVariance = 0;
     LiGetEstimatedRttInfo(&rtt, &rttVariance);
 
+    const float encodeMs = g_hostLatencyTenthMs.load() / 10.0f;   // 主机编码（PyroWave 上报，普通编码为 0）
+    const float netMs = rtt / 2.0f;                               // 网络单程
+    const float decodeMs = (float)lastDecodeMs;
+    const float renderMs = (float)presentMs;
+
     out[0] = g_perfFps;
-    out[1] = g_hostLatencyTenthMs.load() / 10.0f;
-    out[2] = (float)lastDecodeMs;
-    out[3] = rtt / 2.0f;    // MLC 给的是 RTT，单向按一半估
+    out[1] = encodeMs;
+    out[2] = decodeMs;
+    out[3] = netMs;
     out[4] = (float)LiGetEstimatedVideoFrameLossPercentage();
     out[5] = g_perfKbps;
-    out[6] = (float)frameLatencyMs;   // 单帧客户端延迟（解码 + 上屏）
+    // 帧延迟 = 端到端：主机编码 + 网络单程 + 客户端解码 + 上屏
+    out[6] = encodeMs + netMs + decodeMs + renderMs;
+
+    {
+        static int perfLogTick = 0;
+        if (++perfLogTick % 60 == 0)
+        {
+            SLog("perf: enc=%.1f net=%.1f dec=%.1f render=%.1f e2e=%.1f", encodeMs, netMs, decodeMs, renderMs, out[6]);
+        }
+    }
 }
 
 } // extern "C"

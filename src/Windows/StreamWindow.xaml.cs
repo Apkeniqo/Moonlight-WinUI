@@ -2096,6 +2096,7 @@ public sealed partial class StreamWindow : Window
                 hudParts.Add($"{codecName} ({(hw ? "GPU" : "CPU")})");
             }
             if ((_settings.OverlayItems & 4) != 0) { hudParts.Add($"编码/解码：{p.EncodeMs:F1} ms/{p.DecodeMs:F1} ms"); }
+            if ((_settings.OverlayItems & 4) != 0) { hudParts.Add($"帧延迟：{p.FrameLatencyMs:F1} ms"); }
             if ((_settings.OverlayItems & 8) != 0) { hudParts.Add($"网络：{p.RttMs:F1} ms"); }
             if ((_settings.OverlayItems & 16) != 0) { hudParts.Add($"丢包：{p.LossPercent:F1}%"); }
             if ((_settings.OverlayItems & 32) != 0) { hudParts.Add($"{p.BitrateKbps / 1000.0:F1} Mbps"); }
