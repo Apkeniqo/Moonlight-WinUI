@@ -1099,19 +1099,29 @@ __declspec(dllexport) int ML_GetHdrFormat(void)
 // 串流窗口是复用的，交换链格式必须跟着变，否则 SDR 内容会画到 10-bit HDR 交换链上（黑屏/错色）。
 __declspec(dllexport) int ML_SetHdrOutput(int enabled)
 {
-    const bool next = enabled != 0;
-    if (g.hdrOutput == next)
-    {
-        return 0;
-    }
-
-    g.hdrOutput = next;
-    Log("ML_SetHdrOutput: %d（%s）", enabled, next ? "10-bit + BT.2020/PQ" : "8-bit SDR");
+    const bool wantHdr = enabled != 0;
+    g.hdrOutput = wantHdr;
 
     if (!g_host.swap)
     {
-        return 0;   // 还没建窗口，下次创建时会按新格式来
+        Log("ML_SetHdrOutput: %d（%s）窗口未创建，下次按此格式建", enabled,
+            wantHdr ? "10-bit + BT.2020/PQ" : "8-bit SDR");
+        return 0;
     }
+
+    // 不信标志，直接看交换链实际格式：标志和格式可能不同步
+    // （窗口复用 + 之前重建过时会这样，结果是 SDR 内容画到 10-bit 交换链上黑屏）
+    DXGI_SWAP_CHAIN_DESC1 desc = {};
+    const bool currentHdr = SUCCEEDED(g_host.swap->GetDesc1(&desc)) &&
+                            desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+
+    if (currentHdr == wantHdr)
+    {
+        Log("ML_SetHdrOutput: %d（已经是 %s，无需重建）", enabled, wantHdr ? "10-bit HDR" : "8-bit SDR");
+        return 0;
+    }
+
+    Log("ML_SetHdrOutput: %d（%s）→ 重建交换链", enabled, wantHdr ? "10-bit + BT.2020/PQ" : "8-bit SDR");
 
     // 重建交换链：先放掉 rtv 和旧 swap（g.swap 是独立引用，也要放）
     if (g.rtv) { g.rtv->Release(); g.rtv = nullptr; }
@@ -1134,7 +1144,7 @@ __declspec(dllexport) int ML_SetHdrOutput(int enabled)
         return -1;
     }
 
-    Log("交换链已重建：%s", next ? "10-bit HDR" : "8-bit SDR");
+    Log("交换链已重建：%s", wantHdr ? "10-bit HDR" : "8-bit SDR");
     return 0;
 }
 
