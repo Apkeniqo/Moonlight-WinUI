@@ -216,11 +216,14 @@ public sealed partial class MainWindow : Window
         {
             var card = BuildCard(host, "检测中…", out var statusText);
             DeviceList.Items.Add(card);
-            _statusLabels[host.Address] = statusText;
+            _statusLabels[HostKey(host)] = statusText;
         }
 
         _ = RefreshHostStatusAsync();
     }
+
+    /// <summary>在线状态的键：同 IP 不同端口是不同机器，不能用地址单独当键。</summary>
+    private static string HostKey(HostEntry host) => $"{host.Address}:{host.Port}";
 
     private FrameworkElement BuildCard(HostEntry host, string status, out TextBlock statusText)
     {
@@ -325,16 +328,18 @@ public sealed partial class MainWindow : Window
             for (var i = 0; i < snapshot.Count && i < results.Length; i++)
             {
                 var host = snapshot[i];
-                if (!_statusLabels.TryGetValue(host.Address, out var label))
+                if (!_statusLabels.TryGetValue(HostKey(host), out var label))
                 {
                     continue;
                 }
 
                 var online = results[i];
+                // 非默认端口要显示出来：同 IP 多台机器光看地址分不清
+                var addr = host.Port == 47989 ? host.Address : $"{host.Address}:{host.Port}";
                 label.Text = online
                     ? (string.Equals(host.DisplayName, host.Address, StringComparison.OrdinalIgnoreCase)
-                        ? "在线"
-                        : $"在线 · {host.Address}")
+                        ? (host.Port == 47989 ? "在线" : $"在线 · {addr}")
+                        : $"在线 · {addr}")
                     : "离线";
             }
         });
@@ -2187,10 +2192,12 @@ public sealed partial class MainWindow : Window
                 else
                 {
                     var knownName = await HostApi.GetHostnameAsync(host, port);
+                    // 按「地址+端口」判断是否已在列表：同 IP 不同端口是不同机器（FRP 映射）
                     var inList =
+                        _hosts.Any(h => string.Equals(h.Address, host, StringComparison.OrdinalIgnoreCase) && h.Port == port) ||
                         (!string.IsNullOrWhiteSpace(knownName) &&
-                         _hosts.Any(h => string.Equals(h.Name, knownName, StringComparison.OrdinalIgnoreCase))) ||
-                        _hosts.Any(h => string.Equals(h.Address, host, StringComparison.OrdinalIgnoreCase));
+                         _hosts.Any(h => h.Port == port &&
+                                         string.Equals(h.Name, knownName, StringComparison.OrdinalIgnoreCase)));
 
                     var pin = RandomNumberGenerator.GetInt32(0, 10000).ToString("D4");
                     currentPairingPin = pin;

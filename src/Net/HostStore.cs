@@ -111,7 +111,9 @@ public static class HostStore
                             h.Port = h.Port is > 0 and <= 65535 ? h.Port : 47989;
                             return h;
                         })
-                        .GroupBy(h => h.Address, StringComparer.OrdinalIgnoreCase)
+                        // 按「地址 + 端口」去重：同一 IP 可能挂多台机器（FRP 端口映射），
+                        // 只按地址去重会把它们压成一张卡片
+                        .GroupBy(h => $"{h.Address}:{h.Port}", StringComparer.OrdinalIgnoreCase)
                         .Select(g => g.First())
                         .ToList();
 
@@ -182,14 +184,16 @@ public static class HostStore
             port = 47989;
         }
 
-        var existing = hosts.FirstOrDefault(h => string.Equals(h.Address, address, StringComparison.OrdinalIgnoreCase));
+        var existing = hosts.FirstOrDefault(h =>
+            string.Equals(h.Address, address, StringComparison.OrdinalIgnoreCase) && h.Port == port);
 
-        // 同一台主机换了 IP：主机名（hostname）相同就沿用原条目、只更新地址，
-        // 否则列表里会出现两条同一台电脑（旧的离线、新的在线），看起来像"要重新配对"。
+        // 同一台主机换了 IP：主机名（hostname）相同**且端口相同**才沿用原条目、只更新地址。
+        // 端口不同说明是另一台机器（同 IP 不同端口是 FRP 映射的常见形态），不能互相当成"换 IP"。
         if (existing is null && !string.IsNullOrWhiteSpace(name))
         {
             var trimmedName = name.Trim();
             existing = hosts.FirstOrDefault(h =>
+                h.Port == port &&
                 !string.IsNullOrWhiteSpace(h.Name) &&
                 string.Equals(h.Name, trimmedName, StringComparison.OrdinalIgnoreCase));
 
