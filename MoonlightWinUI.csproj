@@ -96,4 +96,14 @@
     <None Include="native\creds\uniqueid.txt" Condition="Exists('native\creds\uniqueid.txt')" CopyToOutputDirectory="PreserveNewest" Link="creds\uniqueid.txt" />
   </ItemGroup>
 
+  <!-- deps/ 是仓库内放构建依赖的目录（PyroWave / Granite 源码与缓存），
+       不能被 SDK 默认的 **/*.cs 通配扫进来（Granite 的 SPIR-V 头里带 .cs 生成文件）。 -->
+  <ItemGroup>
+    <Compile Remove="deps\**" />
+    <None Remove="deps\**" />
+    <Content Remove="deps\**" />
+    <EmbeddedResource Remove="deps\**" />
+    <Page Remove="deps\**" />
+  </ItemGroup>
+
 </Project>

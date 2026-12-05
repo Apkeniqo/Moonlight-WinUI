@@ -215,11 +215,11 @@ static int DrSetupPyrowave(int width, int height, int redrawRate)
 
     // 先试 GPU 零拷贝路径：D3D11 共享 NV12 纹理 → Vulkan 导入 → 解码到显存。
     // 任何一步失败都回退 CPU readback（不影响出画面）。
-    // 实验开关：ML_PYROWAVE_GPU=1 才启用（跨 API 上屏同步尚未调通，默认 CPU）。
+    // 默认就用 GPU；想强制走 CPU 设 ML_PYROWAVE_GPU=0。
     g_pyroGpu = false;
     {
         const char* gpuEnv = getenv("ML_PYROWAVE_GPU");
-        const bool wantGpu = gpuEnv != nullptr && gpuEnv[0] == '1';
+        const bool wantGpu = gpuEnv == nullptr || gpuEnv[0] != '0';
         if (wantGpu && SetupPyroGpuTwoPlane(width, height))
         {
             g_pyroGpu = true;

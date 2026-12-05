@@ -44,4 +44,8 @@ cl /nologo /LD /MD /utf-8 /EHsc /std:c++17 /W3 /O2 ^
    opus.lib ole32.lib ^
    ws2_32.lib winmm.lib crypt32.lib bcrypt.lib ^
    /MACHINE:X64 /DEBUG:NONE /INCREMENTAL:NO /PDB:NONE
+
+rem pairtls.dll（配对 HTTPS 收尾用的 OpenSSL 客户端）单独编译，输出到本目录，
+rem 再由 csproj 复制到输出目录。CI 不跑这一步就会缺 pairtls.dll、配对直接失败。
+if exist "%~dp0build-pairtls.bat" call "%~dp0build-pairtls.bat"
 exit /b %ERRORLEVEL%
