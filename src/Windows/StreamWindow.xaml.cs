@@ -986,6 +986,7 @@ public sealed partial class StreamWindow : Window
 
     private bool _restarting;
     private bool _deviceLostReported;
+    private bool _hdrFallbackTried;   // PyroWave + HDR 失败后只降级一次
 
     private async System.Threading.Tasks.Task RestartStreamAsync()
     {
@@ -1921,6 +1922,17 @@ public sealed partial class StreamWindow : Window
                 if (state == 2 || state == -1)
                 {
                     _stageTimer?.Stop();
+                }
+
+                // PyroWave + HDR：主机侧颜色契约不满足会直接结束视频会话
+                // （PyroWave 的 HDR 合同要求捕获侧真的是 HDR），这里自动降级 SDR 重连一次
+                if (state == -1 && !_hdrFallbackTried && _settings.HdrMode != 0 && _settings.Codec == 4)
+                {
+                    _hdrFallbackTried = true;
+                    ChildDiag("HDR 会话失败（PyroWave），降级 SDR 重连");
+                    _video?.SetToast("HDR 不受主机支持，已切换为 SDR", 4000);
+                    _settings.HdrMode = 0;
+                    _ = RestartStreamCoreAsync();
                 }
             }
             catch

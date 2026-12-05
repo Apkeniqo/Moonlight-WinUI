@@ -90,6 +90,21 @@ public sealed class VideoSurface : IDisposable
     /// <summary>HDR 输出开关：必须在 <see cref="CreateStreamWindow"/> 之前调用（决定交换链格式/色彩空间）。</summary>
     public void SetHdrOutput(bool enabled) => ML_SetHdrOutput(enabled ? 1 : 0);
 
+    /// <summary>画面中下方弹一条轻提示（不压暗画面），durationMs 后自动消失。</summary>
+    public void SetToast(string text, int durationMs = 3000)
+    {
+        try
+        {
+            SUI_SetToast(text, durationMs);
+        }
+        catch (EntryPointNotFoundException)
+        {
+        }
+        catch
+        {
+        }
+    }
+
     /// <summary>当前内容 HDR 格式：0=SDR，1=HDR10/PQ，2=HLG（性能浮窗显示用）。</summary>
     public int GetHdrFormat() => ML_GetHdrFormat();
 
@@ -348,6 +363,9 @@ public sealed class VideoSurface : IDisposable
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern int ML_SetHdrOutput(int enabled);
+
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
+    private static extern void SUI_SetToast(string text, int durationMs);
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern int ML_GetHdrFormat();

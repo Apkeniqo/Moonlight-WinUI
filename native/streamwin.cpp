@@ -610,6 +610,18 @@ static int g_spinAngle = 0;
 static const UINT_PTR kStatusSpinTimerId = 9;
 static const UINT kStatusSpinTimerMs = 16;
 
+// 轻提示（toast）：画面中下方一条半透明圆角横幅，不压暗画面。
+// 用于「HDR 不受支持，已切到 SDR」这类一次性告知。
+static std::wstring g_toastText;
+static unsigned long long g_toastUntilTick = 0;
+static const UINT_PTR kToastTimerId = 10;
+static const UINT kToastTimerMs = 100;
+static bool StatusModeIsToast()
+{
+    return g_statusText.empty() && !g_toastText.empty() &&
+           GetTickCount64() < g_toastUntilTick;
+}
+
 // ---------------- GDI+（画抗锯齿转圈） ----------------
 static ULONG_PTR g_gdiplusToken = 0;
 static bool g_gdiplusReady = false;
@@ -705,6 +717,10 @@ static void PaintSpinner(HDC dc, int cx, int cy, int r)
     }
 }
 
+// 实现在下面（PaintStatus 之前要能引用）
+static void LayoutStatusOverlay();
+static void PaintStatus();
+
 static void PaintStatus()
 {
     if (!g_statusWin) { return; }
@@ -740,11 +756,49 @@ static void PaintStatus()
 
     HDC dc = s_bufDc;
 
-    HBRUSH bg = CreateSolidBrush(RGB(12, 14, 20));
-    FillRect(dc, &rc, bg);
-    DeleteObject(bg);
+    // toast 模式：只画那条横幅，不填充整窗（否则整窗半透明会压暗画面）
+    const bool toastMode = StatusModeIsToast();
+    if (!toastMode)
+    {
+        HBRUSH bg = CreateSolidBrush(RGB(12, 14, 20));
+        FillRect(dc, &rc, bg);
+        DeleteObject(bg);
+    }
+    else
+    {
+        // 清成透明（用色键，见 EnsureStatusWindow 的 SetLayeredWindowAttributes）
+        HBRUSH clear = CreateSolidBrush(RGB(1, 2, 3));
+        FillRect(dc, &rc, clear);
+        DeleteObject(clear);
+    }
 
-    if (!g_statusText.empty())
+    if (toastMode && !g_toastText.empty())
+    {
+        // 圆角半透明黑条 + 白字，摆在窗口正中（窗口本身已经缩到中下方那条）
+        SetBkMode(dc, TRANSPARENT);
+        HBRUSH bar = CreateSolidBrush(RGB(24, 26, 32));
+        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        HGDIOBJ oldBrush = SelectObject(dc, bar);
+        RoundRect(dc, 0, 0, rc.right, rc.bottom, 18, 18);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(bar);
+
+        HFONT font = CreateFontW(-20, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HGDIOBJ oldFont = SelectObject(dc, font);
+        SetTextColor(dc, RGB(240, 242, 248));
+        RECT tr = rc;
+        tr.left += 18;
+        tr.right -= 18;
+        DrawTextW(dc, g_toastText.c_str(), -1, &tr,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(dc, oldFont);
+        DeleteObject(font);
+    }
+
+    if (!toastMode && !g_statusText.empty())
     {
         EnsureGdiplus();
 
@@ -826,6 +880,24 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+        if (wp == kToastTimerId)
+        {
+            // toast 到期：收起（如果还有状态遮罩，就交回给状态遮罩继续显示）
+            if (!g_toastText.empty() && GetTickCount64() >= g_toastUntilTick)
+            {
+                g_toastText.clear();
+                KillTimer(hwnd, kToastTimerId);
+                if (g_statusText.empty())
+                {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                else
+                {
+                    LayoutStatusOverlay();
+                }
+            }
+            return 0;
+        }
         break;
 
     default:
@@ -899,6 +971,20 @@ static void LayoutStatusOverlay()
     }
 
     // 子窗口坐标相对父客户区；HWND_TOP 遮罩压在视频子窗口之上
+    if (StatusModeIsToast())
+    {
+        // toast：只占中下方一条，绝不满屏，避免压暗画面
+        const int maxW = w - 80 > 200 ? w - 80 : w;
+        const int barH = 56;
+        const int barW = min(maxW, 720);
+        const int x = (w - barW) / 2;
+        const int y = h - barH - (h / 6);   // 中下方（离底 1/6 处）
+        SetWindowPos(g_statusWin, HWND_TOP, x, y, barW, barH,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InvalidateRect(g_statusWin, nullptr, TRUE);
+        return;
+    }
+
     SetWindowPos(g_statusWin, HWND_TOP, 0, 0, w, h,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_statusWin, nullptr, TRUE);
@@ -1381,6 +1467,8 @@ extern "C" __declspec(dllexport) void SUI_SetStatus(const wchar_t* text)
 
     if (g_statusWin)
     {
+        // 状态遮罩用 170 压暗画面；toast 用 230 保证可读
+        SetLayeredWindowAttributes(g_statusWin, 0, StatusModeIsToast() ? 230 : 170, LWA_ALPHA);
         SetTimer(g_statusWin, kStatusSpinTimerId, kStatusSpinTimerMs, nullptr);
         Diag("SUI_SetStatus: overlay hwnd=%p visible=%d text-set",
              (void*)g_statusWin, (int)IsWindowVisible(g_statusWin));
@@ -1388,6 +1476,38 @@ extern "C" __declspec(dllexport) void SUI_SetStatus(const wchar_t* text)
     else
     {
         Diag("SUI_SetStatus: overlay hwnd=null (g_win=%p)", (void*)g_win);
+    }
+}
+
+extern "C" __declspec(dllexport) void SUI_SetToast(const wchar_t* text, int durationMs)
+{
+    std::wstring next = text ? text : L"";
+    if (next.empty())
+    {
+        g_toastText.clear();
+        if (g_statusWin)
+        {
+            KillTimer(g_statusWin, kToastTimerId);
+            if (g_statusText.empty())
+            {
+                ShowWindow(g_statusWin, SW_HIDE);
+            }
+        }
+        return;
+    }
+
+    g_toastText = next;
+    g_toastUntilTick = GetTickCount64() + (durationMs > 0 ? (unsigned long long)durationMs : 3000ull);
+
+    EnsureStatusWindow();
+    LayoutStatusOverlay();
+    if (g_statusWin)
+    {
+        SetTimer(g_statusWin, kToastTimerId, kToastTimerMs, nullptr);
+        // toast 要 230/255 不透明才看得清；状态遮罩用 170 压暗画面
+        SetLayeredWindowAttributes(g_statusWin, 0, StatusModeIsToast() ? 230 : 170, LWA_ALPHA);
+        ShowWindow(g_statusWin, SW_SHOWNA);
+        InvalidateRect(g_statusWin, nullptr, TRUE);
     }
 }
 
