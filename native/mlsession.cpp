@@ -56,7 +56,7 @@ extern "C" void ML_PushPacket(const void* data, int len);
 
 // mlrender.cpp：按协商结果切 H.264 / HEVC 解码器（VIDEO_FORMAT_* 值）
 extern "C" int ML_SetVideoFormat(int mlcFormat);
-extern "C" int ML_SetHdrContent(int hdr);
+extern "C" int ML_SetHdrContent(int mode);
 
 // mlrender.cpp：解码统计（帧数 / 上一帧解码耗时 ms）
 extern "C" void ML_Stats(int* decodedFrames, double* lastDecodeMs, double* lastPresentMs);
@@ -1391,7 +1391,8 @@ int DrSetup(int videoFormat, int width, int height, int redrawRate, void* contex
     // 内容 SDR + HDR 交换链时必须走 SDR→PQ 转换，否则画面过曝。
     SS_HDR_METADATA hdrMeta = {};
     const bool hdrContent = LiGetHdrMetadata(&hdrMeta);
-    ML_SetHdrContent(hdrContent ? 1 : 0);
+    // 传内容格式而不是布尔：性能浮窗要显示 PQ / HLG
+    ML_SetHdrContent(hdrContent ? g_hdrMode : 0);
     SLog("HDR 内容判定：%s（negotiated=%d, maxLum=%u, MaxCLL=%u）",
          hdrContent ? "HDR" : "SDR",
          (int)LiGetNegotiatedDynamicHdrFormat(),

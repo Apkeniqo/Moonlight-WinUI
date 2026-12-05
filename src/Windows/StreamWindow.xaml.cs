@@ -2095,7 +2095,9 @@ public sealed partial class StreamWindow : Window
             {
                 var (vc, hw) = _video.GetVideoInfo();
                 var codecName = vc switch { 1 => "H264", 2 => "HEVC", 3 => "AV1", 4 => "PyroWave", _ => _settings.Codec == 2 ? "HEVC" : _settings.Codec == 1 ? "H264" : "AV1" };
-                hudParts.Add($"{codecName} ({(hw ? "GPU" : "CPU")})");
+                // HDR 内容：解码器后面带上传输函数（HEVC HLG (GPU) / HEVC HDR10 (GPU)），SDR 不加
+                var hdrName = _video.GetHdrFormat() switch { 1 => "HDR10 ", 2 => "HLG ", _ => "" };
+                hudParts.Add($"{codecName} {hdrName}({(hw ? "GPU" : "CPU")})");
             }
             if ((_settings.OverlayItems & 4) != 0) { hudParts.Add($"编码/解码：{p.EncodeMs:F1} ms/{p.DecodeMs:F1} ms"); }
             if ((_settings.OverlayItems & 4) != 0) { hudParts.Add($"帧延迟：{p.FrameLatencyMs:F1} ms"); }

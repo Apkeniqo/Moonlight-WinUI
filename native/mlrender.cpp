@@ -282,6 +282,7 @@ struct Renderer
     bool copyTenBit = false;   // copyTex 是 P010（HDR/10-bit）还是 NV12
     bool hdrOutput = false;    // 交换链用 10-bit + HDR10 色彩空间（PQ/BT.2020）
     bool hdrContent = false;   // 当前流内容本身是 HDR（主机发了 HDR 元数据/协商了 HDR）
+    int hdrFormat = 0;         // 内容 HDR 格式：0=SDR 1=HDR10/PQ 2=HLG（性能浮窗用）
     ID3D11PixelShader* psHdr = nullptr;    // HDR 内容 → PQ 直出
     ID3D11PixelShader* psHdrFromSdr = nullptr;   // SDR 内容 → 转 PQ 输出（避免过曝）
     int swW = 0;
@@ -1053,17 +1054,25 @@ __declspec(dllexport) int ML_Init(void* device, void* context, void* swapChain, 
     return 0;
 }
 
-// 设内容是否 HDR（主机协商出 HDR 时才 1）。和交换链的 HDR 能力分开：
-// 内容 SDR + HDR 交换链时要走 SDR→PQ 转换，否则过曝。
-__declspec(dllexport) int ML_SetHdrContent(int hdr)
+// 设内容 HDR 格式（主机协商出 HDR 时才非 0）：0=SDR，1=HDR10/PQ，2=HLG。
+// 和交换链的 HDR 能力分开：内容 SDR + HDR 交换链时要走 SDR→PQ 转换，否则过曝。
+__declspec(dllexport) int ML_SetHdrContent(int mode)
 {
-    const bool next = hdr != 0;
-    if (g.hdrContent != next)
+    const int next = mode < 0 ? 0 : (mode > 2 ? 2 : mode);
+    if (g.hdrFormat != next)
     {
-        g.hdrContent = next;
-        Log("ML_SetHdrContent: %d（内容%s）", hdr, next ? "HDR" : "SDR");
+        g.hdrFormat = next;
+        g.hdrContent = next != 0;
+        Log("ML_SetHdrContent: %d（内容%s）", next,
+            next == 1 ? "HDR10/PQ" : next == 2 ? "HLG" : "SDR");
     }
     return 0;
+}
+
+// 当前内容 HDR 格式：0=SDR 1=HDR10/PQ 2=HLG（性能浮窗显示用）
+__declspec(dllexport) int ML_GetHdrFormat(void)
+{
+    return g.hdrFormat;
 }
 
 // 设 HDR 输出（必须在 ML_HostChild 之前调用，交换链格式和色彩空间由此决定）：
