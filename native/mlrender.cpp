@@ -180,6 +180,7 @@ struct Renderer
     std::vector<uint8_t> nv12;
     int copyW = 0;
     int copyH = 0;
+    bool copyTenBit = false;   // copyTex 是 P010（HDR/10-bit）还是 NV12
     int swW = 0;
     int swH = 0;
     int swFormat = -1;
@@ -530,9 +531,9 @@ bool ReadWholeFile(const char* path, std::vector<uint8_t>& out)
 }
 
 // 懒创建 NV12 拷贝纹理 + 两个平面 SRV（硬解/软解共用）
-bool EnsureCopyTexture(int width, int height)
+bool EnsureCopyTexture(int width, int height, bool tenBit = false)
 {
-    if (g.copyTex && g.copyW == width && g.copyH == height)
+    if (g.copyTex && g.copyW == width && g.copyH == height && g.copyTenBit == tenBit)
     {
         return true;
     }
@@ -546,13 +547,15 @@ bool EnsureCopyTexture(int width, int height)
     td.Height = (UINT)height;
     td.MipLevels = 1;
     td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_NV12;
+    // HDR（HEVC Main10）用 P010：10-bit 左对齐存进 16-bit，归一化后与 8-bit 值域一致，
+    // 现有着色器可直接采样（Y: R16_UNORM，UV: R16G16_UNORM）。
+    td.Format = tenBit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     if (FAILED(g.dev->CreateTexture2D(&td, nullptr, &g.copyTex)))
     {
-        Log("CreateTexture2D(copy) failed");
+        Log("CreateTexture2D(copy) failed (fmt=%s)", tenBit ? "P010" : "NV12");
         return false;
     }
 
@@ -572,13 +575,13 @@ bool EnsureCopyTexture(int width, int height)
 
     ID3D11ShaderResourceView1* srv1 = nullptr;
 
-    sd.Format = DXGI_FORMAT_R8_UNORM;
+    sd.Format = tenBit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
     sd.Texture2DArray.PlaneSlice = 0;
     dev3->CreateShaderResourceView1(g.copyTex, &sd, &srv1);
     g.srvY = srv1;
     srv1 = nullptr;
 
-    sd.Format = DXGI_FORMAT_R8G8_UNORM;
+    sd.Format = tenBit ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
     sd.Texture2DArray.PlaneSlice = 1;
     dev3->CreateShaderResourceView1(g.copyTex, &sd, &srv1);
     g.srvUV = srv1;
@@ -587,12 +590,14 @@ bool EnsureCopyTexture(int width, int height)
 
     if (!g.srvY || !g.srvUV)
     {
-        Log("CreateShaderResourceView1(copy) failed");
+        Log("CreateShaderResourceView1(copy) failed (fmt=%s)", tenBit ? "P010" : "NV12");
         return false;
     }
 
     g.copyW = width;
     g.copyH = height;
+    g.copyTenBit = tenBit;
+    Log("copyTex 重建：%dx%d %s", width, height, tenBit ? "P010(10-bit)" : "NV12");
     return true;
 }
 
@@ -764,7 +769,17 @@ void DrawFrame(AVFrame* frame)
     {
         auto* tex = (ID3D11Texture2D*)frame->data[0];
         const int slice = (int)(intptr_t)frame->data[1];
-        if (!tex || !EnsureCopyTexture(frame->width, frame->height))
+        if (!tex)
+        {
+            return;
+        }
+
+        // 硬解纹理可能是 NV12（8-bit）或 P010（10-bit / HDR），按实际格式建 copyTex
+        D3D11_TEXTURE2D_DESC desc = {};
+        tex->GetDesc(&desc);
+        const bool tenBit = (desc.Format == DXGI_FORMAT_P010 || desc.Format == DXGI_FORMAT_P016);
+
+        if (!EnsureCopyTexture(frame->width, frame->height, tenBit))
         {
             return;
         }

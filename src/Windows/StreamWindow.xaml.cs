@@ -1018,7 +1018,7 @@ public sealed partial class StreamWindow : Window
 
         var rc = _video.StartStream(
             _host, _settings.Width, _settings.Height, _settings.Fps, _settings.BitrateKbps,
-            _appId, _settings.Codec);
+            _appId, _settings.Codec, _settings.HdrMode);
 
         // 重连会把主机侧的光标模式重置成默认值（视频内合成），必须重新申请一次本地光标，
         // 否则画面里会重新出现"远程光标"
@@ -1453,7 +1453,7 @@ public sealed partial class StreamWindow : Window
             var settings = _settings;
             var rc = await System.Threading.Tasks.Task.Run(() => videoForStart.StartStream(
                 _host, settings.Width, settings.Height, settings.Fps, settings.BitrateKbps,
-                _appId, settings.Codec));
+                _appId, settings.Codec, settings.HdrMode));
 
             ChildDiag($"reconnect: StartStream rc={rc}");
 
@@ -1946,7 +1946,7 @@ public sealed partial class StreamWindow : Window
 
         var rc = _video.StartStream(
             _host, _settings.Width, _settings.Height, _settings.Fps, _settings.BitrateKbps,
-            _appId, _settings.Codec);
+            _appId, _settings.Codec, _settings.HdrMode);
 
         if (_useWin32Stream)
         {
@@ -2339,7 +2339,7 @@ public sealed partial class StreamWindow : Window
             {
                 var rc = _video.StartStream(
                     _host, _settings.Width, _settings.Height, _settings.Fps, _settings.BitrateKbps,
-                    _appId, _settings.Codec);
+                    _appId, _settings.Codec, _settings.HdrMode);
                 var codecName = _settings.Codec switch
                 {
                     1 => "H.264",

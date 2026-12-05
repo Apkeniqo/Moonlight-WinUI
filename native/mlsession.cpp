@@ -108,6 +108,7 @@ std::atomic<long long> g_bytes{0};
 
 // 0=自动（H264+HEVC+AV1 里挑主机支持的），1=H264，2=HEVC，3=AV1
 int g_videoCodec = 0;
+int g_hdrMode = 0;      // 0=SDR, 1=HDR10/PQ, 2=HLG（对齐 Qt 版 hdrMode）
 
 // 性能浮窗用的采样状态（只在 UI 线程的 MS_Perf 里读写）
 std::atomic<int> g_hostLatencyTenthMs{0};
@@ -1598,6 +1599,7 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     sc.colorSpace = COLORSPACE_REC_709;
     sc.colorRange = COLOR_RANGE_LIMITED;
     sc.encryptionFlags = ENCFLG_ALL;
+    sc.hdrMode = g_hdrMode;   // 0=SDR 1=HDR10/PQ 2=HLG，主机会据此编码
 
     if (RAND_bytes((unsigned char*)sc.remoteInputAesKey, sizeof(sc.remoteInputAesKey)) != 1 ||
         RAND_bytes((unsigned char*)sc.remoteInputAesIv, sizeof(sc.remoteInputAesIv)) != 1)
@@ -1692,7 +1694,10 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
         break;
     case 2:
         wanted = "HEVC";
-        offered = (codecModeSupport & SCM_MASK_HEVC) ? VIDEO_FORMAT_H265 : 0;
+        // 对齐 Qt：HDR 时用 Main10，否则 Main8
+        offered = (codecModeSupport & SCM_MASK_HEVC)
+                      ? (g_hdrMode != 0 ? VIDEO_FORMAT_H265_MAIN10 : VIDEO_FORMAT_H265)
+                      : 0;
         break;
     case 3:
         wanted = "AV1";
@@ -1707,7 +1712,18 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
         break;
     default:
         offered = VIDEO_FORMAT_H264;
-        if (codecModeSupport & SCM_MASK_HEVC) { offered |= VIDEO_FORMAT_H265; }
+        if (codecModeSupport & SCM_MASK_HEVC)
+        {
+            // 自动模式：HDR 时优先 Main10（主机会用 10-bit 编码），否则 Main8
+            if (g_hdrMode != 0)
+            {
+                offered = VIDEO_FORMAT_H265_MAIN10 | VIDEO_FORMAT_H264;
+            }
+            else
+            {
+                offered |= VIDEO_FORMAT_H265;
+            }
+        }
         // AV1 的 OBU 解析还没对（dav1d 报 Error parsing OBU data），自动模式先不报，
         // 想试 AV1 需要在设置里手动选。
         break;
@@ -1983,6 +1999,20 @@ __declspec(dllexport) void MS_SetVideoCodec(int codec)
 
     g_videoCodec = codec;
     SLog("编码偏好：%d（0=自动 1=H264 2=HEVC 3=AV1 4=PyroWave）", codec);
+}
+
+// 设置 HDR（要在 MS_Start 之前调用）：0=SDR，1=HDR10/PQ，2=HLG。
+// 对齐 Moonlight-Qt 的 StreamingPreferences::hdrMode：只改 STREAM_CONFIGURATION.hdrMode
+// 和 10-bit 格式的优先级，真正的 PQ/HLG 上屏由渲染层决定。
+__declspec(dllexport) void MS_SetHdrMode(int mode)
+{
+    if (mode < 0 || mode > 2)
+    {
+        mode = 0;
+    }
+
+    g_hdrMode = mode;
+    SLog("HDR 模式：%d（0=SDR 1=HDR10/PQ 2=HLG）", mode);
 }
 
 __declspec(dllexport) int MS_Start(const char* host, int width, int height, int fps, int bitrateKbps, int appId)

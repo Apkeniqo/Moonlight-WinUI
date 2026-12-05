@@ -78,6 +78,10 @@ public sealed class StreamSettings
     /// <summary>编码偏好（native MS_SetVideoCodec）：0=自动，1=H264，2=HEVC，3=AV1，4=PyroWave。</summary>
     public int Codec { get; set; }
 
+    /// <summary>HDR 模式（native MS_SetHdrMode）：0=SDR，1=HDR10/PQ，2=HLG。
+    /// 非 0 时声明 HEVC Main10 并让主机按 HDR 编码；渲染层 P010 已支持，HDR 交换链待接入。</summary>
+    public int HdrMode { get; set; }
+
     /// <summary>用户自定义的分辨率（"宽x高"），下拉框里追加显示。</summary>
     public List<string> CustomResolutions { get; set; } = new();
 

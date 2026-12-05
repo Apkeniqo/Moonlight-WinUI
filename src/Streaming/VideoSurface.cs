@@ -321,6 +321,9 @@ public sealed class VideoSurface : IDisposable
     private static extern void MS_SetVideoCodec(int codec);
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void MS_SetHdrMode(int mode);
+
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern int MS_Start(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string host,
         int width, int height, int fps, int bitrateKbps, int appId);
@@ -758,7 +761,8 @@ public sealed class VideoSurface : IDisposable
     /// 返回 0 表示已开始；非 0 见 native/mlsession.cpp 顶部注释。
     /// </summary>
     public int StartStream(string host, int width = 1920, int height = 1080,
-                           int fps = 60, int bitrateKbps = 20000, int appId = 1, int codec = 0)
+                           int fps = 60, int bitrateKbps = 20000, int appId = 1, int codec = 0,
+                           int hdrMode = 0)
     {
         if (!_initialized)
         {
@@ -783,6 +787,8 @@ public sealed class VideoSurface : IDisposable
 
         // 0=自动 1=H264 2=HEVC 3=AV1，必须在 MS_Start 之前设置
         MS_SetVideoCodec(codec);
+        // 0=SDR 1=HDR10/PQ 2=HLG；同样要在 MS_Start 之前
+        MS_SetHdrMode(hdrMode);
 
         return MS_Start(host, width, height, fps, bitrateKbps, appId);
     }

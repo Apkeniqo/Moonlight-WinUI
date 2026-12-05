@@ -1546,6 +1546,7 @@ public sealed partial class MainWindow : Window
         MouseSensitivitySlider.Value = Math.Clamp(_settings.MouseSensitivity, 0.3, 2.0);
         MouseSensitivityText.Text = $"{_settings.MouseSensitivity:F2}×";
         CodecBox.SelectedIndex = Math.Clamp(_settings.Codec, 0, 4);
+        HdrModeBox.SelectedIndex = Math.Clamp(_settings.HdrMode, 0, 2);
         WindowModeBox.SelectedIndex = _settings.FullScreen ? 1 : 0;
         SwapMouseSwitch.IsOn = _settings.SwapMouseButtons;
         ReverseScrollSwitch.IsOn = _settings.ReverseScroll;
@@ -1690,6 +1691,23 @@ public sealed partial class MainWindow : Window
             _ => "自动",
         };
         PersistSettings("编码：" + name);
+    }
+
+    private void HdrModeBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_settingsReady || HdrModeBox.SelectedIndex < 0)
+        {
+            return;
+        }
+
+        _settings.HdrMode = Math.Clamp(HdrModeBox.SelectedIndex, 0, 2);
+        var name = _settings.HdrMode switch
+        {
+            1 => "HDR10（PQ）",
+            2 => "HLG",
+            _ => "关闭（SDR）",
+        };
+        PersistSettings("HDR：" + name);
     }
 
     private void CornerStyleBox_SelectionChanged(object sender, SelectionChangedEventArgs e)

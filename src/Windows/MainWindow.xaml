@@ -308,6 +308,18 @@
                     </StackPanel>
 
                     <StackPanel Orientation="Horizontal" Spacing="12">
+                        <TextBlock Text="HDR" Width="110" VerticalAlignment="Center" />
+                        <ComboBox x:Name="HdrModeBox" Width="200"
+                                  SelectionChanged="HdrModeBox_SelectionChanged">
+                            <ComboBoxItem Content="关闭（SDR）" />
+                            <ComboBoxItem Content="HDR10（PQ）" />
+                            <ComboBoxItem Content="HLG" />
+                        </ComboBox>
+                    </StackPanel>
+                    <TextBlock Opacity="0.55" FontSize="12" TextWrapping="Wrap" Margin="0,-8,0,0"
+                               Text="开启后会声明 HEVC Main10 并让主机按 HDR 编码。需要主机（Sunshine）开启 HDR、显示器支持 HDR；当前版本按 SDR 显示 HDR 内容，真正 HDR 输出在后续版本接入。" />
+
+                    <StackPanel Orientation="Horizontal" Spacing="12">
                         <TextBlock Text="窗口模式" Width="110" VerticalAlignment="Center" />
                         <ComboBox x:Name="WindowModeBox" Width="200"
                                   SelectionChanged="WindowModeBox_SelectionChanged">
