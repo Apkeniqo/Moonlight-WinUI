@@ -3,14 +3,14 @@ rem Builds mlrender.dll from every native source in this folder.
 rem Dependencies (FFmpeg/opus headers+libs, MLC sources, OpenSSL) all come from
 rem native\third_party + native\openssl via env.bat - no external repo needed.
 rem PyroWave (experimental intra codec) uses an external build tree:
-rem   native\build-pyrowave.bat  ->  ..\..\_pyrowave\build-msvc
+rem   native\build-pyrowave.bat  ->  ..\deps\pyrowave\build-msvc
 rem Override the location with PYROWAVE_ROOT.
 setlocal
 call "%~dp0env.bat"
 if errorlevel 1 exit /b 1
 cd /d "%~dp0"
 
-if not defined PYROWAVE_ROOT set "PYROWAVE_ROOT=%~dp0..\..\_pyrowave"
+if not defined PYROWAVE_ROOT set "PYROWAVE_ROOT=%~dp0..\deps\pyrowave"
 set "PYRO=%PYROWAVE_ROOT%"
 if not exist "%PYRO%\pyrowave.h" (
     echo [native] ERROR: PyroWave source tree not found: %PYRO%

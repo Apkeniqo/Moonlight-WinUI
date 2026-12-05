@@ -1,8 +1,8 @@
 # 打包 PyroWave 构建依赖（头文件 + 预编译静态库），供 GitHub Actions 复用。
 # 用法：powershell -ExecutionPolicy Bypass -File tools/bundle-pyrowave-deps.ps1
-# 产物：dist/pyrowave-deps.zip（上传到 GitHub Release，CI 里下载解压到 _pyrowave）
+# 产物：dist/pyrowave-deps.zip（上传到 GitHub Release，CI 里下载解压到 _pyrowave，本地放在 deps/pyrowave）
 param(
-    [string]$PyroWaveRoot = 'D:\Projects\_pyrowave',
+    [string]$PyroWaveRoot = '',
     [string]$Output = ''
 )
 
@@ -10,6 +10,9 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($Output)) {
     $Output = Join-Path $root 'dist\pyrowave-deps.zip'
+}
+if ([string]::IsNullOrWhiteSpace($PyroWaveRoot)) {
+    $PyroWaveRoot = Join-Path $root 'deps\pyrowave'
 }
 
 if (-not (Test-Path (Join-Path $PyroWaveRoot 'pyrowave.h'))) {
