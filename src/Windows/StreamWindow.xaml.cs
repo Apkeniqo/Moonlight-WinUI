@@ -1855,19 +1855,7 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
-        try
-        {
-            var dir = System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "MoonlightForPC");
-            System.IO.Directory.CreateDirectory(dir);
-            System.IO.File.AppendAllText(
-                System.IO.Path.Combine(dir, "childdiag.log"),
-                $"{DateTime.Now:HH:mm:ss.fff} {text}{Environment.NewLine}");
-        }
-        catch
-        {
-        }
+        DiagLog.Write("childdiag.log", text);
     }
     /// <summary>把原生子窗口摆到视频矩形上（含信箱留边）。</summary>
     private void UpdateChildVideoRect()
@@ -2886,7 +2874,7 @@ public sealed partial class StreamWindow : Window
         if (_absLogCount < 8)
         {
             _absLogCount++;
-            PointerLockLog($"abs(sync) {x},{y} / {streamW}x{streamH} rc={rc}");
+            PointerLockLogStatic($"abs(sync) {x},{y} / {streamW}x{streamH} rc={rc}");
         }
 
         return true;
@@ -2948,7 +2936,7 @@ public sealed partial class StreamWindow : Window
             if (_absLogCount < 8)
             {
                 _absLogCount++;
-                PointerLockLog($"abs {(int)_absX},{(int)_absY} / {w}x{h} rc={rc} d=({dx},{dy})");
+                PointerLockLogStatic($"abs {(int)_absX},{(int)_absY} / {w}x{h} rc={rc} d=({dx},{dy})");
             }
 
             return;
@@ -3085,7 +3073,7 @@ public sealed partial class StreamWindow : Window
         _pointerTracking = true;
         // 指针锁定后不再显示底部提示（那一行已经删掉）
 
-        PointerLockLog(
+        PointerLockLogStatic(
             $"enter rect=({rect.Left},{rect.Top})-({rect.Right},{rect.Bottom}) " +
             $"panel={VideoPanel.ActualWidth:F0}x{VideoPanel.ActualHeight:F0} " +
             $"saved=({_cursorSavePos.X},{_cursorSavePos.Y}) centered=({centered.X},{centered.Y}) " +
@@ -3118,7 +3106,7 @@ public sealed partial class StreamWindow : Window
 
         ReleaseAllInput();
 
-        PointerLockLog($"exit ({reason}) showCount={showCount}");
+        PointerLockLogStatic($"exit ({reason}) showCount={showCount}");
     }
 
     private void HandleLockedPointerMove(Windows.Foundation.Point pos)
@@ -3248,10 +3236,17 @@ public sealed partial class StreamWindow : Window
 
     private static void PointerLockLogStatic(string message)
     {
+        AppendLog("pointer-lock.log", message);
+    }
+
+    /// <summary>追加一行带时间戳的日志到程序目录；写失败静默（不干扰主流程）。</summary>
+    private static void AppendLog(string fileName, string message)
+    {
         try
         {
-            var path = System.IO.Path.Combine(AppContext.BaseDirectory, "pointer-lock.log");
-            System.IO.File.AppendAllText(path, $"{DateTime.Now:HH:mm:ss.fff} {message}{Environment.NewLine}");
+            System.IO.File.AppendAllText(
+                System.IO.Path.Combine(AppContext.BaseDirectory, fileName),
+                $"{DateTime.Now:HH:mm:ss.fff} {message}{Environment.NewLine}");
         }
         catch
         {
@@ -3417,15 +3412,7 @@ public sealed partial class StreamWindow : Window
 
     private static void SelfTestLog(string line)
     {
-        try
-        {
-            System.IO.File.AppendAllText(
-                System.IO.Path.Combine(AppContext.BaseDirectory, "input-selftest.log"),
-                $"{DateTime.Now:HH:mm:ss.fff} {line}{Environment.NewLine}");
-        }
-        catch
-        {
-        }
+        AppendLog("input-selftest.log", line);
     }
 
     /// <summary>ML_LOCKTEST=1：演示流下也进锁两秒，验证藏指针/夹取/钉中心/恢复这一串。</summary>
@@ -3445,25 +3432,12 @@ public sealed partial class StreamWindow : Window
             case 1 when _lockTestClock.Elapsed.TotalSeconds >= 2.0:
                 _lockTestStage = 2;
                 _lockTestClock.Restart();
-                PointerLockLog($"selftest enter={TryEnterPointerLock(force: true)}");
+                PointerLockLogStatic($"selftest enter={TryEnterPointerLock(force: true)}");
                 break;
             case 2 when _lockTestClock.Elapsed.TotalSeconds >= 2.0:
                 ExitPointerLock("selftest");
                 _lockTestStage = 3;
                 break;
-        }
-    }
-
-    private static void PointerLockLog(string line)
-    {
-        try
-        {
-            System.IO.File.AppendAllText(
-                System.IO.Path.Combine(AppContext.BaseDirectory, "pointer-lock.log"),
-                $"{DateTime.Now:HH:mm:ss.fff} {line}{Environment.NewLine}");
-        }
-        catch
-        {
         }
     }
 }

@@ -134,40 +134,18 @@ internal static class HostApi
     /// 配对成功后用来当卡片显示名；拿不到就返回 null（界面用地址）。
     /// </summary>
     public static async Task<string?> GetHostnameAsync(string host, int httpPort = 47989, int timeoutMs = 2500)
-    {
-        try
-        {
-            using var http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(timeoutMs) };
-            var uid = Guid.NewGuid().ToString("N");
-            var xml = await http.GetStringAsync(
-                $"http://{host}:{httpPort}/serverinfo?uniqueid={uid}&uuid={uid}").ConfigureAwait(false);
-
-            const string open = "<hostname>";
-            const string close = "</hostname>";
-            var start = xml.IndexOf(open, StringComparison.Ordinal);
-            if (start < 0)
-            {
-                return null;
-            }
-
-            start += open.Length;
-            var end = xml.IndexOf(close, start, StringComparison.Ordinal);
-            if (end <= start)
-            {
-                return null;
-            }
-
-            var name = xml[start..end].Trim();
-            return name.Length > 0 ? name : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
+        => await ServerInfoFieldAsync(host, httpPort, "hostname", timeoutMs).ConfigureAwait(false);
 
     /// <summary>取 /serverinfo 里的 MAC（唤醒用）。</summary>
     public static async Task<string?> GetMacAsync(string host, int httpPort = 47989, int timeoutMs = 2500)
+        => await ServerInfoFieldAsync(host, httpPort, "mac", timeoutMs).ConfigureAwait(false);
+
+    /// <summary>
+    /// 明文 HTTP GET /serverinfo，取 <paramref name="tag"/> 标签里的文本
+    /// （<c>&lt;tag&gt;…&lt;/tag&gt;</c>）。标签缺失或内容为空返回 null，
+    /// 任何异常（超时、连接失败）吞掉后也返回 null。
+    /// </summary>
+    private static async Task<string?> ServerInfoFieldAsync(string host, int httpPort, string tag, int timeoutMs)
     {
         try
         {
@@ -176,15 +154,15 @@ internal static class HostApi
             var xml = await http.GetStringAsync(
                 $"http://{host}:{httpPort}/serverinfo?uniqueid={uid}&uuid={uid}").ConfigureAwait(false);
 
-            const string open = "<mac>";
-            const string close = "</mac>";
+            var open = $"<{tag}>";
+            var close = $"</{tag}>";
             var start = xml.IndexOf(open, StringComparison.Ordinal);
             if (start < 0) { return null; }
             start += open.Length;
             var end = xml.IndexOf(close, start, StringComparison.Ordinal);
             if (end <= start) { return null; }
-            var mac = xml[start..end].Trim();
-            return mac.Length > 0 ? mac : null;
+            var value = xml[start..end].Trim();
+            return value.Length > 0 ? value : null;
         }
         catch
         {
