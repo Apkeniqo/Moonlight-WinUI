@@ -920,10 +920,18 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var window = new StreamWindow(host, demo, _settings.Clone(), appId, appTitle);
+        var window = new StreamWindow(host, demo, MakeStreamSettings(), appId, appTitle);
         window.Closed += OnStreamWindowClosed;
         _streamWindow = window;
         window.Activate();
+    }
+
+    /// <summary>复制一份设置并带上当前主机端口（非 47989 的主机要按它的端口算 HTTPS/RTSP）。</summary>
+    private StreamSettings MakeStreamSettings()
+    {
+        var copy = _settings.Clone();
+        copy.HostPort = _currentHostPort + 5;   // _currentHostPort 是 HTTPS（HTTP - 5）
+        return copy;
     }
 
     private void OnStreamWindowClosed(object? sender, WindowEventArgs args)

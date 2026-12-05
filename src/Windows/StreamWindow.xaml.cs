@@ -751,7 +751,7 @@ public sealed partial class StreamWindow : Window
     }
 
     /// <summary>请求主机结束当前运行的应用（Sunshine /cancel），结束后关闭串流窗口。</summary>
-    private bool TryEndRemoteApp() => HostApi.CancelRunningApp(_host, 47984);
+    private bool TryEndRemoteApp() => HostApi.CancelRunningApp(_host, _settings.HostPort - 5);
 
     /// <summary>码率即时生效：走 Sunshine 基地版的 /bitrate（同一会话，不重连）。</summary>
     private bool TryChangeBitrateOnHost(int kbps)
@@ -760,7 +760,7 @@ public sealed partial class StreamWindow : Window
         {
             var baseDir = AppContext.BaseDirectory;
             var ok = NativeTls.TryGet(
-                _host, 47984,
+                _host, _settings.HostPort - 5,
                 $"/bitrate?bitrate={kbps}&clientname={Uri.EscapeDataString(Environment.MachineName)}",
                 System.IO.Path.Combine(baseDir, "creds", "client.crt"),
                 System.IO.Path.Combine(baseDir, "creds", "client.key"),
@@ -1018,7 +1018,7 @@ public sealed partial class StreamWindow : Window
 
         var rc = _video.StartStream(
             _host, _settings.Width, _settings.Height, _settings.Fps, _settings.BitrateKbps,
-            _appId, _settings.Codec, _settings.HdrMode);
+            _appId, _settings.Codec, _settings.HdrMode, _settings.HostPort);
 
         // 重连会把主机侧的光标模式重置成默认值（视频内合成），必须重新申请一次本地光标，
         // 否则画面里会重新出现"远程光标"
@@ -1453,7 +1453,7 @@ public sealed partial class StreamWindow : Window
             var settings = _settings;
             var rc = await System.Threading.Tasks.Task.Run(() => videoForStart.StartStream(
                 _host, settings.Width, settings.Height, settings.Fps, settings.BitrateKbps,
-                _appId, settings.Codec, settings.HdrMode));
+                _appId, settings.Codec, settings.HdrMode, settings.HostPort));
 
             ChildDiag($"reconnect: StartStream rc={rc}");
 
@@ -1633,7 +1633,7 @@ public sealed partial class StreamWindow : Window
 
             var (id, error) = await Task.Run(() =>
             {
-                var ok = NativeTls.TryUploadBlob(host, 47984, "image/png", png, cert, key, out var blobId, out var err);
+                var ok = NativeTls.TryUploadBlob(host, _settings.HostPort - 5, "image/png", png, cert, key, out var blobId, out var err);
                 return ok ? (Id: blobId, Error: string.Empty) : (Id: string.Empty, Error: err);
             });
 
@@ -1673,7 +1673,7 @@ public sealed partial class StreamWindow : Window
 
             var (bytes, error) = await Task.Run(() =>
             {
-                var ok = NativeTls.TryDownloadBlob(host, 47984, id, cert, key, out var data, out var err);
+                var ok = NativeTls.TryDownloadBlob(host, _settings.HostPort - 5, id, cert, key, out var data, out var err);
                 return ok ? (Bytes: data, Error: string.Empty) : (Bytes: Array.Empty<byte>(), Error: err);
             });
 
@@ -1948,7 +1948,7 @@ public sealed partial class StreamWindow : Window
 
         var rc = _video.StartStream(
             _host, _settings.Width, _settings.Height, _settings.Fps, _settings.BitrateKbps,
-            _appId, _settings.Codec, _settings.HdrMode);
+            _appId, _settings.Codec, _settings.HdrMode, _settings.HostPort);
 
         if (_useWin32Stream)
         {
@@ -2343,7 +2343,7 @@ public sealed partial class StreamWindow : Window
             {
                 var rc = _video.StartStream(
                     _host, _settings.Width, _settings.Height, _settings.Fps, _settings.BitrateKbps,
-                    _appId, _settings.Codec, _settings.HdrMode);
+                    _appId, _settings.Codec, _settings.HdrMode, _settings.HostPort);
                 var codecName = _settings.Codec switch
                 {
                     1 => "H.264",

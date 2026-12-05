@@ -82,6 +82,9 @@ public sealed class StreamSettings
     /// 非 0 时声明 HEVC Main10 并让主机按 HDR 编码；渲染层 P010 已支持，HDR 交换链待接入。</summary>
     public int HdrMode { get; set; }
 
+    /// <summary>当前主机的 HTTP 端口（Sunshine 默认 47989）。非 47989 的主机必须用它算 HTTPS/RTSP。</summary>
+    public int HostPort { get; set; } = 47989;
+
     /// <summary>用户自定义的分辨率（"宽x高"），下拉框里追加显示。</summary>
     public List<string> CustomResolutions { get; set; } = new();
 

@@ -71,7 +71,8 @@ namespace {
 
 // ---------------------------------------------------------------- 常量
 
-constexpr int kHttpsPort = 47984;        // Sunshine 的 HTTPS 端口（serverinfo / launch）
+constexpr int kDefaultHttpPort = 47989;   // Sunshine 默认 HTTP 端口（HTTPS = HTTP - 5）
+int g_httpsPort = 47984;                 // 本次会话实际用的 HTTPS 端口（由 MS_Start 的 httpPort 决定）
 constexpr int kServerInfoTimeoutMs = 8000;
 constexpr int kLaunchTimeoutMs = 120000; // 主机启动应用可能要很久，照抄 Qt 的 LAUNCH_TIMEOUT_MS
 
@@ -939,9 +940,9 @@ bool HttpsGet(const std::string& host, const std::string& target, int timeoutMs,
     // --- 建连 ---
     SOCKET sock = INVALID_SOCKET;
     const int connectTimeoutMs = timeoutMs < 10000 ? timeoutMs : 10000;
-    if (!ConnectSocket(host, kHttpsPort, connectTimeoutMs, sock))
+    if (!ConnectSocket(host, g_httpsPort, connectTimeoutMs, sock))
     {
-        out.error = "连不上 " + host + ":" + std::to_string(kHttpsPort);
+        out.error = "连不上 " + host + ":" + std::to_string(g_httpsPort);
         return false;
     }
 
@@ -977,7 +978,7 @@ bool HttpsGet(const std::string& host, const std::string& target, int timeoutMs,
     {
         const std::string req =
             "GET " + target + " HTTP/1.1\r\n"
-            "Host: " + host + ":" + std::to_string(kHttpsPort) + "\r\n"
+            "Host: " + host + ":" + std::to_string(g_httpsPort) + "\r\n"
             "Accept: */*\r\n"
             "User-Agent: MoonlightWinUI/0.1\r\n"
             "Connection: close\r\n"
@@ -2028,7 +2029,7 @@ __declspec(dllexport) void MS_SetHdrMode(int mode)
     SLog("HDR 模式：%d（0=SDR 1=HDR10/PQ 2=HLG）", mode);
 }
 
-__declspec(dllexport) int MS_Start(const char* host, int width, int height, int fps, int bitrateKbps, int appId)
+__declspec(dllexport) int MS_Start(const char* host, int width, int height, int fps, int bitrateKbps, int appId, int httpPort)
 {
     if (g_busy)
     {
@@ -2046,6 +2047,15 @@ __declspec(dllexport) int MS_Start(const char* host, int width, int height, int 
     {
         return -4;
     }
+
+    // 主机的 HTTP 端口（默认 47989）；HTTPS = HTTP - 5。非标准端口的 Sunshine 靠这里对齐，
+    // 否则 serverinfo/launch 会连到错误的端口（甚至同 IP 上的另一台主机）。
+    if (httpPort <= 5 || httpPort > 65535)
+    {
+        httpPort = kDefaultHttpPort;
+    }
+    g_httpsPort = httpPort - 5;
+    SLog("主机端口：HTTP=%d HTTPS=%d", httpPort, g_httpsPort);
 
     // 上一轮可能刚好结束，把线程收尸
     if (g_worker.joinable())
