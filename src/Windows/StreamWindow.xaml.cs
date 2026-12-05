@@ -2633,6 +2633,13 @@ public sealed partial class StreamWindow : Window
                 ApplyRemoteCursorMode();
             }
 
+            // native 侧的降级/回退事件（GPU 解码回退 CPU 等）复用 toast 提示
+            if (streamState >= 1 && _video.PollNotice() is { Length: > 0 } notice)
+            {
+                ChildDiag($"notice: {notice}");
+                _video.SetToast(notice, 4000);
+            }
+
             // D3D 设备丢失（0x887A0005）后画面会永久冻结，且重启串流也不会自愈：
             // 提示用户并停止轮询，避免一直黑屏干等
             if (!_deviceLostReported && _video.IsDeviceLost())

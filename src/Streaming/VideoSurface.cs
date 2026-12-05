@@ -90,6 +90,26 @@ public sealed class VideoSurface : IDisposable
     /// <summary>HDR 输出开关：必须在 <see cref="CreateStreamWindow"/> 之前调用（决定交换链格式/色彩空间）。</summary>
     public void SetHdrOutput(bool enabled) => ML_SetHdrOutput(enabled ? 1 : 0);
 
+    /// <summary>取一条 native 侧的待提示消息（GPU 解码回退等），没有则返回 null。</summary>
+    public string? PollNotice()
+    {
+        try
+        {
+            var buffer = new byte[512];
+            return ML_PollNotice(buffer, buffer.Length) != 0
+                ? System.Text.Encoding.UTF8.GetString(buffer).TrimEnd('\0')
+                : null;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     /// <summary>画面中下方弹一条轻提示（不压暗画面），durationMs 后自动消失。</summary>
     public void SetToast(string text, int durationMs = 3000)
     {
@@ -366,6 +386,9 @@ public sealed class VideoSurface : IDisposable
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
     private static extern void SUI_SetToast(string text, int durationMs);
+
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int ML_PollNotice(byte[] buf, int cap);
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern int ML_GetHdrFormat();

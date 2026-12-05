@@ -814,6 +814,51 @@ static void LogPresentFail(HRESULT hr, const char* where)
 // 标志置位后，ML_Frame 下一拍先重试 Present 这个后台缓冲，成功后再继续解码新帧。
 static bool g_presentPending = false;
 
+// 待提示消息队列：native 各处的降级/回退事件推到这里，C# 轮询后复用 toast 显示
+static std::mutex g_noticeLock;
+static std::deque<std::string> g_notices;
+
+void Notify(const std::string& text)
+{
+    if (text.empty())
+    {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(g_noticeLock);
+    // 最多积压 8 条，避免 UI 没轮询时无限增长
+    while (g_notices.size() >= 8)
+    {
+        g_notices.pop_front();
+    }
+    g_notices.push_back(text);
+}
+
+// C# 轮询：取一条待提示消息（空 = 没有）。UTF-8 写入，返回 1 表示有消息。
+__declspec(dllexport) int ML_PollNotice(char* buf, int cap)
+{
+    if (!buf || cap <= 1)
+    {
+        return 0;
+    }
+
+    std::lock_guard<std::mutex> lock(g_noticeLock);
+    if (g_notices.empty())
+    {
+        buf[0] = '\0';
+        return 0;
+    }
+
+    const std::string next = g_notices.front();
+    g_notices.pop_front();
+
+    const int n = (int)next.size();
+    const int copy = n < cap - 1 ? n : cap - 1;
+    memcpy(buf, next.data(), (size_t)copy);
+    buf[copy] = '\0';
+    return 1;
+}
+
 void PresentFrame()
 {
     const double presentStart = NowSeconds();
@@ -1225,9 +1270,14 @@ __declspec(dllexport) int ML_SetVideoFormat(int mlcFormat)
 
     std::lock_guard<std::mutex> decodeLock(g.decodeLock);
     bool ok = OpenDecoder(want, hardware);
-    if (!ok && want == AV_CODEC_ID_AV1 && hardware)
+
+    // 硬解失败：AV1 回退软解；其它编码器也尽量回退，别让整场会话直接黑屏
+    if (!ok && hardware)
     {
-        Log("AV1 硬解不可用，回退软解（dav1d）");
+        const char* codecName = want == AV_CODEC_ID_AV1 ? "AV1" :
+                                want == AV_CODEC_ID_HEVC ? "HEVC" : "H.264";
+        Log("%s 硬解不可用，回退软解", codecName);
+        Notify(std::string(codecName) + " 硬件解码不可用，已回退为 CPU 解码（CPU 占用会升高）");
         ok = OpenDecoder(want, false);
     }
     if (ok)
