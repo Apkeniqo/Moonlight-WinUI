@@ -12,11 +12,31 @@ param(
 # 7) copy the result to dist\MoonlightForPC-Setup-<version>.exe
 
 $ErrorActionPreference = 'Stop'
-$root = 'D:\Projects\Moonlight WinUI3'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'bin\x64\Debug\net8.0-windows10.0.19041.0\win-x64'
 $out = Join-Path $root 'dist'
 $installerDir = Join-Path $root 'tools\installer'
-$msbuild = 'D:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe'
+
+# MSBuild：本地用 VS 安装路径，CI 里用 vswhere 探测
+$msbuild = ''
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+if (Test-Path $vswhere) {
+    $msbuild = & $vswhere -latest -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' |
+        Select-Object -First 1
+}
+if ([string]::IsNullOrWhiteSpace($msbuild) -or -not (Test-Path $msbuild)) {
+    $candidates = @(
+        'D:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe',
+        (Join-Path ${env:ProgramFiles} 'Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe'),
+        (Join-Path ${env:ProgramFiles} 'Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe')
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path $c) { $msbuild = $c; break }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($msbuild)) {
+    throw 'MSBuild not found (install Visual Studio Build Tools)'
+}
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
     $versionFile = Join-Path $root 'VERSION'
