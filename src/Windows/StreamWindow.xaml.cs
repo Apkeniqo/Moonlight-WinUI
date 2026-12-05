@@ -61,8 +61,6 @@ public sealed partial class StreamWindow : Window
     {
         InitializeComponent();
 
-        try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppContext.BaseDirectory, "env.log"), $"ML_CHILDVIDEO={Environment.GetEnvironmentVariable("ML_CHILDVIDEO")}\n"); } catch { }
-
         ChildDiag($"ctor: useChildVideo={_useChildVideo}");
 
         _host = host;
@@ -120,7 +118,7 @@ public sealed partial class StreamWindow : Window
             // 拦 Win 键（XAML 收不到它）
             _streamHwnd = Win32Interop.GetWindowFromWindowId(AppWindow.Id);
             var subOk = WindowSubclass.InstallForAllChildren(_streamHwnd, OnStreamSetCursor) > 0;
-            try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppContext.BaseDirectory, "cursor-diag.log"), $"{DateTime.Now:HH:mm:ss} subclass install hwnd={_streamHwnd} ok={subOk}\n"); } catch { }
+            ChildDiag($"subclass install hwnd={_streamHwnd} ok={subOk}");
             NativeMouse.CursorOwnerWindow = _streamHwnd;
             AppWindow.Changed += (_, args) =>
             {

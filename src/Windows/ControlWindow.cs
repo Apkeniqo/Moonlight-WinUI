@@ -464,8 +464,13 @@ internal sealed partial class ControlWindow : Window
     {
         try
         {
+            // 日志统一写 %LOCALAPPDATA%\MoonlightForPC（安装版 exe 目录不可写）
+            var dir = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "MoonlightForPC");
+            System.IO.Directory.CreateDirectory(dir);
             System.IO.File.AppendAllText(
-                System.IO.Path.Combine(AppContext.BaseDirectory, "popup-diag.log"),
+                System.IO.Path.Combine(dir, "popup-diag.log"),
                 $"{DateTime.Now:HH:mm:ss.fff} {line}{Environment.NewLine}");
         }
         catch { }

@@ -156,10 +156,8 @@ static bool g_pyroGpu = false;
 
 extern "C" __declspec(dllexport) void* ML_PyroCreateShared(int width, int height);
 extern "C" __declspec(dllexport) void* ML_PyroCreateSharedY(int width, int height);
-extern "C" __declspec(dllexport) void* ML_PyroCreateSharedUV(int width, int height);
 extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCb(int width, int height);
 extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCr(int width, int height);
-extern "C" __declspec(dllexport) int ML_PyroPresentShared2(void);
 extern "C" __declspec(dllexport) int ML_PyroPresentShared3(void);
 extern "C" __declspec(dllexport) void ML_PyroDestroyPlanes(void);
 

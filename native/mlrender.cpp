@@ -2607,12 +2607,10 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateShared(int width, int height
     return handle;
 }
 
-// 方案 B：拆成两张单平面共享纹理（R8 = Y，R8G8 = UV），
+// 方案 B：拆成单平面共享纹理（R8 的 Y / R8 的 Cb / R8 的 Cr），
 // 避免"整张 NV12 跨 API 导入"在 NVIDIA 上的平面布局不一致问题。
 static ID3D11Texture2D* g_pyroSharedTexY = nullptr;
-static ID3D11Texture2D* g_pyroSharedTexUV = nullptr;
 static HANDLE g_pyroSharedHandleY = nullptr;
-static HANDLE g_pyroSharedHandleUV = nullptr;
 
 static HANDLE CreateSharedPlane(int width, int height, DXGI_FORMAT format, ID3D11Texture2D** outTex)
 {
@@ -2673,19 +2671,6 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateSharedY(int width, int heigh
     if (g_pyroSharedHandleY) { CloseHandle(g_pyroSharedHandleY); g_pyroSharedHandleY = nullptr; }
     g_pyroSharedHandleY = CreateSharedPlane(width, height, DXGI_FORMAT_R8_UNORM, &g_pyroSharedTexY);
     return g_pyroSharedHandleY;
-}
-
-extern "C" __declspec(dllexport) void* ML_PyroCreateSharedUV(int width, int height)
-{
-    if (!g.dev || width <= 0 || height <= 0)
-    {
-        return nullptr;
-    }
-
-    if (g_pyroSharedTexUV) { g_pyroSharedTexUV->Release(); g_pyroSharedTexUV = nullptr; }
-    if (g_pyroSharedHandleUV) { CloseHandle(g_pyroSharedHandleUV); g_pyroSharedHandleUV = nullptr; }
-    g_pyroSharedHandleUV = CreateSharedPlane((width + 1) / 2, (height + 1) / 2, DXGI_FORMAT_R8G8_UNORM, &g_pyroSharedTexUV);
-    return g_pyroSharedHandleUV;
 }
 
 static ID3D11Texture2D* g_pyroTexCb = nullptr;
@@ -2752,68 +2737,8 @@ extern "C" __declspec(dllexport) void ML_PyroDestroyPlanes(void)
 {
     if (g_pyroSharedTexY) { g_pyroSharedTexY->Release(); g_pyroSharedTexY = nullptr; }
     if (g_pyroSharedHandleY) { CloseHandle(g_pyroSharedHandleY); g_pyroSharedHandleY = nullptr; }
-    if (g_pyroSharedTexUV) { g_pyroSharedTexUV->Release(); g_pyroSharedTexUV = nullptr; }
-    if (g_pyroSharedHandleUV) { CloseHandle(g_pyroSharedHandleUV); g_pyroSharedHandleUV = nullptr; }
     if (g_pyroTexCb) { g_pyroTexCb->Release(); g_pyroTexCb = nullptr; }
     if (g_pyroTexCr) { g_pyroTexCr->Release(); g_pyroTexCr = nullptr; }
-}
-
-extern "C" __declspec(dllexport) int ML_PyroPresentShared2(void)
-{
-    if (!g.dev || !g.ctx || !g_pyroSharedTexY || !g_pyroSharedTexUV)
-    {
-        return -1;
-    }
-
-    // 方案 B 上屏：直接把两张单平面纹理做成 Y/UV SRV，
-    // 完全跳过 NV12 拷贝（D3D11 不允许往 NV12 的 subresource 1 拷）。
-    static bool srvReady = false;
-    if (!srvReady)
-    {
-        srvReady = true;
-
-        if (g.srvY) { g.srvY->Release(); g.srvY = nullptr; }
-        if (g.srvUV) { g.srvUV->Release(); g.srvUV = nullptr; }
-
-        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
-        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        sd.Texture2D.MostDetailedMip = 0;
-        sd.Texture2D.MipLevels = 1;
-
-        sd.Format = DXGI_FORMAT_R8_UNORM;
-        g.dev->CreateShaderResourceView(g_pyroSharedTexY, &sd, &g.srvY);
-
-        sd.Format = DXGI_FORMAT_R8G8_UNORM;
-        g.dev->CreateShaderResourceView(g_pyroSharedTexUV, &sd, &g.srvUV);
-
-        Log("PyroWave: present2 SRV 就绪 Y=%p UV=%p", (void*)g.srvY, (void*)g.srvUV);
-
-        // 诊断：读回 UV 平面中心像素
-        D3D11_TEXTURE2D_DESC d = {};
-        g_pyroSharedTexUV->GetDesc(&d);
-        D3D11_TEXTURE2D_DESC stDesc = d;
-        stDesc.Usage = D3D11_USAGE_STAGING;
-        stDesc.BindFlags = 0;
-        stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        stDesc.MiscFlags = 0;
-
-        ID3D11Texture2D* st = nullptr;
-        if (SUCCEEDED(g.dev->CreateTexture2D(&stDesc, nullptr, &st)) && st)
-        {
-            g.ctx->CopyResource(st, g_pyroSharedTexUV);
-            D3D11_MAPPED_SUBRESOURCE m = {};
-            if (SUCCEEDED(g.ctx->Map(st, 0, D3D11_MAP_READ, 0, &m)))
-            {
-                unsigned char* p = (unsigned char*)m.pData + (stDesc.Height / 2) * m.RowPitch + (stDesc.Width / 2) * 2;
-                Log("PyroWave: UV 中心像素=(%d,%d) 尺寸=%dx%d", p[0], p[1], (int)stDesc.Width, (int)stDesc.Height);
-                g.ctx->Unmap(st, 0);
-            }
-            st->Release();
-        }
-    }
-
-    PresentFrame();
-    return 0;
 }
 
 extern "C" __declspec(dllexport) int ML_PyroPresentShared(void)

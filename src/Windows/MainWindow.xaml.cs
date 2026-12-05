@@ -66,13 +66,6 @@ public sealed partial class MainWindow : Window
         RootGrid.RequestedTheme = ElementTheme.Dark;
         try
         {
-            System.IO.File.AppendAllText(
-                System.IO.Path.Combine(AppContext.BaseDirectory, "backdrop.log"),
-                $"{DateTime.Now:HH:mm:ss.fff} ===== 启动 v{AppVersion.Current} ====={Environment.NewLine}");
-        }
-        catch { }
-        try
-        {
             var pngPath = System.IO.Path.Combine(AppContext.BaseDirectory, "app.png");
             if (System.IO.File.Exists(pngPath))
             {
@@ -1253,14 +1246,6 @@ public sealed partial class MainWindow : Window
             catch (Exception ex)
             {
                 LogDiag($"update: prepare dir failed {baseDir}: {ex.Message}");
-                // %LOCALAPPDATA% 的日志可能写不进去，同时往 exe 目录记一份（实测那里可写）
-                try
-                {
-                    System.IO.File.AppendAllText(
-                        System.IO.Path.Combine(AppContext.BaseDirectory, "update.log"),
-                        $"{DateTime.Now:HH:mm:ss.fff} prepare dir failed {baseDir}: {ex.GetType().Name} {ex.Message}{Environment.NewLine}");
-                }
-                catch { }
                 dir = null;
             }
         }
@@ -2129,8 +2114,13 @@ public sealed partial class MainWindow : Window
     {
         try
         {
+            // 日志统一写 %LOCALAPPDATA%\MoonlightForPC（安装版 exe 目录不可写）
+            var dir = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "MoonlightForPC");
+            System.IO.Directory.CreateDirectory(dir);
             System.IO.File.AppendAllText(
-                System.IO.Path.Combine(AppContext.BaseDirectory, "pairing.log"),
+                System.IO.Path.Combine(dir, "pairing.log"),
                 $"{DateTime.Now:HH:mm:ss.fff} {line}{Environment.NewLine}");
         }
         catch
@@ -2181,14 +2171,6 @@ public sealed partial class MainWindow : Window
 
     private void ApplyBackdrop(int index)
     {
-        try
-        {
-            System.IO.File.AppendAllText(
-                System.IO.Path.Combine(AppContext.BaseDirectory, "backdrop.log"),
-                $"{DateTime.Now:HH:mm:ss.fff} ApplyBackdrop({index}){Environment.NewLine}");
-        }
-        catch { }
-
         // XAML 解析期间 SelectedIndex 会先触发一次 SelectionChanged，此时控件还没就绪
         if (RootGrid is null)
         {
@@ -3010,15 +2992,6 @@ public sealed partial class MainWindow : Window
     /// <summary>把「应用卡片行数」应用到面板上（1 或 2 行），并重算卡片尺寸。</summary>
     private void ApplyAppCardRows()
     {
-        var __diagRows = _settings.AppCardRows == 1 ? 1 : 2;
-        try
-        {
-            System.IO.File.AppendAllText(
-                System.IO.Path.Combine(AppContext.BaseDirectory, "backdrop.log"),
-                $"{DateTime.Now:HH:mm:ss.fff} ApplyAppCardRows(rows={__diagRows}, panel={(AppList.ItemsPanelRoot?.GetType().Name ?? "null")}, items={AppList.Items.Count}){Environment.NewLine}");
-        }
-        catch { }
-
         var rows = _settings.AppCardRows == 1 ? 1 : 2;
 
         if (AppList.ItemsPanelRoot is HorizontalGridPanel panel)
