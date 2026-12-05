@@ -1047,6 +1047,22 @@ __declspec(dllexport) int ML_Init(void* device, void* context, void* swapChain, 
     g.w = w;
     g.h = h;
 
+    // 解码在 MLC 视频回调线程做、上屏在 UI 线程做，两条线程都会碰 D3D11 上下文。
+    // 打开多线程保护，让驱动自己加锁（否则会随机崩/花屏/设备丢失）。
+    {
+        ID3D11Multithread* mt = nullptr;
+        if (SUCCEEDED(g.ctx->QueryInterface(__uuidof(ID3D11Multithread), (void**)&mt)) && mt)
+        {
+            mt->SetMultithreadProtected(TRUE);
+            mt->Release();
+            Log("D3D11 多线程保护已开启（解码线程 + UI 线程共用上下文）");
+        }
+        else
+        {
+            Log("!! 无法开启 D3D11 多线程保护（QueryInterface ID3D11Multithread 失败）");
+        }
+    }
+
     g.dev->AddRef();
     g.ctx->AddRef();
     g.swap->AddRef();
@@ -1223,7 +1239,82 @@ __declspec(dllexport) int ML_SetVideoFormat(int mlcFormat)
     return ok ? 0 : -1;
 }
 
-// 真实串流时，这个函数就是 moonlight-common-c 的解码回调
+// 从队列里把包解出来（调用方必须持 decodeLock）。
+// 解出的帧只保留最后一帧到 g.hold，由 ML_Frame 负责上屏。
+// 解码放在 MLC 的视频回调线程做（和官方客户端一致），UI 线程只 Present：
+// 否则 60Hz 的 UI 节流会让 MLC 的包序号窗口跑在前面，IDR 补发包被当成"落后"拒收。
+bool DecodeQueuedPacketsLocked()
+{
+    if (!g.dec || !g.pkt || !g.frame)
+    {
+        return false;
+    }
+
+    const double t0 = NowSeconds();
+    bool decoded = false;
+
+    for (;;)
+    {
+        // 单次最多解码 12ms，剩下的包留给下一次回调，避免把网络线程堵死
+        if (NowSeconds() - t0 > 0.012)
+        {
+            break;
+        }
+
+        std::vector<uint8_t> au;
+        {
+            std::lock_guard<std::mutex> lock(g.qmutex);
+            if (g.queue.empty())
+            {
+                break;
+            }
+            au = std::move(g.queue.front());
+            g.queue.pop_front();
+            g.queueDepth = (int)g.queue.size();
+        }
+
+        av_packet_unref(g.pkt);
+        if (av_new_packet(g.pkt, (int)au.size()) < 0)
+        {
+            break;
+        }
+        memcpy(g.pkt->data, au.data(), au.size());
+        const int sendRet = avcodec_send_packet(g.dec, g.pkt);
+
+        // 解码器缓冲满时 send 返回 EAGAIN，这一包并没有被消费：先取干净再重送一次
+        if (sendRet == AVERROR(EAGAIN))
+        {
+            while (avcodec_receive_frame(g.dec, g.frame) == 0)
+            {
+                if (g.hold)
+                {
+                    av_frame_unref(g.hold);
+                    av_frame_ref(g.hold, g.frame);
+                }
+                av_frame_unref(g.frame);
+                decoded = true;
+            }
+            avcodec_send_packet(g.dec, g.pkt);
+        }
+
+        int ret = 0;
+        while ((ret = avcodec_receive_frame(g.dec, g.frame)) == 0)
+        {
+            if (g.hold)
+            {
+                av_frame_unref(g.hold);
+                av_frame_ref(g.hold, g.frame);
+            }
+            av_frame_unref(g.frame);
+            decoded = true;
+        }
+    }
+
+    return decoded;
+}
+
+// 真实串流时，这个函数就是 moonlight-common-c 的解码回调。
+// 在这里立刻解码（而不是排进队列等 UI 线程拍），和官方客户端结构一致。
 __declspec(dllexport) void ML_PushPacket(const void* data, int len)
 {
     if (!data || len <= 0)
@@ -1231,19 +1322,30 @@ __declspec(dllexport) void ML_PushPacket(const void* data, int len)
         return;
     }
 
-    std::lock_guard<std::mutex> lock(g.qmutex);
-    g.queue.emplace_back((const uint8_t*)data, (const uint8_t*)data + len);
-    g.pushed++;
-    while (g.queue.size() > 8)
     {
-        g.queue.pop_front();
-        g.dropped++;
+        std::lock_guard<std::mutex> lock(g.qmutex);
+        g.queue.emplace_back((const uint8_t*)data, (const uint8_t*)data + len);
+        g.pushed++;
+        // 只有解码严重落后（>32 帧）才丢最旧的，正常情况都给解码器
+        while (g.queue.size() > 32)
+        {
+            g.queue.pop_front();
+            g.dropped++;
+        }
+        g.queueDepth = (int)g.queue.size();
     }
-    g.queueDepth = (int)g.queue.size();
+
+    {
+        std::lock_guard<std::mutex> decodeLock(g.decodeLock);
+        DecodeQueuedPacketsLocked();
+    }
 
     if (g.pushed % 120 == 0)
     {
-        if (PipeProbe()) Log("push=%llu dropped=%llu queue=%d", (unsigned long long)g.pushed, (unsigned long long)g.dropped, (int)g.queueDepth);
+        if (PipeProbe())
+        {
+            Log("push=%llu dropped=%llu queue=%d", (unsigned long long)g.pushed, (unsigned long long)g.dropped, (int)g.queueDepth);
+        }
     }
 }
 
@@ -1310,7 +1412,11 @@ __declspec(dllexport) int ML_Frame(void)
     std::lock_guard<std::mutex> decodeLock(g.decodeLock);
 
     const double t0 = NowSeconds();
-    bool decoded = false;
+    // 解码已经在网络回调线程（ML_PushPacket）里完成，这里只做兜底：
+    // 正常情况下队列已空、返回 false，但 g.hold 里有待上屏的最新帧。
+    bool decoded = DecodeQueuedPacketsLocked();
+#if 0
+    bool decodedUnused = false;
 
     for (;;)
     {
@@ -1380,6 +1486,7 @@ __declspec(dllexport) int ML_Frame(void)
             decoded = true;
         }
     }
+#endif
 
     // 卡顿取证：还有包排队、却一直解不出帧 → 问题在解码/上屏这一侧（不是网络）
     {
@@ -1423,11 +1530,14 @@ __declspec(dllexport) int ML_Frame(void)
         }
     }
 
-    if (decoded && g.hold && g.hold->data[0])
+    // 解码在网络线程做完，这里只要 g.hold 里有帧就上屏（decoded 常常是 false）
+    bool drew = false;
+    if (g.hold && g.hold->data[0])
     {
         static std::atomic<uint64_t> drawTick{ 0 };
         const uint64_t dn = ++drawTick;
         DrawFrame(g.hold);
+        drew = true;
         if (dn % 120 == 0)
         {
             if (PipeProbe()) Log("draw=%llu queue=%d", (unsigned long long)dn, (int)g.queueDepth);
@@ -1435,16 +1545,12 @@ __declspec(dllexport) int ML_Frame(void)
         av_frame_unref(g.hold);
     }
 
-    if (decoded)
+    if (drew)
     {
-        g.lastDecodeMs = (NowSeconds() - t0) * 1000.0;
-    }
-    if (decoded)
-    {
-        // 解码 + 上屏的整体耗时（这一 tick 里真正把一帧送上屏花的时间）
+        // 这一 tick 里真正把一帧送上屏花的时间
         g.lastFrameLatencyMs = (NowSeconds() - t0) * 1000.0;
     }
-    return decoded ? 1 : 0;
+    return drew ? 1 : 0;
     }
 }
 
