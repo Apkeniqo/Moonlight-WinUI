@@ -28,7 +28,7 @@ internal sealed partial class ControlWindow : Window
     private bool _scaleApplying;
 
     private readonly ComboBox _resolution = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
-    private readonly Slider _bitrate = new() { Minimum = 5, Maximum = 200, StepFrequency = 1 };
+    private readonly Slider _bitrate = new() { Minimum = 5, Maximum = 1000, StepFrequency = 1 };
     private readonly TextBlock _bitrateText = new() { FontSize = 12, Opacity = 0.7 };
     private readonly ToggleSwitch _fullScreen = new() { Header = "全屏", OnContent = "开", OffContent = "关" };
 
@@ -349,7 +349,9 @@ internal sealed partial class ControlWindow : Window
             _resolution.SelectedIndex = found >= 0 ? found : 1 + (index >= 0 ? index : 2);
         }
 
-        _bitrate.Value = Math.Clamp(_settings.BitrateKbps / 1000.0, 5, 200);
+        // 上限必须和设置页一致（1000 Mbps）：以前这里是 200，从控制面板应用任何参数
+        // 都会把码率 clamp 成 200 并写回设置，看起来就是"码率老自己变回 200"。
+        _bitrate.Value = Math.Clamp(_settings.BitrateKbps / 1000.0, 5, 1000);
         _bitrateText.Text = $"{_bitrate.Value:F0} Mbps";
         _fullScreen.IsOn = _settings.FullScreen;
         _fullScreen.Toggled += (_, _) => Diag($"toggle 全屏={_fullScreen.IsOn} t={Environment.TickCount64}");

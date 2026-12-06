@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <dxgi1_6.h>
 #include <d3d11_3.h>
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
@@ -459,6 +460,8 @@ HostWindowState g_host;
 // 实现在文件后半段
 bool CreateHostSwapChain();
 bool CreateRenderTarget();
+// 给现有交换链重设 HDR10 色彩空间 + 元数据（ResizeBuffers 之后必须重设）
+void ApplyHostHdrColorSpace();
 
 extern "C" void LiRequestIdrFrame(void);
 
@@ -577,7 +580,9 @@ bool CreateRenderTarget()
     HRESULT hr = g.dev->CreateRenderTargetView(back, nullptr, &g.rtv);
     back->Release();
     return SUCCEEDED(hr);
-}bool CreateShaders()
+}
+
+bool CreateShaders()
 {
     ID3DBlob* vsBlob = nullptr;
     ID3DBlob* psBlob = nullptr;
@@ -1109,9 +1114,18 @@ void PresentFrame()
     // 表现就是"串流画面卡住"，连弹窗都点不动。
     // 改成「一秒都不等」：忙或被遮挡就丢掉这一帧（反正渲染端本来只保留最后一帧）。
     const HRESULT phr = g.swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-    if (phr == DXGI_ERROR_WAS_STILL_DRAWING || phr == DXGI_STATUS_OCCLUDED)
+    if (phr == DXGI_STATUS_OCCLUDED)
     {
-        g_presentPending = true;   // 帧留在后台缓冲里，下个 tick 重试
+        // FLIP_DISCARD 下 Present 后内容已被丢弃，不能重试同一个后台缓冲
+        // （重放会显示未定义内容 → 不定时闪白）。被遮挡就直接丢这一帧。
+        g_presentPending = false;
+        g.lastPresentOk = false;
+        LogPresentFail(phr, "present");
+        return;
+    }
+    if (phr == DXGI_ERROR_WAS_STILL_DRAWING)
+    {
+        g_presentPending = true;   // GPU 还没画完，内容仍在，下个 tick 重试
         LogPresentFail(phr, "present");
         static std::atomic<long long> skipped{ 0 };
         const long long n = skipped.fetch_add(1) + 1;
@@ -1623,8 +1637,13 @@ __declspec(dllexport) void ML_StopFile(void)
     g.queueDepth = 0;
 }
 
+// 尺寸稳定后才真正 ResizeBuffers（防抖，由 ML_Frame 驱动；定义在 ML_Resize 附近）
+static void ApplyPendingResize();
+
 __declspec(dllexport) int ML_Frame(void)
 {
+    ApplyPendingResize();
+
     {
         static std::atomic<uint64_t> frameTick{ 0 };
         const uint64_t n = ++frameTick;
@@ -1645,16 +1664,25 @@ __declspec(dllexport) int ML_Frame(void)
     if (g_presentPending && g.swap)
     {
         const HRESULT r = g.swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-        if (r == DXGI_ERROR_WAS_STILL_DRAWING || r == DXGI_STATUS_OCCLUDED)
+        if (r == DXGI_ERROR_WAS_STILL_DRAWING)
         {
             LogPresentFail(r, "retry");
             return 0;
         }
-        if (SUCCEEDED(r))
+        if (r == DXGI_STATUS_OCCLUDED)
+        {
+            // Discard 语义下不能重放已丢弃的内容，直接放弃
+            g_presentPending = false;
+        }
+        else if (SUCCEEDED(r))
         {
             g_presentPending = false;
             g.lastPresentOk = true;
             g.decoded++;
+        }
+        else
+        {
+            g_presentPending = false;
         }
     }
 
@@ -1807,21 +1835,166 @@ __declspec(dllexport) int ML_Frame(void)
     }
 }
 
-__declspec(dllexport) void ML_Resize(int w, int h)
+// resize 防抖：窗口动画/全屏切换期间尺寸每帧都在变，
+// 每帧调 ResizeBuffers 会把交换链内容全部丢光（画面黑/卡）。
+// ML_Resize 只登记目标尺寸，由 ML_Frame 在尺寸稳定 150ms 后真正执行一次。
+static int g_pendingResizeW = 0;
+static int g_pendingResizeH = 0;
+static ULONGLONG g_pendingResizeSince = 0;
+
+static void ApplyPendingResize()
 {
-    if (!g.swap || w < 2 || h < 2 || (w == g.w && h == g.h))
+    if (g_pendingResizeW <= 0 || g_pendingResizeH <= 0 || !g.swap)
     {
         return;
     }
 
+    const int w = g_pendingResizeW;
+    const int h = g_pendingResizeH;
+    if (w == g.w && h == g.h)
+    {
+        g_pendingResizeW = g_pendingResizeH = 0;
+        return;
+    }
+
+    // 尺寸还在变化（窗口动画中）就别动交换链
+    if (GetTickCount64() - g_pendingResizeSince < 150)
+    {
+        return;
+    }
+
+    g_pendingResizeW = g_pendingResizeH = 0;
+
+    // 必须用交换链**实际**格式去 resize：HDR 是 R10G10B10A2，
+    // 之前硬编码 B8G8R8A8 会让 ResizeBuffers 直接失败（窗口↔全屏切换尺寸不跟、HDR 色彩空间失效发灰）。
+    // 对齐 moonlight-qt：传 DXGI_FORMAT_UNKNOWN 表示“沿用现有格式”，
+    // 不会因为格式写错而失败（HDR 是 R10G10B10A2）。
+    DXGI_SWAP_CHAIN_DESC1 swapDesc = {};
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    if (SUCCEEDED(g.swap->GetDesc1(&swapDesc)))
+    {
+        format = swapDesc.Format;   // 只用于日志
+    }
+
     g.ctx->OMSetRenderTargets(0, nullptr, nullptr);
     if (g.rtv) { g.rtv->Release(); g.rtv = nullptr; }
+    g.ctx->Flush();
 
-    if (SUCCEEDED(g.swap->ResizeBuffers(2, (UINT)w, (UINT)h, DXGI_FORMAT_B8G8R8A8_UNORM, 0)))
+    const HRESULT hr = g.swap->ResizeBuffers(0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0);
+    if (SUCCEEDED(hr))
     {
         g.w = w;
         g.h = h;
         CreateRenderTarget();
+        // resize 之后重设 HDR 色彩空间/元数据：否则全屏会发灰（窗口模式正常）
+        ApplyHostHdrColorSpace();
+        // resize 之后立刻把**现有画面**重绘一帧：重排瞬间窗口已有有效内容，
+        // 不会出现一帧空/白/黑（清黑只能把白闪换成黑闪，治标不治本）。
+        if (g.rtv && g.ctx && g.copyTex && g.srvY)
+        {
+            PresentFrame();
+        }
+        else if (g.rtv && g.ctx)
+        {
+            const float clear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+            g.ctx->OMSetRenderTargets(1, &g.rtv, nullptr);
+            g.ctx->ClearRenderTargetView(g.rtv, clear);
+            g.swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        }
+        Log("交换链 resize：%dx%d fmt=%d hdr=%d", w, h, (int)format, g.hdrOutput ? 1 : 0);
+        return;
+    }
+
+    // 兜底：整条重建
+    Log("交换链 resize 失败 hr=0x%08X（%dx%d fmt=%d），重建交换链",
+        (unsigned)hr, w, h, (int)format);
+
+    if (g.rtv) { g.rtv->Release(); g.rtv = nullptr; }
+    if (g.swap) { g.swap->Release(); g.swap = nullptr; }
+    if (g_host.swap) { g_host.swap->Release(); g_host.swap = nullptr; }
+
+    g_host.w = w;
+    g_host.h = h;
+    if (CreateHostSwapChain())
+    {
+        g.w = w;
+        g.h = h;
+        CreateRenderTarget();
+    }
+}
+
+// 查询当前显示器（第一个可用输出）的 HDR 亮度能力，供 launch 时上报给主机做亮度校准。
+// Sunshine 用 launch 的 maxBrightness/minBrightness/maxAverageBrightness 设置 HDR 亮度目标；
+// 不传会退回 safe_defaults（1000/0.001/1000 nits），显示器峰值不匹配时画面发灰/偏暗。
+extern "C" __declspec(dllexport) int ML_GetMonitorHdrNits(float* maxNits, float* minNits, float* maxFullNits)
+{
+    if (!maxNits || !minNits || !maxFullNits)
+    {
+        return 0;
+    }
+
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory)) || !factory)
+    {
+        return 0;
+    }
+
+    bool found = false;
+    for (UINT ai = 0; !found; ++ai)
+    {
+        IDXGIAdapter1* adapter = nullptr;
+        if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND || !adapter)
+        {
+            break;
+        }
+
+        for (UINT oi = 0; !found; ++oi)
+        {
+            IDXGIOutput* output = nullptr;
+            if (adapter->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND || !output)
+            {
+                break;
+            }
+
+            IDXGIOutput6* out6 = nullptr;
+            if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6), (void**)&out6)) && out6)
+            {
+                DXGI_OUTPUT_DESC1 desc = {};
+                if (SUCCEEDED(out6->GetDesc1(&desc)))
+                {
+                    *maxNits = desc.MaxLuminance;
+                    *minNits = desc.MinLuminance;
+                    *maxFullNits = desc.MaxFullFrameLuminance;
+                    found = true;
+                }
+                out6->Release();
+            }
+            output->Release();
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return found ? 1 : 0;
+}
+
+__declspec(dllexport) void ML_Resize(int w, int h)
+{
+    if (!g.swap || w < 2 || h < 2)
+    {
+        return;
+    }
+
+    if (w == g.w && h == g.h)
+    {
+        g_pendingResizeW = g_pendingResizeH = 0;
+        return;
+    }
+
+    if (w != g_pendingResizeW || h != g_pendingResizeH)
+    {
+        g_pendingResizeW = w;
+        g_pendingResizeH = h;
+        g_pendingResizeSince = GetTickCount64();
     }
 }
 
@@ -2596,10 +2769,62 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
 
-    case WM_ERASEBKGND:  return 1;
+    case WM_ERASEBKGND:
+    {
+        // 用黑色填充而不是跳过擦除：窗口首次显示/重排（起流、进出全屏）时
+        // 后台缓冲还没有内容，不填就是白色闪一下（moonlight-qt 也是这么处理的）。
+        HDC hdc = (HDC)wp;
+        RECT rc = {};
+        GetClientRect(hwnd, &rc);
+        FillRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        return 1;
+    }
     default: break;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// 给交换链应用 HDR10 色彩空间与元数据。创建后、以及每次 ResizeBuffers 之后都必须调用：
+// 部分驱动在 resize 后会重置色彩空间，而窗口↔全屏切换正是走 resize 这条路，
+// 不重设就会出现「全屏发灰、切回窗口正常」。
+void ApplyHostHdrColorSpace()
+{
+    if (!g_host.swap || !g.hdrOutput)
+    {
+        return;
+    }
+
+    IDXGISwapChain3* sc3 = nullptr;
+    if (FAILED(g_host.swap->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc3)) || !sc3)
+    {
+        Log("HDR 交换链：SetColorSpace1 不可用（QueryInterface IDXGISwapChain3 失败）");
+        return;
+    }
+
+    const HRESULT hrcs = sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+
+    // SetHDRMetaData 在 IDXGISwapChain4 上（3 只有色彩空间）
+    DXGI_HDR_METADATA_HDR10 meta = {};
+    meta.RedPrimary[0] = 70800; meta.RedPrimary[1] = 29200;
+    meta.GreenPrimary[0] = 17000; meta.GreenPrimary[1] = 79700;
+    meta.BluePrimary[0] = 13100; meta.BluePrimary[1] = 4600;
+    meta.WhitePoint[0] = 31270; meta.WhitePoint[1] = 32900;
+    meta.MaxMasteringLuminance = 10000000u;   // 1000 nits（单位 0.0001 nit）
+    meta.MinMasteringLuminance = 50u;         // 0.005 nits
+    meta.MaxContentLightLevel = 1000;
+    meta.MaxFrameAverageLightLevel = 400;
+
+    HRESULT hrmd = E_NOINTERFACE;
+    IDXGISwapChain4* sc4 = nullptr;
+    if (SUCCEEDED(g_host.swap->QueryInterface(__uuidof(IDXGISwapChain4), (void**)&sc4)) && sc4)
+    {
+        hrmd = sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(meta), &meta);
+        sc4->Release();
+    }
+
+    sc3->Release();
+    Log("HDR 交换链：10-bit + BT.2020/PQ（colorspace hr=0x%08X, metadata hr=0x%08X）",
+        (unsigned)hrcs, (unsigned)hrmd);
 }
 
 bool CreateHostSwapChain()
@@ -2620,13 +2845,18 @@ bool CreateHostSwapChain()
         desc.Width = (UINT)g_host.w;
         desc.Height = (UINT)g_host.h;
         // HDR 输出必须是 10-bit 交换链（DXGI 不会把 8-bit 交换链当 HDR）
-        desc.Format = g.hdrOutput ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.Format = g.hdrOutput ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.SampleDesc.Count = 1;
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        desc.BufferCount = 2;
+        // 对齐 moonlight-qt：5 个缓冲（3 前置 + 1 back + 1 给 DWM）。
+        // 2 个缓冲在 AMD 上会出现 buffer starvation（周期性卡顿/白帧）。
+        desc.BufferCount = 5;
+        // 用 FLIP_SEQUENTIAL 而不是 FLIP_DISCARD：我们全屏是 WS_POPUP 无边框（不是独占全屏），
+        // 会走 DWM DirectFlip；Discard 语义下 Present 过的内容被丢弃，全屏时偶发闪白帧。
+        // Sequential 保留翻转队列，DWM 任何时刻取用都有效，全屏/窗口都稳。
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         desc.Scaling = DXGI_SCALING_STRETCH;
-        desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        desc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
 
         ok = SUCCEEDED(factory->CreateSwapChainForHwnd(
             g_host.dev, g_host.child, &desc, nullptr, nullptr, &g_host.swap));
@@ -2635,39 +2865,7 @@ bool CreateHostSwapChain()
         // 设成 HDR10 色彩空间（BT.2020 + SMPTE ST 2084 / PQ）
         if (ok && g.hdrOutput)
         {
-            IDXGISwapChain3* sc3 = nullptr;
-            if (SUCCEEDED(g_host.swap->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc3)) && sc3)
-            {
-                const HRESULT hrcs = sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
-
-                // SetHDRMetaData 在 IDXGISwapChain4 上（3 只有色彩空间）
-                DXGI_HDR_METADATA_HDR10 meta = {};
-                // BT.2020 原色（归一化到 50000）
-                meta.RedPrimary[0] = 70800; meta.RedPrimary[1] = 29200;
-                meta.GreenPrimary[0] = 17000; meta.GreenPrimary[1] = 79700;
-                meta.BluePrimary[0] = 13100; meta.BluePrimary[1] = 4600;
-                meta.WhitePoint[0] = 31270; meta.WhitePoint[1] = 32900;
-                meta.MaxMasteringLuminance = 10000000u;   // 1000 nits（单位 0.0001 nit）
-                meta.MinMasteringLuminance = 50u;         // 0.005 nits
-                meta.MaxContentLightLevel = 1000;
-                meta.MaxFrameAverageLightLevel = 400;
-
-                HRESULT hrmd = E_NOINTERFACE;
-                IDXGISwapChain4* sc4 = nullptr;
-                if (SUCCEEDED(g_host.swap->QueryInterface(__uuidof(IDXGISwapChain4), (void**)&sc4)) && sc4)
-                {
-                    hrmd = sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(meta), &meta);
-                    sc4->Release();
-                }
-
-                sc3->Release();
-                Log("HDR 交换链：10-bit + BT.2020/PQ（colorspace hr=0x%08X, metadata hr=0x%08X）",
-                    (unsigned)hrcs, (unsigned)hrmd);
-            }
-            else
-            {
-                Log("HDR 交换链：SetColorSpace1 不可用（QueryInterface IDXGISwapChain3 失败）");
-            }
+            ApplyHostHdrColorSpace();
         }
     }
 
@@ -2699,7 +2897,7 @@ extern "C" __declspec(dllexport) int ML_HostChild(void* parent, int x, int y, in
         wc.lpfnWndProc = HostWndProc;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.hCursor = nullptr;           // 光标完全由 WM_SETCURSOR 决定
-        wc.hbrBackground = nullptr;
+        wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);   // 黑底：避免首帧前/重排时闪白（对齐 moonlight-qt）
         wc.lpszClassName = L"MoonlightChildVideo";
         RegisterClassExW(&wc);
         classRegistered = true;
@@ -2892,7 +3090,7 @@ extern "C" __declspec(dllexport) int ML_HostChildWin32(void* parent, int w, int 
         wc.lpfnWndProc = HostWndProc;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.hCursor = nullptr;
-        wc.hbrBackground = nullptr;
+        wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);   // 黑底：避免首帧前/重排时闪白（对齐 moonlight-qt）
         wc.lpszClassName = L"MoonlightChildVideoWin32";
         RegisterClassExW(&wc);
         classRegistered2 = true;
@@ -3282,7 +3480,10 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateSharedY(int width, int heigh
 
     if (g_pyroSharedTexY) { g_pyroSharedTexY->Release(); g_pyroSharedTexY = nullptr; }
     if (g_pyroSharedHandleY) { CloseHandle(g_pyroSharedHandleY); g_pyroSharedHandleY = nullptr; }
-    g_pyroSharedHandleY = CreateSharedPlane(width, height, DXGI_FORMAT_R8_UNORM, &g_pyroSharedTexY);
+    // HDR 会话用 R16_UNORM：pyrowave.h 明确 R16 “more or less required for HDR10”，
+    // 而 R8 会走 dithering（纯色区出现噪点/杂色）。
+    const DXGI_FORMAT planeFormat = (g.hdrFormat != 0) ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+    g_pyroSharedHandleY = CreateSharedPlane(width, height, planeFormat, &g_pyroSharedTexY);
     return g_pyroSharedHandleY;
 }
 
@@ -3297,7 +3498,8 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCb(int width, int heig
     }
 
     if (g_pyroTexCb) { g_pyroTexCb->Release(); g_pyroTexCb = nullptr; }
-    return CreateSharedPlane((width + 1) / 2, (height + 1) / 2, DXGI_FORMAT_R8_UNORM, &g_pyroTexCb);
+    const DXGI_FORMAT chromaFormat = (g.hdrFormat != 0) ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+    return CreateSharedPlane((width + 1) / 2, (height + 1) / 2, chromaFormat, &g_pyroTexCb);
 }
 
 extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCr(int width, int height)
@@ -3308,7 +3510,8 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCr(int width, int heig
     }
 
     if (g_pyroTexCr) { g_pyroTexCr->Release(); g_pyroTexCr = nullptr; }
-    return CreateSharedPlane((width + 1) / 2, (height + 1) / 2, DXGI_FORMAT_R8_UNORM, &g_pyroTexCr);
+    const DXGI_FORMAT chromaFormatCr = (g.hdrFormat != 0) ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+    return CreateSharedPlane((width + 1) / 2, (height + 1) / 2, chromaFormatCr, &g_pyroTexCr);
 }
 
 extern "C" __declspec(dllexport) int ML_PyroPresentShared3(void)
@@ -3331,14 +3534,28 @@ extern "C" __declspec(dllexport) int ML_PyroPresentShared3(void)
         sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         sd.Texture2D.MostDetailedMip = 0;
         sd.Texture2D.MipLevels = 1;
-        sd.Format = DXGI_FORMAT_R8_UNORM;
+        // SRV 格式必须和纹理实际格式一致：HDR 是 R16_UNORM，
+        // 写死 R8_UNORM 会让 CreateShaderResourceView 失败 → 采样全 0 → 绿屏。
+        D3D11_TEXTURE2D_DESC planeDesc = {};
+        g_pyroSharedTexY->GetDesc(&planeDesc);
+        sd.Format = planeDesc.Format;
 
-        g.dev->CreateShaderResourceView(g_pyroSharedTexY, &sd, &g.srvY);
-        g.dev->CreateShaderResourceView(g_pyroTexCb, &sd, &g.srvCb);
-        g.dev->CreateShaderResourceView(g_pyroTexCr, &sd, &g.srvCr);
+        HRESULT srvHr = g.dev->CreateShaderResourceView(g_pyroSharedTexY, &sd, &g.srvY);
+        HRESULT srvHr2 = g.dev->CreateShaderResourceView(g_pyroTexCb, &sd, &g.srvCb);
+        HRESULT srvHr3 = g.dev->CreateShaderResourceView(g_pyroTexCr, &sd, &g.srvCr);
 
-        Log("PyroWave: present3 SRV 就绪 Y=%p Cb=%p Cr=%p",
-            (void*)g.srvY, (void*)g.srvCb, (void*)g.srvCr);
+        if (FAILED(srvHr) || FAILED(srvHr2) || FAILED(srvHr3))
+        {
+            Log("PyroWave: present3 SRV 创建失败 fmt=%d hr=0x%08X/0x%08X/0x%08X",
+                (int)planeDesc.Format, (unsigned)srvHr, (unsigned)srvHr2, (unsigned)srvHr3);
+            g.pyroSrv3Ready = false;
+            g.srvCb = nullptr;
+            g.srvCr = nullptr;
+            return -2;
+        }
+
+        Log("PyroWave: present3 SRV 就绪 Y=%p Cb=%p Cr=%p fmt=%d",
+            (void*)g.srvY, (void*)g.srvCb, (void*)g.srvCr, (int)planeDesc.Format);
     }
 
     PresentFrame();
@@ -3348,6 +3565,12 @@ extern "C" __declspec(dllexport) int ML_PyroPresentShared3(void)
 // 释放三平面共享纹理（每次重建串流都要调用，否则第二次串流 SRV 指向已销毁纹理 → 绿屏）
 extern "C" __declspec(dllexport) void ML_PyroDestroyPlanes(void)
 {
+    // SRV 必须一起释放并把 ready 标志清掉：否则新会话沿用旧 SRV（指向已销毁纹理）→ 绿屏
+    if (g.srvY) { g.srvY->Release(); g.srvY = nullptr; }
+    if (g.srvCb) { g.srvCb->Release(); g.srvCb = nullptr; }
+    if (g.srvCr) { g.srvCr->Release(); g.srvCr = nullptr; }
+    g.pyroSrv3Ready = false;
+
     if (g_pyroSharedTexY) { g_pyroSharedTexY->Release(); g_pyroSharedTexY = nullptr; }
     if (g_pyroSharedHandleY) { CloseHandle(g_pyroSharedHandleY); g_pyroSharedHandleY = nullptr; }
     if (g_pyroTexCb) { g_pyroTexCb->Release(); g_pyroTexCb = nullptr; }

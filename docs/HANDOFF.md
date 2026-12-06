@@ -4,7 +4,7 @@
 > 当前状态、代码在哪、为什么这么写、别再踩的坑、接下来做什么。
 > 逐日的过程记录见 [PROGRESS.md](PROGRESS.md) 与 `git log`；构建/使用入门见 [README.md](README.md)。
 
-**当前版本：`1.1.68`**（`VERSION` 文件是唯一来源）
+**当前版本：`1.1.72.15`**（`VERSION` 文件是唯一来源；最后一个已发布 Release 是 `v1.1.72.1`，之后都是本地迭代，未发版）
 
 ---
 
@@ -20,7 +20,10 @@ Windows 上能用的 Moonlight 客户端：WinUI 3 界面 + 独立 Win32 串流�
 | 配对（`/pair` 五阶段，PIN） | ✅ |
 | 主机列表 / 在线探测 / 应用列表与封面 | ✅ |
 | 独立 Win32 串流窗口（标题栏、全屏、比例适配、材质） | ✅ |
-| D3D11VA 解码 + NV12 上屏（H.264 / HEVC / AV1） | ✅ |
+| D3D11VA 解码 + NV12/P010 上屏（H.264 / HEVC / AV1） | ✅ |
+| HDR10 / HLG 串流（10-bit 交换链 + BT.2020/PQ） | ⚠️ 能出画面，**HDR 下闪白未解决**（§10） |
+| 主机证书 pinning / 非标准端口 / 多主机按地址+端口 | ✅ |
+| 降级提示（硬解回退、PyroWave 回退、HDR 降级） | ✅ |
 | Opus → WASAPI 音频 | ✅ |
 | 键鼠 / 指针锁定 / 多点触控 | ✅ 双路径（`WM_TOUCH` + `WM_POINTER*`），已实测通过 |
 | 控制面板（分辨率 / 码率 / 全屏 / 主机缩放） | ✅ |
@@ -28,7 +31,7 @@ Windows 上能用的 Moonlight 客户端：WinUI 3 界面 + 独立 Win32 串流�
 | 剪贴板（文本 + 图片） | ✅ |
 | 主机显示缩放（DPI，`/display-scale`） | ✅ |
 | 断线自动重连（3 次后退出并提示） | ✅ |
-| 手柄 / mDNS / HDR | ❌ 未做，见 §6 |
+| 手柄 / mDNS | ❌ 未做，见 §6 |
 
 ---
 
@@ -218,7 +221,8 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 - 降级提示系统：`Notify` → `ML_PollNotice` → HUD 胶囊（32 位 alpha、圆角、半透明、16ms 定时器驱动）
 
 **P0（体验缺口）**
-- 手柄输入（SDL3 或 XInput），含热插拔
+- **HDR 下闪白（全屏串流中 / 切换全屏·窗口·最大化）**——当前最大卡点，方案与阻塞点见 §10.3
+- 手柄输入（SDL3 或 XInput 热插拔已做基础版，见 §9）
 - 主机「换 IP / 换名」后的自动重绑 UI（现在依赖配对对话框里的隐式判定）
 - 真机验证 PyroWave + HDR 端到端（需要主机 HDR 链路 + `hdrMode` 生效，1.1.72.1 已带该参数）
 
@@ -857,3 +861,94 @@ app cards: availH=333 rowGap=30 rows=2 coverH=103 coverW=73 slotH=151 panelH=332
   摇杆 Y 轴取反；状态变化才发送；到达/断开发 mask 事件；主机震动 → `XInputSetState`。
 - 接线：`StreamWindow` 在串流窗口创建后 `new GamepadInput(_video).Start()`，关窗时 Dispose（顺带停震）。
 - 待办（P3）：DS5 自适应扳机 / 触觉音频 / 触摸板 / 运动传感器。
+
+---
+
+## 10. HDR 专项（1.1.72.x，进行中）
+
+### 10.1 拓扑（重要，容易搞反）
+
+- **当前测试方向是「M9RGVD3 串本机」**：本机（192.168.3.3）是**主机**，跑 Foundation Sunshine；
+  M9RGVD3 是**客户端**，装的是本项目的安装包。
+- 客户端日志：`\\DESKTOP-M9RGVD3\Moonlight For PC\decoder.log`（`hud.log` / `childdiag.log` 同目录）
+- 主机日志：`C:\Program Files\Sunshine\config\sunshine.log`
+- M9RGVD3 的共享对我方**只读**，装包要它自己取：
+  `\\192.168.3.3\Programs & Files\Projects\Moonlight WinUI3\dist\MoonlightForPC-Setup-<ver>.exe`
+
+### 10.2 本轮已经打通的 HDR 链路（都在 1.1.72.x 里）
+
+1. **`hdrMode` 上报**：`/launch` `/resume` 查询串带 `&hdrMode=%d`。Sunshine 只按这个参数决定把
+   （虚拟）显示器切到 HDR（`nvhttp.cpp: enable_hdr = args["hdrMode"]`），不传就永远是 SDR，
+   进而 PyroWave 颜色契约被降级成 `BT.2020/SDR` 并报 `cannot satisfy the negotiated signal`。
+2. **HDR 亮度校准上报**：`&maxBrightness=&minBrightness=&maxAverageBrightness=`，值来自
+   `ML_GetMonitorHdrNits()`（`IDXGIOutput6::GetDesc1` 的 Max/Min/MaxFullFrameLuminance）。
+   不传主机退回 `safe_defaults`(1000/0.001/1000 nits)，画面会偏灰/偏暗。M9RGVD3 实测 max=408 nits。
+3. **内容格式判定**：由 `pyrowave_decoder_get_color_metadata()` 的 primaries/transfer 决定
+   （PQ→1 直出 / HLG→2 / BT.2020+SDR→3 / BT.709→0）。两个坑：
+   - 缓存（`g_pyroLastTransfer/Primaries`）**必须每次会话复位**，否则第二次进串流跳过更新，
+     停在 `DrSetupPyrowave` 的初值 3 → PQ 内容被当 SDR（发灰）；
+   - 解码器在拿到真元数据前返回全 0（BT.709/SDR），HDR 会话下必须**忽略这个未就绪值**。
+4. **PyroWave 平面 16-bit**：HDR 会话下 Y/Cb/Cr 共享平面用 `DXGI_FORMAT_R16_UNORM` +
+   `VK_FORMAT_R16_UNORM`（`pyrowave.h`：HDR10 基本要求 16-bit，R8 会加 dithering → 纯色块杂色）。
+   ⚠️ 换格式时 **SRV 格式必须跟随纹理实际格式**（曾写死 R8 → SRV 创建失败 → 绿幕）。
+5. **交换链**：`BufferCount=5`（AMD 上 2 会 buffer starvation）、SDR 格式 `R8G8B8A8_UNORM`、
+   `ResizeBuffers(0,w,h,DXGI_FORMAT_UNKNOWN,0)` + `Flush()` + 重建 RTV + **resize 后重设 HDR 色彩空间**
+   （`ApplyHostHdrColorSpace()`），resize 有 150ms 防抖（否则窗口动画期间每帧 ResizeBuffers → 黑屏）。
+6. **`SwapEffect` 必须是 `FLIP_SEQUENTIAL`**：改 `FLIP_DISCARD`（对齐 Qt）后，无边框全屏走 DWM
+   DirectFlip，Discard 语义下 Present 过的内容已被丢弃 → 全屏偶发白帧。Qt 能用 Discard 是因为它独占全屏。
+
+### 10.3 未解决：HDR 下闪白（当前卡点）
+
+**现象**（1.1.72.15 仍在）
+- 全屏串流**过程中**不定时闪一下白
+- **切换全屏 / 窗口 / 最大化**时也会闪一下（重启串流、退出串流时同样有）
+- 窗口模式下不闪
+
+**已排除**
+- Present 失败/重试：日志里 `present 失败` 很少，且 `FLIP_DISCARD`+OCCLUDED 重放问题已修（§10.2-6）
+- 交换链 resize 频繁：已加 150ms 防抖，日志里 resize 只在尺寸稳定后出现一次
+- 颜色契约抖动：HDR 会话中 `ML_SetHdrContent` 只在真实切换时出现（一次会话 2~4 次）
+- 窗口底色：三个窗口类已改 `BLACK_BRUSH` 且 `WM_ERASEBKGND` 真填黑，`WM_SIZE` 不再主动擦（避免黑闪）
+- DWM 过渡动画：已对串流窗口设 `DWMWA_TRANSITIONS_FORCEDISABLED=TRUE`（只影响本窗口）
+
+**剩余怀疑（按可能性排序）**
+1. **DWM 在 HDR 下的合成/动画路径**：社区报告「HDR 主屏 + SDR 副屏时，最大化的窗口最小化会闪一帧白屏，
+   关掉最小化/最大化动画（`MinAnimate=0`）后白帧消失，HDR 颜色管线不重建」——即白帧来自 DWM 侧，
+   应用层只能绕，不能修。
+2. **全屏优化 / DirectFlip**：无边框全屏会触发 FSO，DWM 直接翻我们的 HDR 表面，切换瞬间可能取到空帧。
+3. **独占全屏才能根治**：moonlight-qt 在 Windows 上用的是 `SDL_WINDOW_FULLSCREEN`（真独占全屏），
+   天然绕开 DWM 直翻，所以它不闪。
+
+**下一步两个方案（任选其一，不要同时做）**
+- **方案 A（对齐 Qt，根治但改动大）**：全屏时把视频窗口从子窗口提升为顶层窗口 + 交换链 `SetFullscreenState(TRUE)`。
+  阻塞点：当前交换链绑在 `MoonlightChildVideo*` 子窗口上（`SetFullscreenState` 要求顶层窗口），
+  且键鼠/触控输入走 C# 的 WinUI `SwapChainPanel` 事件，窗口提升会盖住面板导致输入失效
+  → 必须同时把输入改成原生窗口消息转发。Alt+Tab 会黑屏，需实测。
+- **方案 B（低成本规避，10 行）**：保持无边框全屏，加一个 1×1 透明置顶辅助窗口，让 DWM 认为屏幕未被独占，
+  从而不走 DirectFlip。视觉无损，不动输入，不改系统设置。
+
+**绝对不要再用「改背景色」这类手段**：用户明确否定过——那是把白闪换成黑闪，不是修问题。
+
+### 10.4 另外两个已查明的 PyroWave 特性（不是 bug）
+
+- **低码率卡顿**：PyroWave 的分组 XOR FEC 是「每 16 个数据块 1 个校验块」
+  （`LI_PYROWAVE_FEC_DATA_PER_GROUP = 16`），每组只能恢复 1 个丢包。码率低 → 每帧块数少 → 组少 →
+  随机丢 2 个包就整帧作废。缓解：降帧率（同码率下每帧块数变多）、提码率，或改 HEVC/AV1。
+- **pps 过高导致周期性卡顿**：视频包大小曾固定 1024，PyroWave 600 Mbps@100fps ≈ 79k pps，
+  Realtek 千兆网卡的驱动/中断扛不住。已改成 `sc.packetSize = 1392`（16 的倍数、不分片，pps 降约 32%）。
+  另外确认过两件事不在代码里：网卡节能（EEE / Green Ethernet / Power Saving / 中断调整）要关；
+  客户端 RX5700XT 那台也建议关。
+
+### 10.5 本轮踩过的回归（教训）
+
+| 回归 | 引入 | 教训 |
+|---|---|---|
+| 状态遮罩跑到窗口外 / 转圈乱码 | 把遮罩改成顶层 popup（为了 toast） | 顶层弹窗要自己算屏幕坐标 + DPI；PUA 字形不能走 GDI+ |
+| 无法串流（黑屏） | resize 修格式时忘了防抖 | 交换链 resize 必须等尺寸稳定 |
+| 全屏发灰 | `ML_Resize` 写死 `B8G8R8A8`（HDR 是 R10G10B10A2） | resize 用 `DXGI_FORMAT_UNKNOWN` 或读实际格式 |
+| 绿幕 | 平面换 R16 但 SRV 仍按 R8 建 | 换纹理格式要连 SRV/导入格式一起改 |
+| 全屏闪白 | `SwapEffect` 改 `FLIP_DISCARD` | 无边框全屏不能用 Discard |
+| 码率老变 200 | 控制面板滑块上限 200 + `bitrateChanged` 恒真 | 码率上限三处必须一致（现统一 1000），程序化赋值不能写回设置 |
+
+**工作方式**：涉及 GPU/交换链的改动，先在本地用测试窗口（`SUI_Create` + `HudDraw` 的 PowerShell harness）
+自测再打包；「对齐某个外部实现」要逐项单独验证，不要一口气替换一批参数。

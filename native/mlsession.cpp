@@ -57,6 +57,8 @@ extern "C" void ML_PushPacket(const void* data, int len);
 // mlrender.cpp：按协商结果切 H.264 / HEVC 解码器（VIDEO_FORMAT_* 值）
 extern "C" int ML_SetVideoFormat(int mlcFormat);
 extern "C" int ML_SetHdrContent(int mode);
+// mlrender.cpp：查询当前显示器（DXGI_OUTPUT_DESC1）的 HDR 亮度能力，供 launch 上报亮度校准
+extern "C" int ML_GetMonitorHdrNits(float* maxNits, float* minNits, float* maxFullNits);
 
 // mlrender.cpp：解码统计（帧数 / 上一帧解码耗时 ms）
 extern "C" void ML_Stats(int* decodedFrames, double* lastDecodeMs, double* lastPresentMs);
@@ -157,6 +159,11 @@ static pyrowave_sync_object g_pyroSync = nullptr;
 static uint64_t g_pyroSyncValue = 0;
 static bool g_pyroGpu = false;
 
+// 上次用过的 PyroWave 颜色契约（primaries / transfer）。跨会话必须能复位，
+// 否则第二次进串流时“元数据没变”会跳过 ML_SetHdrContent 更新，停在初值导致发灰。
+static int g_pyroLastTransfer = -1;
+static int g_pyroLastPrimaries = -1;
+
 extern "C" __declspec(dllexport) void* ML_PyroCreateShared(int width, int height);
 extern "C" __declspec(dllexport) void* ML_PyroCreateSharedY(int width, int height);
 extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCb(int width, int height);
@@ -183,6 +190,11 @@ static int DrSetupPyrowave(int width, int height, int redrawRate)
 
     // 内容格式初值：解码出首帧后由 pyrowave_decoder_get_color_metadata 用主机
     // 真正的颜色契约纠正（见 DrSubmitPyrowave）。这里只是首帧之前的兜底。
+    // 缓存必须一起复位：否则新会话沿用上次的 primaries/transfer，元数据“没变”
+    // 就跳过更新，内容格式永远停在初值（PQ 内容被当 SDR → 画面发灰）。
+    g_pyroLastTransfer = -1;
+    g_pyroLastPrimaries = -1;
+
     const int pyroContentMode = (g_hdrMode != 0) ? 3 : 0;
     ML_SetHdrContent(pyroContentMode);
     SLog("PyroWave：内容模式初值 = %d（0=SDR 1=HDR10/PQ 2=HLG 3=10bit SDR/BT.2020）", pyroContentMode);
@@ -410,23 +422,32 @@ static int DrSubmitPyrowave(PDECODE_UNIT du)
     //   BT.2020 + BT.709 传输 → 3 十位 SDR（主机“请求 HDR 但捕获侧没有 HDR”时的降级，
     //                            按 PQ 直出会整屏过曝）
     //   BT.709          → 0 SDR
+    // 注意：缓存必须跨会话重置（DrSetupPyrowave 里复位为 -1），否则第二次进串流时
+    // 颜色元数据和上次相同 → 跳过更新 → 停在 DrSetup 的初值 3 → PQ 内容被当 SDR 处理（发灰）。
     {
-        static int lastTransfer = -1;
-        static int lastPrimaries = -1;
         pyrowave_color_metadata cm = {};
         if (pyrowave_decoder_get_color_metadata(g_pyroDec, &cm))
         {
-            if ((int)cm.transfer != lastTransfer || (int)cm.primaries != lastPrimaries)
+            const int contentMode =
+                cm.transfer == PYROWAVE_TRANSFER_PQ ? 1 :
+                cm.transfer == PYROWAVE_TRANSFER_HLG ? 2 :
+                (cm.primaries == PYROWAVE_COLOR_PRIMARIES_BT2020 ? 3 : 0);
+
+            // 解码器在收到真正带颜色元数据的帧之前会返回默认全 0（BT.709 / SDR）。
+            // HDR 会话里直接采信它 → 把 PQ/HLG 内容当 SDR 处理 → 整屏发灰。
+            // 所以 HDR 会话下忽略这个“未就绪”的全零，保留 DrSetup 的初值，等真契约再更新。
+            const bool uninitialized = (contentMode == 0 && g_hdrMode != 0);
+
+            if ((int)cm.transfer != g_pyroLastTransfer || (int)cm.primaries != g_pyroLastPrimaries)
             {
-                lastTransfer = (int)cm.transfer;
-                lastPrimaries = (int)cm.primaries;
-                const int contentMode =
-                    cm.transfer == PYROWAVE_TRANSFER_PQ ? 1 :
-                    cm.transfer == PYROWAVE_TRANSFER_HLG ? 2 :
-                    (cm.primaries == PYROWAVE_COLOR_PRIMARIES_BT2020 ? 3 : 0);
-                SLog("PyroWave 颜色契约：primaries=%d transfer=%d transform=%d range=%d → 内容格式 %d",
-                     (int)cm.primaries, (int)cm.transfer, (int)cm.transform, (int)cm.range, contentMode);
-                ML_SetHdrContent(contentMode);
+                if (!uninitialized)
+                {
+                    g_pyroLastTransfer = (int)cm.transfer;
+                    g_pyroLastPrimaries = (int)cm.primaries;
+                    SLog("PyroWave 颜色契约：primaries=%d transfer=%d transform=%d range=%d → 内容格式 %d",
+                         (int)cm.primaries, (int)cm.transfer, (int)cm.transform, (int)cm.range, contentMode);
+                    ML_SetHdrContent(contentMode);
+                }
             }
         }
     }
@@ -545,7 +566,9 @@ static bool SetupPyroGpuTwoPlane(int width, int height)
         imageCreate.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         imageCreate.pNext = &externalInfo;
         imageCreate.imageType = VK_IMAGE_TYPE_2D;
-        imageCreate.format = VK_FORMAT_R8_UNORM;
+        // HDR 会话用 R16_UNORM（pyrowave.h：HDR10 基本要求 16-bit 中间平面；
+        // R8 会加 dithering，纯色区出现杂色噪点）。必须和 D3D11 共享纹理格式一致。
+        imageCreate.format = (g_hdrMode != 0) ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8_UNORM;
         imageCreate.extent.width = (i == 0) ? (uint32_t)width : chromaW;
         imageCreate.extent.height = (i == 0) ? (uint32_t)height : chromaH;
         imageCreate.extent.depth = 1;
@@ -1676,7 +1699,12 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     sc.height = height;
     sc.fps = fps;
     sc.bitrate = bitrateKbps;
-    sc.packetSize = 1024;
+    // 视频包大小：1024 是官方老默认值，但 PyroWave 帧内编码单帧可达 700KB+，
+    // 1024 字节一包意味着 100fps 下 79k pps，Realtek 千兆网卡/驱动在这个 pps
+    // 上会周期性丢包（表现为"连续快速操作时定时卡顿一下"）。
+    // 1392 是 16 的倍数（FEC 要求），加上 RTP/UDP/IP 头 1432 < 1500 不会分片，
+    // 每帧包数降低约 30%，pps 同步下降。
+    sc.packetSize = 1392;
     sc.streamingRemotely = STREAM_CFG_AUTO;
     sc.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
     sc.supportedVideoFormats = VIDEO_FORMAT_H264; // 默认只开 H264，HEVC 以后再说
@@ -1837,14 +1865,36 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
         // 不带的话主机一直认为客户端要 SDR：VDD 保持 SDR → is_hdr()=false →
         // PyroWave 的颜色契约被降级成 BT.2020/SDR（"cannot satisfy the negotiated
         // signal"），HDR 永远起不来。
+        //
+        // maxBrightness/minBrightness/maxAverageBrightness 是 HDR 亮度校准：
+        // Sunshine 用它们设置 HDR 亮度目标（nvhttp.cpp: parse_client_display_capabilities）。
+        // 不传就退回 safe_defaults（1000 / 0.001 / 1000 nits），客户端显示器实际峰值
+        // 与之不符时画面会发灰/偏暗。
+        char hdrCaps[160] = {};
+        if (g_hdrMode != 0)
+        {
+            float maxNits = 0.0f, minNits = 0.0f, maxFullNits = 0.0f;
+            if (ML_GetMonitorHdrNits(&maxNits, &minNits, &maxFullNits))
+            {
+                sprintf_s(hdrCaps, sizeof(hdrCaps),
+                          "&maxBrightness=%g&minBrightness=%g&maxAverageBrightness=%g",
+                          maxNits, minNits, maxFullNits);
+                SLog("HDR 亮度上报：max=%g min=%g maxFull=%g nits", maxNits, minNits, maxFullNits);
+            }
+            else
+            {
+                SLog("HDR 亮度上报：查询显示器能力失败，主机将使用默认值");
+            }
+        }
+
         sprintf_s(query,
                   "/%s?appid=%d&mode=%dx%dx%d&additionalStates=1&sops=0&clientname=MoonlightWinUI"
                   "&rikey=%s&rikeyid=%d&localAudioPlayMode=0"
-                  "&surroundAudioInfo=%d&remoteControllersBitmap=0&gcmap=0&gcpersist=0&hdrMode=%d%s",
+                  "&surroundAudioInfo=%d&remoteControllersBitmap=0&gcmap=0&gcpersist=0&hdrMode=%d%s%s",
                   verb, launchAppId, width, height, fps,
                   riKeyHex.c_str(), riKeyId,
                   SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(sc.audioConfiguration),
-                  g_hdrMode,
+                  g_hdrMode, hdrCaps,
                   LiGetLaunchUrlQueryParameters());
 
         SLog("%s 请求：%.240s…", verb, query);

@@ -832,7 +832,8 @@ public sealed partial class StreamWindow : Window
 
         var current = Array.FindIndex(StreamSettings.Resolutions, r => r.Width == _settings.Width && r.Height == _settings.Height);
         ControlResolution.SelectedIndex = current >= 0 ? current : 2;
-        ControlBitrate.Value = Math.Clamp(_settings.BitrateKbps / 1000.0, 5, 100);
+        // 上限和设置页一致（1000 Mbps）：以前是 100，HUD 一应用参数就会把码率截成 100 写回设置
+        ControlBitrate.Value = Math.Clamp(_settings.BitrateKbps / 1000.0, 5, 1000);
         ControlBitrateText.Text = $"{ControlBitrate.Value:F0} Mbps";
         UpdateFullScreenButton();
         ControlStatusText.Text = string.Empty;
@@ -875,7 +876,7 @@ public sealed partial class StreamWindow : Window
         var curH = _video?.StreamHeight ?? 0;
         var resolutionChanged = _video is null || wantWidth != curW || wantHeight != curH;
         ChildDiag($"resolution: apply want={wantWidth}x{wantHeight} actual={curW}x{curH} changed={resolutionChanged}");
-        var bitrateChanged = true;
+        var bitrateChanged = wantBitrate != _settings.BitrateKbps;
         var fullScreenChanged = wantFullScreen != _settings.FullScreen;
 
         if (fullScreenChanged)

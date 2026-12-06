@@ -142,6 +142,12 @@ void ApplyBackdrop(HWND hwnd)
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
 
+    // 关掉这个窗口的 DWM 过渡动画（最大化/最小化/还原的缩放动画）。
+    // HDR 下 DWM 动画期间合成器会闪一帧白屏（同步链还没重建完），
+    // 关掉动画后直接切到目标尺寸，不再有白帧。只影响本窗口，不改系统设置。
+    BOOL forceDisabled = TRUE;
+    DwmSetWindowAttribute(hwnd, 26 /* DWMWA_TRANSITIONS_FORCEDISABLED */, &forceDisabled, sizeof(forceDisabled));
+
     int backdrop = 2;   // Mica
     DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &backdrop, sizeof(backdrop));
 
@@ -1410,6 +1416,8 @@ extern "C" __declspec(dllexport) int SUI_Create(const wchar_t* title, int w, int
         wc.lpfnWndProc = WndProc;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        // 黑底：起流/进出全屏时重排露出窗口底色，白底会闪一下（对齐 moonlight-qt）
+        wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
         wc.lpszClassName = L"MoonlightStreamWindow";
         RegisterClassExW(&wc);
         registered = true;

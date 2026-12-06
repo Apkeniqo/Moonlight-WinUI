@@ -82,7 +82,7 @@
                     <StackPanel Spacing="10">
                         <TextBlock Text="传输控制" FontSize="14" FontWeight="SemiBold" />
                         <ComboBox x:Name="ControlResolution" Header="分辨率" HorizontalAlignment="Stretch" />
-                        <Slider x:Name="ControlBitrate" Header="码率（Mbps）" Minimum="5" Maximum="100"
+                        <Slider x:Name="ControlBitrate" Header="码率（Mbps）" Minimum="5" Maximum="1000"
                                 StepFrequency="1" ValueChanged="ControlBitrate_ValueChanged" />
                         <TextBlock x:Name="ControlBitrateText" FontSize="12" Opacity="0.7" />
                         <Button x:Name="ControlFullScreenButton" Content="全屏" Click="ControlFullScreenButton_Click" />
