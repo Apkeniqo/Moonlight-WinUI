@@ -457,6 +457,29 @@ struct HostWindowState
 
 HostWindowState g_host;
 
+// ---- HDR 固定交换链尺寸 ----
+// HDR 下白闪的直接触发点是 ResizeBuffers：新 back buffer 内容未定义、色彩空间要重设，
+// 这中间 DWM 若取到 surface 就会输出一帧过曝白/空帧。切换全屏·最大化·还原·开始/退出串流
+// 每条路径都会走到它，于是每次都闪一下。
+// 做法：HDR 会话把交换链尺寸钉在「全屏视频区域的尺寸」，窗口怎么变都只让 DWM 缩放同一张
+// 交换链，切换路径上不再有 ResizeBuffers。代价是窗口模式下由 DWM 缩放（清晰度略降），
+// 全屏时仍是 1:1。SDR 会话不走这套，保持原来的动态 resize。
+static int g_fixedSwapW = 0;
+static int g_fixedSwapH = 0;
+
+static void TargetSwapSize(int* outW, int* outH)
+{
+    if (g.hdrOutput && g_fixedSwapW >= 2 && g_fixedSwapH >= 2)
+    {
+        *outW = g_fixedSwapW;
+        *outH = g_fixedSwapH;
+        return;
+    }
+
+    *outW = g_host.w;
+    *outH = g_host.h;
+}
+
 // 实现在文件后半段
 bool CreateHostSwapChain();
 bool CreateRenderTarget();
@@ -1302,6 +1325,18 @@ __declspec(dllexport) int ML_Init(void* device, void* context, void* swapChain, 
     g.w = w;
     g.h = h;
 
+    // 交换链可能被 HDR 固定尺寸接管，此时 g.w/g.h 必须是交换链的实际尺寸，
+    // 否则 viewport 按窗口尺寸算 → 画面只画一部分（黑边/错位）。
+    if (g.swap)
+    {
+        DXGI_SWAP_CHAIN_DESC1 swapDesc = {};
+        if (SUCCEEDED(g.swap->GetDesc1(&swapDesc)) && swapDesc.Width >= 2 && swapDesc.Height >= 2)
+        {
+            g.w = (int)swapDesc.Width;
+            g.h = (int)swapDesc.Height;
+        }
+    }
+
     // 解码在 MLC 视频回调线程做、上屏在 UI 线程做，两条线程都会碰 D3D11 上下文。
     // 打开多线程保护，让驱动自己加锁（否则会随机崩/花屏/设备丢失）。
     {
@@ -1984,6 +2019,23 @@ __declspec(dllexport) void ML_Resize(int w, int h)
         return;
     }
 
+    // HDR 固定尺寸：窗口尺寸变化（全屏/最大化/还原/拖动）只影响 DWM 缩放，
+    // 绝不进 ResizeBuffers —— 那条路径正是白闪的来源。
+    if (g.hdrOutput && g_fixedSwapW >= 2 && g_fixedSwapH >= 2)
+    {
+        static int lastWinW = -1;
+        static int lastWinH = -1;
+        if (w != lastWinW || h != lastWinH)
+        {
+            lastWinW = w;
+            lastWinH = h;
+            Log("HDR 固定交换链 %dx%d：窗口视频区 %dx%d（不重建交换链）",
+                g_fixedSwapW, g_fixedSwapH, w, h);
+        }
+        w = g_fixedSwapW;
+        h = g_fixedSwapH;
+    }
+
     if (w == g.w && h == g.h)
     {
         g_pendingResizeW = g_pendingResizeH = 0;
@@ -1995,6 +2047,48 @@ __declspec(dllexport) void ML_Resize(int w, int h)
         g_pendingResizeW = w;
         g_pendingResizeH = h;
         g_pendingResizeSince = GetTickCount64();
+    }
+}
+
+// streamwin 在流比例/显示器已知后下发「全屏视频区域尺寸」。
+// HDR 会话拿它当固定交换链尺寸；SDR 会话忽略（保持动态 resize）。
+extern "C" __declspec(dllexport) void ML_SetFixedSwapSize(int w, int h)
+{
+    if (w < 2 || h < 2)
+    {
+        if (g_fixedSwapW != 0 || g_fixedSwapH != 0)
+        {
+            Log("HDR 固定交换链尺寸：清除（%dx%d → 动态 resize）", g_fixedSwapW, g_fixedSwapH);
+        }
+        g_fixedSwapW = 0;
+        g_fixedSwapH = 0;
+        return;
+    }
+
+    if (w == g_fixedSwapW && h == g_fixedSwapH)
+    {
+        return;
+    }
+
+    const bool changed = (g_fixedSwapW != 0);
+    g_fixedSwapW = w;
+    g_fixedSwapH = h;
+    Log("HDR 固定交换链尺寸：%dx%d（hdr=%d%s）", w, h, g.hdrOutput ? 1 : 0,
+        changed ? "，尺寸变化" : "");
+
+    if (!g.swap || !g.hdrOutput)
+    {
+        return;
+    }
+
+    // 只在尺寸不一致时登记一次，真正的 ResizeBuffers 交给 ML_Frame 的防抖路径。
+    // 这里绝不能在 SUI_Create 的调用栈里同步 ResizeBuffers/Present：那是窗口刚建、
+    // D3D 设备刚初始化的时刻，同步 GPU 调用会把 UI 线程卡住（表现为"点恢复串流就卡死"）。
+    if (w != g.w || h != g.h)
+    {
+        g_pendingResizeW = w;
+        g_pendingResizeH = h;
+        g_pendingResizeSince = GetTickCount64() - 1000;   // 跳过 150ms 防抖，下一帧执行
     }
 }
 
@@ -2230,8 +2324,10 @@ void LockedMouseSendAndCenter()
             const int dy = cli.y - g_lastMouse.y;
             if (dx != 0 || dy != 0)
             {
-                const int vw = g.w > 0 ? g.w : g_host.w;
-                const int vh = g.h > 0 ? g.h : g_host.h;
+                // 必须用窗口客户区尺寸做基准，不能用交换链尺寸 g.w/g.h：
+                // HDR 固定交换链时 g.w 是“全屏尺寸”，拿它换算会把位移放大（视角跑快）。
+                const int vw = cw;
+                const int vh = ch;
                 const int hx = (int)llround(dx * (double)vw / cw * g_mouseSensitivity);
                 const int hy = (int)llround(dy * (double)vh / ch * g_mouseSensitivity);
                 if (hx != 0 || hy != 0)
@@ -2651,6 +2747,16 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_MOUSEMOVE:
+    {
+        // 归一化/坐标基准必须取「视频子窗口当前的客户区」：
+        // 纯 Win32 串流窗口路径下视频区是 streamwin 的 ResizeVideo 直接 SetWindowPos 摆的，
+        // 不经过 ML_MoveChild，所以 g_host.w/h 会停在建窗时的尺寸；
+        // 全屏后视频区变成整屏，用旧尺寸归一化会让鼠标整体错位（旧的 g.w 恰好跟着交换链走，所以以前没暴露）。
+        RECT mouseClient = {};
+        GetClientRect(hwnd, &mouseClient);
+        const int mouseW = mouseClient.right > 0 ? mouseClient.right : 1;
+        const int mouseH = mouseClient.bottom > 0 ? mouseClient.bottom : 1;
+
         if (g_pointerLocked)
         {
             // 锁定期间的位移统一由 LockedMouseSendAndCenter（16ms 定时器）读取发送。
@@ -2666,8 +2772,8 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
             int nx = g_gearPos.x + dx;
             int ny = g_gearPos.y + dy;
-            nx = max(0, min(nx, g_host.w - 44));
-            ny = max(0, min(ny, g_host.h - 44));
+            nx = max(0, min(nx, mouseW - 44));
+            ny = max(0, min(ny, mouseH - 44));
             HudSetGear(nx, ny, 1);
             return 0;
         }
@@ -2680,14 +2786,15 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             TrackMouseEvent(&tme);
         }
 
-        if (GearNear(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), g_host.w, g_host.h))
+        if (GearNear(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), mouseW, mouseH))
         {
             g_gearLastHover = GetTickCount64();
             GearShow(true);
         }
 
-        MS_SendMousePosition(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), g.w > 0 ? g.w : g_host.w, g.h > 0 ? g.h : g_host.h);
+        MS_SendMousePosition(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), mouseW, mouseH);
         return 0;
+    }
     case WM_LBUTTONDOWN:
         if (HudHitGear(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)))
         {
@@ -2803,28 +2910,35 @@ void ApplyHostHdrColorSpace()
 
     const HRESULT hrcs = sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
 
-    // SetHDRMetaData 在 IDXGISwapChain4 上（3 只有色彩空间）
-    DXGI_HDR_METADATA_HDR10 meta = {};
-    meta.RedPrimary[0] = 70800; meta.RedPrimary[1] = 29200;
-    meta.GreenPrimary[0] = 17000; meta.GreenPrimary[1] = 79700;
-    meta.BluePrimary[0] = 13100; meta.BluePrimary[1] = 4600;
-    meta.WhitePoint[0] = 31270; meta.WhitePoint[1] = 32900;
-    meta.MaxMasteringLuminance = 10000000u;   // 1000 nits（单位 0.0001 nit）
-    meta.MinMasteringLuminance = 50u;         // 0.005 nits
-    meta.MaxContentLightLevel = 1000;
-    meta.MaxFrameAverageLightLevel = 400;
-
-    HRESULT hrmd = E_NOINTERFACE;
-    IDXGISwapChain4* sc4 = nullptr;
-    if (SUCCEEDED(g_host.swap->QueryInterface(__uuidof(IDXGISwapChain4), (void**)&sc4)) && sc4)
+    // HDR10 静态元数据只对「PQ 编码的内容」有意义。这条交换链还承载 HLG（主机 dynamicRange=2）
+    // 和 10-bit SDR 内容，这两种内容里没有 MaxCLL/MaxFALL 这种 PQ 元数据；硬塞 1000 nits 的
+    // 静态元数据后，显示器在「独立翻转直通」时按 1000 nits 母版 tone map，而 DWM 合成时按
+    // 实测的 408 nits 校准，两条路径亮度不一致 —— 切换/偶发提升的那一帧就会整屏过白。
+    // 对齐 moonlight-qt：它只用 SetColorSpace1，从不调 SetHDRMetaData。
+    HRESULT hrmd = S_FALSE;
+    if (g.hdrFormat == 1)
     {
-        hrmd = sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(meta), &meta);
-        sc4->Release();
+        IDXGISwapChain4* sc4 = nullptr;
+        if (SUCCEEDED(g_host.swap->QueryInterface(__uuidof(IDXGISwapChain4), (void**)&sc4)) && sc4)
+        {
+            DXGI_HDR_METADATA_HDR10 meta = {};
+            meta.RedPrimary[0] = 70800; meta.RedPrimary[1] = 29200;
+            meta.GreenPrimary[0] = 17000; meta.GreenPrimary[1] = 79700;
+            meta.BluePrimary[0] = 13100; meta.BluePrimary[1] = 4600;
+            meta.WhitePoint[0] = 31270; meta.WhitePoint[1] = 32900;
+            meta.MaxMasteringLuminance = 10000000u;   // 1000 nits（单位 0.0001 nit）
+            meta.MinMasteringLuminance = 50u;         // 0.005 nits
+            meta.MaxContentLightLevel = 1000;
+            meta.MaxFrameAverageLightLevel = 400;
+
+            hrmd = sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(meta), &meta);
+            sc4->Release();
+        }
     }
 
     sc3->Release();
-    Log("HDR 交换链：10-bit + BT.2020/PQ（colorspace hr=0x%08X, metadata hr=0x%08X）",
-        (unsigned)hrcs, (unsigned)hrmd);
+    Log("HDR 交换链：10-bit + BT.2020/PQ（colorspace hr=0x%08X, metadata hr=0x%08X 内容格式=%d）",
+        (unsigned)hrcs, (unsigned)hrmd, g.hdrFormat);
 }
 
 bool CreateHostSwapChain()
@@ -2842,8 +2956,12 @@ bool CreateHostSwapChain()
     if (adapter && SUCCEEDED(adapter->GetParent(__uuidof(IDXGIFactory2), (void**)&factory)))
     {
         DXGI_SWAP_CHAIN_DESC1 desc = {};
-        desc.Width = (UINT)g_host.w;
-        desc.Height = (UINT)g_host.h;
+        // HDR 会话用固定尺寸（见 TargetSwapSize 的注释）：窗口尺寸变化不再重建交换链
+        int swapW = 0;
+        int swapH = 0;
+        TargetSwapSize(&swapW, &swapH);
+        desc.Width = (UINT)swapW;
+        desc.Height = (UINT)swapH;
         // HDR 输出必须是 10-bit 交换链（DXGI 不会把 8-bit 交换链当 HDR）
         desc.Format = g.hdrOutput ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.SampleDesc.Count = 1;
@@ -2860,6 +2978,14 @@ bool CreateHostSwapChain()
 
         ok = SUCCEEDED(factory->CreateSwapChainForHwnd(
             g_host.dev, g_host.child, &desc, nullptr, nullptr, &g_host.swap));
+
+        // 别让 DXGI 自己动窗口模式：Alt+Enter / DXGI 的自动全屏会绕过我们的状态机，
+        // 把 DWM 合成与 HDR 管线整个掀翻（对齐 moonlight-qt 的 MakeWindowAssociation 做法）。
+        if (ok)
+        {
+            factory->MakeWindowAssociation(g_host.child, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+        }
+
         factory->Release();
 
         // 设成 HDR10 色彩空间（BT.2020 + SMPTE ST 2084 / PQ）

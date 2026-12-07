@@ -53,6 +53,14 @@ public partial class App : Application
         try
         {
             _window = new MainWindow();
+
+            // Activate 之前把窗口矩形压成目标值：只调 AppWindow 的话，第一次 ShowWindow
+            // 仍可能用 WinUI 缓存的默认矩形，表现为"先闪一个比主窗口大的黑窗"。
+            if (_window is MainWindow main)
+            {
+                main.PrepareBeforeShow();
+            }
+
             _window.Activate();
             StartActivateListener();
         }
@@ -176,11 +184,27 @@ public partial class App : Application
 
     private static void Log(string tag, Exception ex)
     {
+        // 写 %LOCALAPPDATA%\MoonlightForPC（安装版在 Program Files，普通权限写不进去，
+        // 以前写 AppContext.BaseDirectory 等于把崩溃记录静默丢掉了）。
+        var line = $"[{DateTime.Now:HH:mm:ss}] {tag}: {ex}\r\n\r\n";
+
         try
         {
-            File.AppendAllText(
-                Path.Combine(AppContext.BaseDirectory, "startup-error.txt"),
-                $"[{DateTime.Now:HH:mm:ss}] {tag}: {ex}\n\n");
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "MoonlightForPC");
+            Directory.CreateDirectory(dir);
+            File.AppendAllText(Path.Combine(dir, "startup-error.txt"), line);
+            return;
+        }
+        catch
+        {
+            // 落盘失败再退回程序目录
+        }
+
+        try
+        {
+            File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "startup-error.txt"), line);
         }
         catch
         {

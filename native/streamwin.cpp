@@ -18,6 +18,7 @@
 extern "C" {
 int  ML_HostChildWin32(void* parent, int w, int h);
 void ML_Resize(int w, int h);
+void ML_SetFixedSwapSize(int w, int h);
 void ML_SetGearEnabled(int enabled);
 void PNL_RequestOpen(void);
 void HudMoveNow(void);
@@ -484,6 +485,57 @@ void CenterFollowWindow()
 
 // ---------------- 视频布局 ----------------
 
+// ---- HDR 固定交换链尺寸 ----
+// 全屏（铺满显示器）时视频区域会有多大：按流比例 fit 显示器。
+// mlrender 在 HDR 会话用它当交换链固定尺寸，全屏/最大化/还原切换时不再 ResizeBuffers
+// （resize 后新 surface 未绘制、色彩空间要重设，是 HDR 白闪的直接触发点）。
+static int g_fixedVideoW = 0;
+static int g_fixedVideoH = 0;
+
+void UpdateFixedVideoSize()
+{
+    if (!g_win || g_aspectW <= 0 || g_aspectH <= 0)
+    {
+        return;
+    }
+
+    MONITORINFO mi = { sizeof(mi) };
+    if (!GetMonitorInfoW(MonitorFromWindow(g_win, MONITOR_DEFAULTTOPRIMARY), &mi))
+    {
+        return;
+    }
+
+    const int sw = mi.rcMonitor.right - mi.rcMonitor.left;
+    const int sh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    if (sw < 64 || sh < 64)
+    {
+        return;
+    }
+
+    int w = sw;
+    int h = (int)((double)sw * g_aspectH / g_aspectW);
+    if (h > sh)
+    {
+        h = sh;
+        w = (int)((double)sh * g_aspectW / g_aspectH);
+    }
+
+    w = (int)max(2, w);
+    h = (int)max(2, h);
+
+    if (w == g_fixedVideoW && h == g_fixedVideoH)
+    {
+        return;
+    }
+
+    g_fixedVideoW = w;
+    g_fixedVideoH = h;
+    ML_SetFixedSwapSize(w, h);
+
+    Diag("固定交换链尺寸下发：%dx%d（显示器 %dx%d，流比例 %d:%d）",
+         w, h, sw, sh, g_aspectW, g_aspectH);
+}
+
 void ResizeVideo()
 {
     if (!g_win)
@@ -519,6 +571,7 @@ void ResizeVideo()
         SetWindowPos(child, nullptr, vx, vy, vw, vh, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
+    UpdateFixedVideoSize();
     ML_Resize(vw, vh);
 }
 
@@ -608,6 +661,125 @@ void ToggleFullscreen(HWND hwnd)
 }
 
 // ---------------- 窗口过程 ----------------
+
+// ---------------- 强制 DWM 合成（HDR 白闪的实验性规避） ----------------
+// HDR 下偶发的「整屏过白一帧」怀疑来自 DWM 的独立翻转 / MPO：
+// 全屏或最大化时 DWM 可以把我们的交换链提升成扫描输出平面，提升/降级的过渡帧
+// 与纯合成路径的色彩/亮度处理不一致。这里放一个 1x1、alpha=1/255、鼠标穿透的
+// 置顶窗口：DWM 每帧都必须合成它，于是串流窗口不再被提升为独立平面
+// （社区做法 ForceComposedFlip：alpha 不能是 0，全透明会被 DWM 优化掉）。
+// 默认开启（HDR 会话时由 C# 通过 SUI_SetComposedLock 打开）。想关掉：
+// 在 %LOCALAPPDATA%\MoonlightForPC\ 放一个 no-force-composed 文件，
+// 或设环境变量 MOONLIGHT_FORCE_COMPOSED=0。
+static HWND g_composedLock = nullptr;
+static bool g_composedLockWanted = false;
+static const UINT_PTR kComposedTimerId = 11;
+
+static bool ComposedLockSuppressed()
+{
+    wchar_t env[8] = {};
+    if (GetEnvironmentVariableW(L"MOONLIGHT_FORCE_COMPOSED", env, 8) > 0 && env[0] == L'0')
+    {
+        return true;
+    }
+
+    wchar_t localAppData[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH) > 0)
+    {
+        std::wstring mark = std::wstring(localAppData) + L"\\MoonlightForPC\\no-force-composed";
+        if (GetFileAttributesW(mark.c_str()) != INVALID_FILE_ATTRIBUTES)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static void AssertComposedLock()
+{
+    if (!g_composedLock)
+    {
+        return;
+    }
+
+    SetWindowPos(g_composedLock, HWND_TOPMOST, 0, 0, 1, 1,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+static void EnsureComposedLock()
+{
+    if (g_composedLock || !g_composedLockWanted || ComposedLockSuppressed())
+    {
+        return;
+    }
+
+    static bool registered = false;
+    if (!registered)
+    {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"MoonlightComposedLock";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+
+    g_composedLock = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+        L"MoonlightComposedLock", L"", WS_POPUP,
+        0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g_composedLock)
+    {
+        Diag("composed lock 创建失败 err=%lu", GetLastError());
+        return;
+    }
+
+    // alpha 必须是 1/255：0（全透明）会被 DWM 优化掉，等于没放
+    SetLayeredWindowAttributes(g_composedLock, 0, 1, LWA_ALPHA);
+    ShowWindow(g_composedLock, SW_SHOWNOACTIVATE);
+    AssertComposedLock();
+
+    Diag("composed lock 已启用（强制 DWM 合成，1x1 topmost alpha=1）");
+}
+
+static void DestroyComposedLock()
+{
+    if (g_composedLock)
+    {
+        DestroyWindow(g_composedLock);
+        g_composedLock = nullptr;
+    }
+}
+
+// C# 在打开/关闭 HDR 输出时同步调用：只有 HDR 会话才需要强制合成
+// （SDR 下独立翻转的两条路径转换一致，不会闪，没必要加延迟）。
+extern "C" __declspec(dllexport) void SUI_SetComposedLock(int enabled)
+{
+    g_composedLockWanted = (enabled != 0);
+    Diag("SUI_SetComposedLock: %d（抑制=%d）", enabled, ComposedLockSuppressed() ? 1 : 0);
+
+    if (!g_composedLockWanted)
+    {
+        DestroyComposedLock();
+        return;
+    }
+
+    // 串流窗口还没建（SetHdrOutput 常在建窗之前调）：只记下意愿，
+    // 等 SUI_Create 里 EnsureComposedLock 再真正创建，别在主窗口阶段挂顶层置顶窗口。
+    if (!g_win)
+    {
+        return;
+    }
+
+    EnsureComposedLock();
+    if (g_composedLock && g_win)
+    {
+        SetTimer(g_win, kComposedTimerId, 500, nullptr);
+        AssertComposedLock();
+    }
+}
 
 // ---------------- 重连/状态遮罩（原生 layered 窗口，盖在视频之上） ----------------
 static HWND g_statusWin = nullptr;
@@ -1216,6 +1388,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_TIMER:
+        if (wp == kComposedTimerId)
+        {
+            // 每 500ms 重新断言 topmost：别的置顶窗口/全屏应用会把它压下去，压下去就失效了
+            AssertComposedLock();
+            return 0;
+        }
+
         if (wp == kMenuTimerId && g_menu)
         {
             // 曲线吸附：ease-out cubic —— 起步快、收尾慢，位置由时间连续算出，不会顿
@@ -1284,6 +1463,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
 
     case WM_ACTIVATE:
+        // composed lock（实验性）：串流窗口在前台时才需要置顶，切走就藏起来，
+        // 免得这个 1x1 置顶窗口干扰别的全屏应用。
+        if (g_composedLock)
+        {
+            if (LOWORD(wp) != WA_INACTIVE)
+            {
+                ShowWindow(g_composedLock, SW_SHOWNOACTIVATE);
+                AssertComposedLock();
+            }
+            else
+            {
+                ShowWindow(g_composedLock, SW_HIDE);
+            }
+        }
         // 性能栏始终置顶：焦点切走后也要保持可见（用户要求），不再随激活状态降级
         // (性能卡片已移除)
         PositionMenuButton();
@@ -1325,6 +1518,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_DESTROY:
         Diag("WM_DESTROY: reset status overlay (hwnd=%p)", (void*)g_statusWin);
+        DestroyComposedLock();
         g_statusWin = nullptr;   // 子窗口随父窗口销毁，句柄作废
         g_statusText.clear();
         g_spinTick = 0;
@@ -1456,6 +1650,13 @@ extern "C" __declspec(dllexport) int SUI_Create(const wchar_t* title, int w, int
     ML_SetGearEnabled(0);   // 原生窗口模式不再使用 HUD 圆形齿轮
     ApplyBackdrop(g_win);
     ShowWindow(g_win, SW_SHOW);
+
+    // 实验性：强制 DWM 合成（见 EnsureComposedLock 的注释），默认靠标记文件开启
+    EnsureComposedLock();
+    if (g_composedLock)
+    {
+        SetTimer(g_win, kComposedTimerId, 500, nullptr);
+    }
 
     RECT client = {};
     GetClientRect(g_win, &client);

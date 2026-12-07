@@ -72,6 +72,10 @@ public sealed class VideoSurface : IDisposable
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern void SUI_SetBackdrop(int kind);
 
+    // HDR 白闪规避：强制 DWM 合成（1x1 置顶穿透窗口），只在 HDR 会话开
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void SUI_SetComposedLock(int enabled);
+
     // 串流窗口移动/缩放时的同步回调（控制面板实时跟随用）
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void NativeMoveDelegate();
@@ -88,7 +92,15 @@ public sealed class VideoSurface : IDisposable
     public int CreateStreamWindow(string title, int width, int height) => SUI_Create(title, width, height);
 
     /// <summary>HDR 输出开关：必须在 <see cref="CreateStreamWindow"/> 之前调用（决定交换链格式/色彩空间）。</summary>
-    public void SetHdrOutput(bool enabled) => ML_SetHdrOutput(enabled ? 1 : 0);
+    public void SetHdrOutput(bool enabled)
+    {
+        ML_SetHdrOutput(enabled ? 1 : 0);
+
+        // HDR 下 DWM 的「独立翻转/MPO ↔ 合成」两条路径色彩处理不一致，切换或偶发提升时会闪一帧白。
+        // 用一个 1x1 置顶穿透窗口让 DWM 每帧都合成，强制走同一条路径（代价约 +1 帧延迟）。
+        // 想关掉：%LOCALAPPDATA%\MoonlightForPC\no-force-composed 或 MOONLIGHT_FORCE_COMPOSED=0。
+        SUI_SetComposedLock(enabled ? 1 : 0);
+    }
 
     /// <summary>取一条 native 侧的待提示消息（GPU 解码回退等），没有则返回 null。</summary>
     public string? PollNotice()

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Microsoft.UI;
 using Microsoft.UI.Composition;
@@ -32,6 +33,8 @@ public sealed partial class MainWindow : Window
     private StreamWindow? _streamWindow;
     private bool _closeConfirmed;
     private long _splashShownMs;
+    private RectInt32 _openTargetRect;
+    private bool _openAnimating;
     private (string Host, bool Demo, int AppId, string? AppTitle)? _pendingOpen;
     private string? _currentHost;
     private int _currentHostPort = 47984;
@@ -123,26 +126,34 @@ public sealed partial class MainWindow : Window
         // 串流中关闭主窗口 = 退出串流，先确认一下
         AppWindow.Closing += MainWindow_Closing;
 
-        InitSettingsSmoothScroll();
-
-        // AppWindow.Resize 收的是物理像素；按工作区留边，别超过屏幕
-        RootGrid.Loaded += (_, _) =>
-        {
-            var area = Microsoft.UI.Windowing.DisplayArea.GetFromWindowId(
-                AppWindow.Id, Microsoft.UI.Windowing.DisplayAreaFallback.Primary);
-            var work = area.WorkArea;
-            var w = Math.Min(1500, work.Width - 80);
-            var h = Math.Min(900, work.Height - 80);
-            AppWindow.Resize(new SizeInt32(w, h));
-        };
+        // AppWindow.Resize 收的是物理像素；尺寸/位置必须在第一次显示前就定好。
+        // 之前放在 RootGrid.Loaded 里：窗口先以 WinUI 默认尺寸出现，几百毫秒后再 Resize，
+        // 看起来就是"打开时跳一下/卡一下"。这里直接 MoveAndResize，并记下目标矩形做展开动画。
+        InitOpenGeometry();
 
         _hosts = HostStore.Load();
-        BuildDeviceCards();
-        InitSettingsControls();
         LogDiag($"设置加载：res={_settings.Width}x{_settings.Height} fps={_settings.Fps} bitrate={_settings.BitrateKbps} codec={_settings.Codec} file={StreamSettings.FilePath}");
 
-        // NumberBox 只在 Enter/失焦提交，补一个文本变化即落盘的兜底
-        BitrateBox.RegisterPropertyChangedCallback(NumberBox.TextProperty, BitrateBox_TextPropertyChanged);
+        // 卡片和设置控件放到首帧之后再做：窗口一出现就能画 splash，
+        // 主界面在遮罩后面准备，避免"黑窗几百毫秒"。
+        RootGrid.Loaded += (_, _) =>
+        {
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                try
+                {
+                    BuildDeviceCards();
+                    InitSettingsControls();
+                    InitSettingsSmoothScroll();
+                    // NumberBox 只在 Enter/失焦提交，补一个文本变化即落盘的兜底
+                    BitrateBox.RegisterPropertyChangedCallback(NumberBox.TextProperty, BitrateBox_TextPropertyChanged);
+                }
+                catch (Exception ex)
+                {
+                    LogDiag($"首帧后初始化失败：{ex.Message}");
+                }
+            });
+        };
 
         // 无头配对：ML_PAIR=<host> 启动即配对，结束后自动退出（方便脚本/批处理）
         var pairHost = Environment.GetEnvironmentVariable("ML_PAIR");
@@ -200,6 +211,162 @@ public sealed partial class MainWindow : Window
 
             Application.Current.Exit();
         };
+    }
+
+    // ---------------- 窗口打开几何 / 动画 ----------------
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WinRect
+    {
+        public int Left, Top, Right, Bottom;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr hWnd, out WinRect rect);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter,
+                                            int x, int y, int cx, int cy, uint flags);
+
+    private const uint SwpNoZOrder = 0x0004;
+    private const uint SwpNoActivate = 0x0010;
+    private const uint SwpNoOwnerZOrder = 0x0200;
+
+    private RectInt32 _openStartRect;
+
+    /// <summary>窗口第一次显示前就定好目标尺寸和位置（居中，按工作区留边）。</summary>
+    private void InitOpenGeometry()
+    {
+        try
+        {
+            var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary);
+            var work = area.WorkArea;
+            var w = Math.Min(1500, Math.Max(640, work.Width - 80));
+            var h = Math.Min(900, Math.Max(480, work.Height - 80));
+            _openTargetRect = new RectInt32(
+                work.X + (work.Width - w) / 2,
+                work.Y + (work.Height - h) / 2,
+                w,
+                h);
+            _openStartRect = ScaleRect(_openTargetRect, 0.94);
+
+            // 先以 94% 尺寸出现，Loaded 后再展开到 100%（类似 Microsoft Store 的窗口展开）
+            ApplyRectNow(_openStartRect);
+            RootGrid.Loaded += (_, _) => StartOpenAnimation();
+            LogDiag($"open geometry: target={w}x{h}@{_openTargetRect.X},{_openTargetRect.Y} work={work.Width}x{work.Height}");
+        }
+        catch (Exception ex)
+        {
+            LogDiag($"InitOpenGeometry failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 在 Activate 之前再压一次几何。只调 AppWindow.MoveAndResize 时，窗口第一次
+    /// ShowWindow 仍会用 WinUI 缓存的默认矩形（实测会出现一个比主窗口大的黑窗闪一下），
+    /// 所以这里同时用 SetWindowPos 直接改 HWND。
+    /// </summary>
+    public void PrepareBeforeShow()
+    {
+        if (_openStartRect.Width > 0 && _openStartRect.Height > 0)
+        {
+            ApplyRectNow(_openStartRect);
+        }
+    }
+
+    private void ApplyRectNow(RectInt32 r)
+    {
+        try
+        {
+            AppWindow.MoveAndResize(r);
+        }
+        catch (Exception ex)
+        {
+            LogDiag($"AppWindow.MoveAndResize failed: {ex.Message}");
+        }
+
+        try
+        {
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            if (hwnd != IntPtr.Zero)
+            {
+                SetWindowPos(hwnd, IntPtr.Zero, r.X, r.Y, r.Width, r.Height,
+                             SwpNoZOrder | SwpNoActivate | SwpNoOwnerZOrder);
+            }
+        }
+        catch (Exception ex)
+        {
+            LogDiag($"SetWindowPos failed: {ex.Message}");
+        }
+    }
+
+    private void LogActualRect(string tag)
+    {
+        try
+        {
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out var r))
+            {
+                LogDiag($"{tag}: hwnd rect={r.Right - r.Left}x{r.Bottom - r.Top}@{r.Left},{r.Top}");
+            }
+        }
+        catch { }
+    }
+
+    private static RectInt32 ScaleRect(RectInt32 r, double scale)
+    {
+        var w = Math.Max(240, (int)Math.Round(r.Width * scale));
+        var h = Math.Max(180, (int)Math.Round(r.Height * scale));
+        return new RectInt32(r.X + (r.Width - w) / 2, r.Y + (r.Height - h) / 2, w, h);
+    }
+
+    private static int LerpInt(int a, int b, double t) => (int)Math.Round(a + (b - a) * t);
+
+    /// <summary>94% → 100% 展开（200ms，ease-out cubic），窗口内容跟着一起长出来。</summary>
+    private void StartOpenAnimation()
+    {
+        if (_openAnimating)
+        {
+            return;
+        }
+        _openAnimating = true;
+        LogActualRect("open animation start");
+
+        var start = _openStartRect;
+        var target = _openTargetRect;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        const double durationMs = 200;
+
+        var timer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromMilliseconds(15);
+        timer.Tick += (_, _) =>
+        {
+            try
+            {
+                double t = Math.Min(1.0, watch.Elapsed.TotalMilliseconds / durationMs);
+                double e = 1.0 - Math.Pow(1.0 - t, 3);
+                var rect = new RectInt32(
+                    LerpInt(start.X, target.X, e),
+                    LerpInt(start.Y, target.Y, e),
+                    LerpInt(start.Width, target.Width, e),
+                    LerpInt(start.Height, target.Height, e));
+                ApplyRectNow(rect);
+
+                if (t >= 1.0)
+                {
+                    timer.Stop();
+                    ApplyRectNow(target);
+                    LogDiag("open animation done");
+                }
+            }
+            catch (Exception ex)
+            {
+                timer.Stop();
+                try { ApplyRectNow(target); } catch { }
+                LogDiag($"open animation failed: {ex.Message}");
+            }
+        };
+        timer.Start();
     }
 
     // ---------------- 设备卡片 ----------------
@@ -907,28 +1074,44 @@ public sealed partial class MainWindow : Window
 
     private void OpenStreamWindow(string host, bool demo, int appId = 1, string? appTitle = null)
     {
-        if (_streamWindow is { } existing)
+        try
         {
-            // 已经在放同一个流：直接把窗口提到前面
-            if (existing.IsDemo == demo &&
-                string.Equals(existing.Host, host, StringComparison.OrdinalIgnoreCase) &&
-                (demo || existing.AppId == appId))
+            LogDiag($"OpenStreamWindow: host={host} demo={demo} appId={appId} title={appTitle} existing={_streamWindow?.Host ?? "null"}");
+
+            if (_streamWindow is { } existing)
             {
-                existing.Activate();
+                // 已经在放同一个流：直接把窗口提到前面
+                if (existing.IsDemo == demo &&
+                    string.Equals(existing.Host, host, StringComparison.OrdinalIgnoreCase) &&
+                    (demo || existing.AppId == appId))
+                {
+                    existing.Activate();
+                    return;
+                }
+
+                // 换流：先关旧窗口（它会 MS_Stop + ML_Close），关完再开新的
+                _pendingOpen = (host, demo, appId, appTitle);
+                existing.Closed += OnStreamWindowClosedThenReopen;
+                existing.Close();
                 return;
             }
 
-            // 换流：先关旧窗口（它会 MS_Stop + ML_Close），关完再开新的
-            _pendingOpen = (host, demo, appId, appTitle);
-            existing.Closed += OnStreamWindowClosedThenReopen;
-            existing.Close();
-            return;
+            var window = new StreamWindow(host, demo, MakeStreamSettings(), appId, appTitle);
+            window.Closed += OnStreamWindowClosed;
+            _streamWindow = window;
+            window.Activate();
+            LogDiag($"OpenStreamWindow: 新串流窗口已激活 host={host} appId={appId}");
         }
-
-        var window = new StreamWindow(host, demo, MakeStreamSettings(), appId, appTitle);
-        window.Closed += OnStreamWindowClosed;
-        _streamWindow = window;
-        window.Activate();
+        catch (Exception ex)
+        {
+            LogDiag($"OpenStreamWindow failed: {ex}");
+            _streamWindow = null;
+            try
+            {
+                HostStatus.Text = "打开串流窗口失败：" + ex.Message;
+            }
+            catch { }
+        }
     }
 
     /// <summary>复制一份设置并带上当前主机端口/证书指纹（非 47989 的主机要按它的端口算 HTTPS/RTSP）。</summary>

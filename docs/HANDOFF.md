@@ -4,7 +4,7 @@
 > 当前状态、代码在哪、为什么这么写、别再踩的坑、接下来做什么。
 > 逐日的过程记录见 [PROGRESS.md](PROGRESS.md) 与 `git log`；构建/使用入门见 [README.md](README.md)。
 
-**当前版本：`1.1.72.15`**（`VERSION` 文件是唯一来源；最后一个已发布 Release 是 `v1.1.72.1`，之后都是本地迭代，未发版）
+**当前版本：`1.1.73`**（`VERSION` 文件是唯一来源；上一个已发布 Release 是 `v1.1.72.1`）
 
 ---
 
@@ -21,7 +21,7 @@ Windows 上能用的 Moonlight 客户端：WinUI 3 界面 + 独立 Win32 串流�
 | 主机列表 / 在线探测 / 应用列表与封面 | ✅ |
 | 独立 Win32 串流窗口（标题栏、全屏、比例适配、材质） | ✅ |
 | D3D11VA 解码 + NV12/P010 上屏（H.264 / HEVC / AV1） | ✅ |
-| HDR10 / HLG 串流（10-bit 交换链 + BT.2020/PQ） | ⚠️ 能出画面，**HDR 下闪白未解决**（§10） |
+| HDR10 / HLG 串流（10-bit 交换链 + BT.2020/PQ） | ✅ 已解决全屏/切换时的白闪（1.1.73，见 §10.3） |
 | 主机证书 pinning / 非标准端口 / 多主机按地址+端口 | ✅ |
 | 降级提示（硬解回退、PyroWave 回退、HDR 降级） | ✅ |
 | Opus → WASAPI 音频 | ✅ |
@@ -219,9 +219,9 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 - 进入串流卡死 / 重进黑屏：D3D 设备丢失检测 + 交换链格式与 HDR 标志不同步重建
 - PyroWave + HDR 颜色契约（PQ / HLG / BT.2020+SDR），主机不满足时降级 SDR 并提示
 - 降级提示系统：`Notify` → `ML_PollNotice` → HUD 胶囊（32 位 alpha、圆角、半透明、16ms 定时器驱动）
+- **HDR 全屏/切换白闪**（1.1.73 解决）：固定交换链尺寸 + 强制 DWM 合成 + HLG 不塞 HDR10 元数据，见 §10.3 / §10.6
 
 **P0（体验缺口）**
-- **HDR 下闪白（全屏串流中 / 切换全屏·窗口·最大化）**——当前最大卡点，方案与阻塞点见 §10.3
 - 手柄输入（SDL3 或 XInput 热插拔已做基础版，见 §9）
 - 主机「换 IP / 换名」后的自动重绑 UI（现在依赖配对对话框里的隐式判定）
 - 真机验证 PyroWave + HDR 端到端（需要主机 HDR 链路 + `hdrMode` 生效，1.1.72.1 已带该参数）
@@ -281,6 +281,11 @@ HTTP 侧 `/displays`、`/display-scale-options`、`POST /display-scale`、`/api/
 
 | 版本 | 内容 |
 |---|---|
+| 1.1.73 | HDR 闪白收口 + 主窗口打开体验：固定交换链 / 强制合成 / 不塞 HDR10 元数据；窗口显示前定几何 + 94%→100% 展开；「恢复串流」卡死防御；崩溃日志改写到 `%LOCALAPPDATA%` |
+| 1.1.72.21 | 「点恢复串流卡死闪退」防御：`ML_SetFixedSwapSize` 不再在 `SUI_Create` 调用栈里同步 ResizeBuffers/Present（窗口刚建、设备刚初始化时同步 GPU 调用会卡住 UI 线程）；`ML_Init` 用交换链实际尺寸；composed lock 只在串流窗口存在时创建；`OpenStreamWindow` 加异常保护 + 日志；C# 崩溃日志改写 `%LOCALAPPDATA%\MoonlightForPC\startup-error.txt` |
+| 1.1.72.20 | 修「打开先闪一个比主窗口大的黑窗」：只调 `AppWindow.MoveAndResize` 时首次 `ShowWindow` 仍用 WinUI 缓存的默认矩形；Activate 前用 Win32 `SetWindowPos` 压 HWND（`PrepareBeforeShow`） |
+| 1.1.72.19 | 主窗口打开：尺寸/位置在首次显示前就定好（居中）+ 94%→100% 展开动画；卡片/设置控件延后到首帧后，splash 不再"黑窗几百毫秒" |
+| 1.1.72.16–18 | HDR 闪白（详见 §10.6）：HDR 固定交换链 + 强制 DWM 合成 + HLG 不塞 HDR10 元数据 + MakeWindowAssociation |
 | 1.1.58 | 分辨率“改了不生效”：设置页下拉索引错位 + 动态切换后验证首帧 |
 | 1.1.57 | 单实例：重复启动激活已有窗口（互斥量 + 命名管道） |
 | 1.1.56 | 配对状态检测：已配对主机不再被要求重新配对（证书验真取代明文 PairStatus） |
@@ -897,9 +902,23 @@ app cards: availH=333 rowGap=30 rows=2 coverH=103 coverW=73 slotH=151 panelH=332
 6. **`SwapEffect` 必须是 `FLIP_SEQUENTIAL`**：改 `FLIP_DISCARD`（对齐 Qt）后，无边框全屏走 DWM
    DirectFlip，Discard 语义下 Present 过的内容已被丢弃 → 全屏偶发白帧。Qt 能用 Discard 是因为它独占全屏。
 
-### 10.3 未解决：HDR 下闪白（当前卡点）
+### 10.3 HDR 下闪白（1.1.73 已解决，保留现场记录）
 
-**现象**（1.1.72.15 仍在）
+**结论（2026-12-07 用户确认「不闪了」）**：根因是 DWM 的两条 HDR 呈现路径不一致 ——
+交换链被提升为独立翻转/MPO 时是「PQ 直通 → 显示器按自身 tone map」，降级回合成时是
+「DWM 转 scRGB → 按实测 408 nits 校准」；叠加我们给 HLG 内容硬塞的 HDR10 静态元数据
+（MaxCLL=1000），两条路径亮度对不上，切换/偶发提升的那一帧就整屏过白。SDR 下两条路径
+都是 sRGB，所以 SDR 不闪。
+
+**最终修法（1.1.72.16 ~ 1.1.73，详见 §10.6）**：
+1. HDR 固定交换链尺寸（全屏/最大化/还原不再 `ResizeBuffers`）；
+2. 1×1 alpha=1/255 置顶穿透窗口强制 DWM 合成（破坏独立翻转/MPO 提升条件）；
+3. HLG / 10-bit SDR 内容不再调 `SetHDRMetaData`（只在 PQ 内容时设），对齐 moonlight-qt；
+4. `MakeWindowAssociation(DXGI_MWA_NO_WINDOW_CHANGES)`，不让 DXGI 自己动窗口模式。
+
+以下是当初的排查记录（保留，别再重走）：
+
+**现象**（1.1.72.15）
 - 全屏串流**过程中**不定时闪一下白
 - **切换全屏 / 窗口 / 最大化**时也会闪一下（重启串流、退出串流时同样有）
 - 窗口模式下不闪
@@ -928,6 +947,65 @@ app cards: availH=333 rowGap=30 rows=2 coverH=103 coverW=73 slotH=151 panelH=332
   从而不走 DirectFlip。视觉无损，不动输入，不改系统设置。
 
 **绝对不要再用「改背景色」这类手段**：用户明确否定过——那是把白闪换成黑闪，不是修问题。
+
+### 10.6 1.1.72.16~18 的四条规避（已打包，待真机验证）
+
+已确认的现场特征（2026-12-06 用户确认）：**只有 HDR 串流闪**，SDR 不闪；闪是**整屏过白一帧**
+（不是黑、不是撕裂）；**最大化状态下串流过程中也会偶发**（不只切换那一刻）。
+
+据此判断根因在 DWM 的两条 HDR 呈现路径：应用交换链被提升为独立翻转/MPO 时是
+「PQ 直通 -> 显示器自己 tone map」，降级回合成时是「DWM 转 scRGB -> tone map」，
+两条路径对同一张 10-bit PQ 表面给出不同结果，提升/降级的那一帧就过白。SDR 下两条
+路径都是 sRGB，所以 SDR 不闪。
+
+本轮改了两处（都在 native，不改系统设置）：
+
+1. **HDR 固定交换链尺寸**（`ML_SetFixedSwapSize` + `TargetSwapSize`）：
+   串流窗口把「按流比例 fit 显示器」的尺寸下发给 mlrender，HDR 会话的交换链钉在这个尺寸；
+   `ML_Resize` 在 HDR 下只记日志、不再 `ResizeBuffers`。于是全屏/最大化/还原/拖动
+   都不再有「新 surface 未绘制 + 色彩空间要重设」的那一帧。
+   代价：窗口模式下由 DWM 缩放（清晰度略降），全屏仍是 1:1。
+   **`g_host.w/h` 在纯 Win32 串流窗口路径下不会更新**（视频区是 streamwin 的 `ResizeVideo`
+   直接 `SetWindowPos` 摆的，不经过 `ML_MoveChild`，只有老 WinUI 子窗口路径才调它）。
+   鼠标/触控归一化必须用 `GetClientRect(视频子窗口)`，不能用交换链尺寸 `g.w/h`
+   （固定交换链后它是全屏尺寸），也不能用 `g_host.w/h`（停在建窗尺寸，全屏时鼠标整体错位）。
+
+2. **强制 DWM 合成**（`SUI_SetComposedLock` / `EnsureComposedLock`）：
+   HDR 会话时放一个 1x1、`alpha=1/255`、`WS_EX_TOPMOST|TOOLWINDOW|TRANSPARENT|LAYERED`
+   的置顶穿透窗口，DWM 每帧都必须合成它，串流窗口就不再被提升为独立平面/MPO。
+   这是社区做法（ForceComposedFlip）的应用内版本；alpha 不能是 0（会被 DWM 优化掉），
+   每 500ms 重断言 topmost，串流窗口失焦时隐藏（不干扰别的全屏应用）。
+   **代价：约 +1 帧延迟。** 关掉的办法：放 `%LOCALAPPDATA%\MoonlightForPC\no-force-composed`
+   或设 `MOONLIGHT_FORCE_COMPOSED=0`，然后重启应用。
+
+3. **1.1.72.18：HLG/10-bit SDR 内容不再塞 HDR10 静态元数据**：
+   `SetHDRMetaData(HDR10, MaxCLL=1000/MaxFALL=400)` 只在 `hdrFormat == 1`（内容确实是 PQ）时调，
+   HLG 与 10-bit SDR 内容一律不设。理由：这两类内容里没有 PQ 元数据，硬塞 1000 nits 会让显示器在
+   独立翻转直通时按 1000 nits 母版 tone map，而 DWM 合成时按显示器实测 408 nits 校准 —— 两条路径
+   亮度不一致，正是「整屏过白一帧」。对齐 moonlight-qt：它只调 `SetColorSpace1`，全仓 0 处
+   `SetHDRMetaData`。
+4. **1.1.72.18：`MakeWindowAssociation(DXGI_MWA_NO_WINDOW_CHANGES | NO_ALT_ENTER)`**：
+   不让 DXGI 自己动窗口模式（Alt+Enter / 自动全屏会绕过上层状态机，把 DWM 合成和 HDR 管线掀翻）。
+   对齐 moonlight-qt `d3d11va.cpp` 的同样调用。
+
+若这两条仍不能消除「过程中偶发白闪」，下一步的候选（按优先级）：
+- 用 PresentMon 确认当前 presentation mode（`Composed: Flip` vs `Hardware Composed: Independent Flip`），
+  验证 composed lock 是否真的生效；
+- `CreateSwapChainForComposition` + FP16 scRGB（不调 SetColorSpace1，DWM 全程在合成空间，
+  两条路径一致的另一种做法；代价是带宽翻倍 + shader 要改成线性输出 + 亮度要重新校准）；
+- 系统级禁用 MPO（`HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode=5`，需管理员+重启 DWM）——
+  能根治但影响所有应用，只能作为用户知情后的最后手段。
+
+**moonlight-qt 的对照结论（2026-12-06 源码考古，commit 141ac1a2）**：
+- 它的 Windows「真全屏」是 `SDL_WINDOW_FULLSCREEN` → `ChangeDisplaySettingsEx(CDS_FULLSCREEN)` +
+  `WS_POPUP` 窗口，**DXGI 层永远是窗口化 flip 交换链**，全仓 0 处 `SetFullscreenState`；
+- 切换全屏**不 ResizeBuffers，而是销毁 decoder/renderer 再重建交换链**（新链用新窗口尺寸），
+  再用伪造的 `SDL_RENDER_DEVICE_RESET` + `flushWindowEvents()` 屏障防抖动；
+- 交换链 `FLIP_DISCARD`、`BufferCount=5`、`STRETCH`、`UNSPECIFIED`、`MakeWindowAssociation(NO_WINDOW_CHANGES)`；
+- HDR 只 `SetColorSpace1`，不设元数据；每帧先 `ClearRenderTargetView` 黑；
+- 真全屏时切 Pacer + 真实 VBlank 等待，窗口/无边框模式让 DWM 丢帧。
+  → 它的「不闪」来自结构选择（永不做 DXGI 独占 + 重建而非 resize + 事件屏障），不是某个抗闪魔法。
+
 
 ### 10.4 另外两个已查明的 PyroWave 特性（不是 bug）
 
