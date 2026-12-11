@@ -304,4 +304,46 @@ internal static class NativeTls
             return false;
         }
     }
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    private static extern int PT_DownloadToFile(
+        string host, int port, string target, string certPath, string keyPath,
+        ulong fromOffset, string filePath, byte[] errOut, int errCap);
+
+    /// <summary>
+    /// 流式下载到本地文件（文件传输用）：正文直接写盘，不在内存里堆整个文件。
+    /// <paramref name="fromOffset"/> &gt; 0 时按断点续传发 Range 请求（服务端 206）。
+    /// 返回 HTTP 状态码（200 / 206 = 成功），失败返回 -1 并给出错误文本。
+    /// </summary>
+    public static int DownloadToFile(
+        string host, int port, string target, string certPath, string keyPath,
+        ulong fromOffset, string filePath, out string error)
+    {
+        error = string.Empty;
+        var errorBuffer = new byte[1024];
+
+        try
+        {
+            ApplyHostPin(host, port);
+            var status = PT_DownloadToFile(host, port, target, certPath, keyPath,
+                fromOffset, filePath, errorBuffer, errorBuffer.Length);
+
+            if (status < 0)
+            {
+                error = Encoding.UTF8.GetString(errorBuffer).TrimEnd('\0');
+            }
+
+            return status;
+        }
+        catch (DllNotFoundException)
+        {
+            error = "pairtls.dll 缺失";
+            return -1;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            error = "pairtls.dll 版本过旧（没有 PT_DownloadToFile）";
+            return -1;
+        }
+    }
 }

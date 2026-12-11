@@ -1747,6 +1747,12 @@ public sealed partial class StreamWindow : Window
                 await DownloadClipboardRefAsync(System.Text.Encoding.UTF8.GetString(payload));
                 return;
             }
+            if (kind == 4)
+            {
+                // 主机复制的文件（foundation-sunshine 文件传输 offer）：后台拉到「下载」目录
+                _ = ReceiveHostFilesAsync(System.Text.Encoding.UTF8.GetString(payload));
+                return;
+            }
 
             if (kind != 1)
             {
@@ -1781,6 +1787,66 @@ public sealed partial class StreamWindow : Window
         }
     }
 
+
+    private bool _fileTransferBusy;
+
+    /// <summary>
+    /// 主机通过剪贴板帧 kind=4 推来的文件 offer：解析 → 下载到
+    /// 下载\Moonlight For PC\&lt;主机&gt;-&lt;时间&gt;，进度用画面内 toast 提示。
+    /// 协议见 foundation-sunshine src/file_transfer/file_transfer.h。
+    /// </summary>
+    private async Task ReceiveHostFilesAsync(string json)
+    {
+        if (_fileTransferBusy)
+        {
+            ChildDiag("file transfer：上一批还在接收，忽略新 offer");
+            _video.SetToast("正在接收上一批文件，请稍候", 3000);
+            return;
+        }
+
+        if (!FileTransfer.TryParseOffer(json, out var offer, out var parseError))
+        {
+            ChildDiag($"file transfer：offer 解析失败（{parseError}）");
+            return;
+        }
+
+        _fileTransferBusy = true;
+        try
+        {
+            var dir = FileTransfer.CreateTargetDir(_host);
+            ChildDiag($"file transfer ← host offer id={offer.Id[..8]}… files={offer.Files.Count} " +
+                      $"total={offer.TotalSize} dir={dir}");
+            _video.SetToast($"正在接收 {offer.Label}…", 3000);
+
+            var result = await FileTransfer.DownloadAsync(
+                offer,
+                _host,
+                _settings.HostPort - 5,
+                dir,
+                progress => DispatcherQueue.TryEnqueue(() => _video.SetToast(progress, 2500))).ConfigureAwait(true);
+
+            ChildDiag($"file transfer：success={result.Success} files={result.SavedFiles} " +
+                      $"bytes={result.SavedBytes} msg={result.Message}");
+
+            if (result.Success)
+            {
+                _video.SetToast($"{result.Message} → 下载\\Moonlight For PC\\{System.IO.Path.GetFileName(dir)}", 6000);
+            }
+            else
+            {
+                _video.SetToast(result.Message, 6000);
+            }
+        }
+        catch (Exception ex)
+        {
+            ChildDiag($"file transfer：异常 {ex.Message}");
+            _video.SetToast("接收文件失败：" + ex.Message, 5000);
+        }
+        finally
+        {
+            _fileTransferBusy = false;
+        }
+    }
 
     private static void ChildDiag(string text)
     {

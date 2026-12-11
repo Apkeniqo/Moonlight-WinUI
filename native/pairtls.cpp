@@ -494,3 +494,235 @@ extern "C" __declspec(dllexport) void PT_SetAllowUnpinned(int allow)
 {
     g_allowUnpinned = allow != 0;
 }
+
+// 流式下载到文件（文件传输用）：body 直接追加写盘，不在内存里堆整个文件。
+//   fromOffset > 0 时带 "Range: bytes=<offset>-"，服务端回 206，我们 append。
+//   返回 HTTP 状态码（200/206 成功）；失败返回 -1 并写 errOut。
+//   支持 Content-Length 与 Transfer-Encoding: chunked 两种响应体。
+extern "C" __declspec(dllexport) int PT_DownloadToFile(
+    const char* host,
+    int port,
+    const char* target,
+    const char* certPath,
+    const char* keyPath,
+    unsigned long long fromOffset,
+    const char* filePath,
+    char* errOut,
+    int errCap)
+{
+    std::string error;
+
+    if (host == nullptr || target == nullptr || certPath == nullptr ||
+        keyPath == nullptr || filePath == nullptr)
+    {
+        SetError(errOut, errCap, "invalid argument");
+        return -1;
+    }
+
+    if (!EnsureWinsock(error) || !EnsureContext(certPath, keyPath, error))
+    {
+        SetError(errOut, errCap, error);
+        return -1;
+    }
+
+    if (g_pinnedCertSha256.empty() && !g_allowUnpinned)
+    {
+        SetError(errOut, errCap, "no pinned certificate for host (pair it first)");
+        return -1;
+    }
+    SSL_CTX_set_verify(g_context,
+                       g_pinnedCertSha256.empty() ? SSL_VERIFY_NONE : SSL_VERIFY_PEER,
+                       VerifyPinnedCert);
+
+    SOCKET sock = INVALID_SOCKET;
+    if (!ConnectSocket(host, port, 10000, sock))
+    {
+        SetError(errOut, errCap, std::string("connect failed: ") + host + ":" + std::to_string(port));
+        return -1;
+    }
+
+    // 大文件是长传输：读超时放宽到 60s（单次 SSL_read 的等待，不是整体）
+    DWORD receiveTimeout = 60000;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&receiveTimeout, sizeof(receiveTimeout));
+
+    SSL* ssl = SSL_new(g_context);
+    if (ssl == nullptr)
+    {
+        SetError(errOut, errCap, "SSL_new: " + SslError());
+        closesocket(sock);
+        return -1;
+    }
+
+    SSL_set_fd(ssl, (int)sock);
+    SSL_set_tlsext_host_name(ssl, host);
+    SSL_set_connect_state(ssl);
+
+    if (SSL_connect(ssl) != 1)
+    {
+        SetError(errOut, errCap, "TLS handshake: " + SslError());
+        SSL_free(ssl);
+        closesocket(sock);
+        return -1;
+    }
+
+    std::string request =
+        std::string("GET ") + target + " HTTP/1.1\r\n" +
+        "Host: " + host + ":" + std::to_string(port) + "\r\n" +
+        "Accept: */*\r\n" +
+        "User-Agent: MoonlightWinUI-pairtls/0.3\r\n";
+
+    if (fromOffset > 0)
+    {
+        request += "Range: bytes=" + std::to_string(fromOffset) + "-\r\n";
+    }
+    request += "Connection: close\r\n\r\n";
+
+    int sent = 0;
+    const int total = (int)request.size();
+    while (sent < total)
+    {
+        const int written = SSL_write(ssl, request.data() + sent, total - sent);
+        if (written <= 0)
+        {
+            SetError(errOut, errCap, "send request: " + SslError());
+            SSL_free(ssl);
+            closesocket(sock);
+            return -1;
+        }
+        sent += written;
+    }
+
+    std::vector<char> buffer(65536);
+    auto readSome = [&](std::string& into) -> int
+    {
+        const int read = SSL_read(ssl, buffer.data(), (int)buffer.size());
+        if (read > 0)
+        {
+            into.append(buffer.data(), (size_t)read);
+            return read;
+        }
+        return 0;
+    };
+
+    // ---- 响应头 ----
+    std::string head;
+    size_t headerEnd = std::string::npos;
+    while (headerEnd == std::string::npos)
+    {
+        if (readSome(head) <= 0)
+        {
+            SetError(errOut, errCap, "read response header failed");
+            SSL_free(ssl);
+            closesocket(sock);
+            return -1;
+        }
+        headerEnd = head.find("\r\n\r\n");
+        if (head.size() > 256 * 1024)
+        {
+            SetError(errOut, errCap, "response header too large");
+            SSL_free(ssl);
+            closesocket(sock);
+            return -1;
+        }
+    }
+
+    const std::string headerText = head.substr(0, headerEnd);
+    std::string pendingBody = head.substr(headerEnd + 4);
+
+    int status = -1;
+    {
+        const size_t space = headerText.find(' ');
+        if (space != std::string::npos && headerText.size() >= space + 4)
+        {
+            status = atoi(headerText.c_str() + space + 1);
+        }
+    }
+
+    // 失败状态：不再下载正文，直接把状态码交给调用方（404/403/410/416 等有语义）
+    if (status != 200 && status != 206)
+    {
+        SSL_free(ssl);
+        closesocket(sock);
+        SetError(errOut, errCap, "http status " + std::to_string(status));
+        return status;
+    }
+
+    const bool chunked = headerText.find("Transfer-Encoding: chunked") != std::string::npos ||
+                         headerText.find("transfer-encoding: chunked") != std::string::npos;
+
+    FILE* fp = nullptr;
+    if (fopen_s(&fp, filePath, fromOffset > 0 ? "ab" : "wb") != 0 || !fp)
+    {
+        SetError(errOut, errCap, std::string("open file failed: ") + filePath);
+        SSL_free(ssl);
+        closesocket(sock);
+        return -1;
+    }
+
+    // ---- 正文 ----
+    bool ok = true;
+    if (!chunked)
+    {
+        // 定长：先把已经读进 pendingBody 的部分写掉，再按剩余长度读
+        if (!pendingBody.empty())
+        {
+            fwrite(pendingBody.data(), 1, pendingBody.size(), fp);
+        }
+        std::string tail;
+        while (readSome(tail) > 0)
+        {
+            fwrite(tail.data(), 1, tail.size(), fp);
+            tail.clear();
+        }
+    }
+    else
+    {
+        // chunked：<hex len>\r\n<data>\r\n ... 0\r\n\r\n
+        std::string buf = std::move(pendingBody);
+        for (;;)
+        {
+            const size_t lineEnd = buf.find("\r\n");
+            if (lineEnd == std::string::npos)
+            {
+                std::string more;
+                if (readSome(more) <= 0) { ok = false; break; }
+                buf += more;
+                continue;
+            }
+
+            const std::string sizeLine = buf.substr(0, lineEnd);
+            const size_t chunkLen = strtoull(sizeLine.c_str(), nullptr, 16);
+            if (chunkLen == 0)
+            {
+                break;  // 末尾
+            }
+
+            // 还需要 lineEnd+2+chunkLen+2 字节
+            while (buf.size() < lineEnd + 2 + chunkLen + 2)
+            {
+                std::string more;
+                if (readSome(more) <= 0) { ok = false; break; }
+                buf += more;
+            }
+            if (!ok)
+            {
+                break;
+            }
+
+            fwrite(buf.data() + lineEnd + 2, 1, chunkLen, fp);
+            buf.erase(0, lineEnd + 2 + chunkLen + 2);
+        }
+    }
+
+    fclose(fp);
+    SSL_free(ssl);
+    closesocket(sock);
+
+    if (!ok)
+    {
+        SetError(errOut, errCap, "read body interrupted");
+        return -2;
+    }
+
+    return status;
+}
