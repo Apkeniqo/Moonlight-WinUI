@@ -609,51 +609,188 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowHostDetailsAsync(HostEntry host)
     {
-        var lines = new List<string>
+        // 弹窗前不能做任何网络请求：MAC 未记录时要等 /serverinfo（最长 2500ms 超时），
+        // 主机离线/慢的时候用户点「查看详情」要等两三秒窗口才出现。
+        // 改成先把窗口弹出来（MAC 显示“查询中…”），后台补查到再刷新那一行。
+        var stack = new StackPanel { Spacing = 10, MinWidth = 320 };
+
+        var macText = new TextBlock
         {
-            $"名称：{host.DisplayName}",
-            $"地址：{string.Join(" / ", host.AllAddresses)}",
-            $"HTTP 端口：{host.Port}",
-            $"HTTPS 端口：{host.HttpsPort}",
-            $"MAC：{(string.IsNullOrWhiteSpace(host.Mac) ? "（未记录）" : host.Mac)}",
+            Text = BuildMacLine(host, macPending: !HostApi.IsValidMac(host.Mac)),
+            TextWrapping = TextWrapping.Wrap,
         };
 
-        if (!string.IsNullOrWhiteSpace(host.Mac) == false)
+        var addressPanel = new StackPanel { Spacing = 4 };
+        var addressHint = new TextBlock
         {
-            var mac = await HostApi.GetMacAsync(host.Address, host.Port);
-            if (!string.IsNullOrWhiteSpace(mac))
+            Text = "地址（每个一行，可移除；移除后不会再用于连接）",
+            Opacity = 0.72,
+            FontSize = 12,
+        };
+
+        stack.Children.Add(new TextBlock { Text = $"名称：{host.DisplayName}", TextWrapping = TextWrapping.Wrap });
+        stack.Children.Add(new TextBlock { Text = $"HTTP 端口：{host.Port}" });
+        stack.Children.Add(new TextBlock { Text = $"HTTPS 端口：{host.HttpsPort}" });
+        stack.Children.Add(macText);
+        stack.Children.Add(new Border { Height = 1, Background = new SolidColorBrush(Colors.White), Opacity = 0.08, Margin = new Thickness(0, 2, 0, 2) });
+        stack.Children.Add(addressHint);
+        stack.Children.Add(addressPanel);
+
+        void RebuildAddressRows()
+        {
+            addressPanel.Children.Clear();
+            var addresses = host.AllAddresses;
+
+            foreach (var address in addresses)
             {
-                host.Mac = mac!;
-                HostStore.Save(_hosts);
-                lines[^1] = $"MAC：{mac}";
+                var row = new Grid { ColumnSpacing = 8 };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var isPrimary = string.Equals(address, host.Address, StringComparison.OrdinalIgnoreCase);
+
+                var label = new TextBlock
+                {
+                    Text = isPrimary ? $"{address}（主地址）" : address,
+                    TextWrapping = TextWrapping.Wrap,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                Grid.SetColumn(label, 0);
+                row.Children.Add(label);
+
+                var remove = new Button
+                {
+                    Content = "移除",
+                    FontSize = 12,
+                    Padding = new Thickness(10, 2, 10, 2),
+                    // 至少保留一个地址，否则这台电脑就没法连了
+                    IsEnabled = addresses.Count > 1,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+
+                var target = address;
+                remove.Click += (_, _) =>
+                {
+                    RemoveHostAddress(host, target);
+                    HostStore.Save(_hosts);
+                    LogDiag($"电脑详情：移除地址 {target}（{host.DisplayName}），剩余={string.Join(",", host.AllAddresses)}");
+
+                    // 删掉的正好是详情页正在用的那条：把当前地址切到新的主地址
+                    if (string.Equals(_currentHost, target, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _currentHost = host.Address;
+                    }
+
+                    RebuildAddressRows();
+                };
+
+                Grid.SetColumn(remove, 1);
+                row.Children.Add(remove);
+                addressPanel.Children.Add(row);
             }
         }
+
+        RebuildAddressRows();
 
         var dialog = new ContentDialog
         {
             Title = "电脑详情",
-            Content = new TextBlock { Text = string.Join("\n", lines), TextWrapping = TextWrapping.Wrap },
+            Content = new ScrollViewer { Content = stack, MaxHeight = 420, VerticalScrollBarVisibility = ScrollBarVisibility.Auto },
             CloseButtonText = "关闭",
             XamlRoot = RootGrid.XamlRoot,
         };
 
+        if (!HostApi.IsValidMac(host.Mac))
+        {
+            // 后台补查：必须按「多地址里真正可达的那条」查，否则换过 IP/加了域名的主机
+            // 一直查不到（host.Address 可能已经不可达）→ 界面永远停在“查询中…”。
+            // 查不到也要回写“未记录”，不能一直挂着。
+            _ = Task.Run(async () =>
+            {
+                string? mac = null;
+                try
+                {
+                    var reachable = await ProbeHostEntryAsync(host, 1500).ConfigureAwait(false) ?? host.Address;
+                    mac = await HostApi.GetMacAsync(reachable, host.Port).ConfigureAwait(false);
+                    LogDiag($"电脑详情：MAC 查询 address={reachable} mac={(string.IsNullOrWhiteSpace(mac) ? "null" : mac)}");
+                }
+                catch (Exception ex)
+                {
+                    LogDiag($"电脑详情：MAC 查询异常 {ex.GetType().Name}: {ex.Message}");
+                }
+
+                if (!string.IsNullOrWhiteSpace(mac))
+                {
+                    host.Mac = mac;
+                    HostStore.Save(_hosts);
+                }
+
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    try
+                    {
+                        macText.Text = BuildMacLine(host, macPending: false);
+                    }
+                    catch
+                    {
+                        // 窗口已经关了：忽略
+                    }
+                });
+            });
+        }
+
         await dialog.ShowAsync();
+    }
+
+    /// <summary>
+    /// 从这台电脑上移除一个地址。删的是主地址时，把第一个备选提升为主地址；
+    /// 只剩一个地址时不允许删（返回 false）。
+    /// 连接/探测都走 <see cref="HostEntry.AllAddresses"/>，所以删除后立即不再使用它。
+    /// </summary>
+    private static bool RemoveHostAddress(HostEntry host, string address)
+    {
+        if (string.Equals(host.Address, address, StringComparison.OrdinalIgnoreCase))
+        {
+            var next = host.AltAddresses?.FirstOrDefault();
+            if (string.IsNullOrWhiteSpace(next))
+            {
+                return false;
+            }
+
+            host.AltAddresses!.RemoveAll(a => string.Equals(a, next, StringComparison.OrdinalIgnoreCase));
+            host.Address = next;
+            return true;
+        }
+
+        var removed = host.AltAddresses?.RemoveAll(a => string.Equals(a, address, StringComparison.OrdinalIgnoreCase)) ?? 0;
+        return removed > 0;
+    }
+
+    private static string BuildMacLine(HostEntry host, bool macPending)
+    {
+        // 全 0 / 全 FF 的 MAC 视为无效（Sunshine 拿不到网卡 MAC 时会返回全 0）
+        var mac = HostApi.IsValidMac(host.Mac)
+            ? host.Mac
+            : (macPending ? "（查询中…）" : "（主机未提供）");
+
+        return $"MAC：{mac}";
     }
 
     private async Task WakeHostAsync(HostEntry host)
     {
-        var mac = host.Mac;
-        if (string.IsNullOrWhiteSpace(mac))
+        var mac = HostApi.IsValidMac(host.Mac) ? host.Mac : string.Empty;
+        if (!HostApi.IsValidMac(mac))
         {
-            mac = await HostApi.GetMacAsync(host.Address, host.Port) ?? string.Empty;
-            if (!string.IsNullOrWhiteSpace(mac))
+            var reachable = await ProbeHostEntryAsync(host, 1500) ?? host.Address;
+            mac = await HostApi.GetMacAsync(reachable, host.Port) ?? string.Empty;
+            if (HostApi.IsValidMac(mac))
             {
                 host.Mac = mac;
                 HostStore.Save(_hosts);
             }
         }
 
-        if (string.IsNullOrWhiteSpace(mac))
+        if (!HostApi.IsValidMac(mac))
         {
             await new ContentDialog
             {
@@ -709,7 +846,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private static void ClearClientCertificate()
     {
-        var credsDir = System.IO.Path.Combine(AppContext.BaseDirectory, "creds");
+        var credsDir = CredStore.Dir;
         foreach (var name in new[] { "client.crt", "client.key", "uniqueid.txt" })
         {
             var path = System.IO.Path.Combine(credsDir, name);
@@ -734,7 +871,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private static void ClearPairingUid()
     {
-        var path = System.IO.Path.Combine(AppContext.BaseDirectory, "creds", "uniqueid.txt");
+        var path = CredStore.UidPath;
         try
         {
             if (System.IO.File.Exists(path))
@@ -2594,7 +2731,7 @@ public sealed partial class MainWindow : Window
         string host, string pin, int httpPort = 47989, CancellationToken cancellationToken = default)
     {
         var baseDir = AppContext.BaseDirectory;
-        var uniqueIdPath = System.IO.Path.Combine(baseDir, "creds", "uniqueid.txt");
+        var uniqueIdPath = CredStore.UidPath;
 
         // 读现有 uid 即可：uid 缺失或证书是新的，PairAsync 内部会生成并写回
         string uniqueId;
@@ -2617,8 +2754,8 @@ public sealed partial class MainWindow : Window
             result = await Pairing.PairAsync(
                 host,
                 pin,
-                System.IO.Path.Combine(baseDir, "creds", "client.crt"),
-                System.IO.Path.Combine(baseDir, "creds", "client.key"),
+                CredStore.CrtPath,
+                CredStore.KeyPath,
                 uniqueId,
                 httpPort,
                 PairingLog,
@@ -2682,11 +2819,11 @@ public sealed partial class MainWindow : Window
     private async Task RunTlsProbeAsync(string host)
     {
         var baseDir = AppContext.BaseDirectory;
-        var uniqueId = System.IO.File.ReadAllText(System.IO.Path.Combine(baseDir, "creds", "uniqueid.txt")).Trim();
+        var uniqueId = System.IO.File.ReadAllText(CredStore.UidPath).Trim();
         var result = await Pairing.ProbeTlsAsync(
             host,
-            System.IO.Path.Combine(baseDir, "creds", "client.crt"),
-            System.IO.Path.Combine(baseDir, "creds", "client.key"),
+            CredStore.CrtPath,
+            CredStore.KeyPath,
             uniqueId);
         PairingLog("tls probe: " + result);
         await Task.Delay(200);

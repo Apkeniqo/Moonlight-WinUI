@@ -157,6 +157,12 @@ public static class HostStore
                                 .Where(a => !string.Equals(a, h.Address, StringComparison.OrdinalIgnoreCase))
                                 .Distinct(StringComparer.OrdinalIgnoreCase)
                                 .ToList();
+                            // 历史上 Sunshine 在主机有虚拟/隧道网卡时会返回 00:00:00:00:00:00，
+                            // 这种值存进来后会让「电脑详情」永远显示全 0、WOL 也发不出去
+                            if (!HostApi.IsValidMac(h.Mac))
+                            {
+                                h.Mac = string.Empty;
+                            }
                             return h;
                         })
                         // 按「地址 + 端口」去重：同一 IP 可能挂多台机器（FRP 端口映射），

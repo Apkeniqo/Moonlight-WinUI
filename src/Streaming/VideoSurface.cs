@@ -859,9 +859,9 @@ public sealed class VideoSurface : IDisposable
         ML_StopFile();
 
         var dir = AppContext.BaseDirectory;
-        var cert = Path.Combine(dir, "creds", "client.crt");
-        var key = Path.Combine(dir, "creds", "client.key");
-        var uidFile = Path.Combine(dir, "creds", "uniqueid.txt");
+        var cert = CredStore.CrtPath;
+        var key = CredStore.KeyPath;
+        var uidFile = CredStore.UidPath;
 
         var uid = File.Exists(uidFile) ? File.ReadAllText(uidFile).Trim() : "5325b8a3fdd68731";
 

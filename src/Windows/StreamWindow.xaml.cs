@@ -764,8 +764,8 @@ public sealed partial class StreamWindow : Window
             var ok = NativeTls.TryGet(
                 _host, _settings.HostPort - 5,
                 $"/bitrate?bitrate={kbps}&clientname={Uri.EscapeDataString(Environment.MachineName)}",
-                System.IO.Path.Combine(baseDir, "creds", "client.crt"),
-                System.IO.Path.Combine(baseDir, "creds", "client.key"),
+                CredStore.CrtPath,
+                CredStore.KeyPath,
                 out var body, out var error);
 
             StreamText.Text = ok ? $"码率已切换：{kbps / 1000.0:F0} Mbps" : $"改码率失败：{error}";
@@ -1638,9 +1638,8 @@ public sealed partial class StreamWindow : Window
     {
         try
         {
-            var creds = System.IO.Path.Combine(AppContext.BaseDirectory, "creds");
-            var cert = System.IO.Path.Combine(creds, "client.crt");
-            var key = System.IO.Path.Combine(creds, "client.key");
+            var cert = CredStore.CrtPath;
+            var key = CredStore.KeyPath;
             var host = _host;
 
             var (id, error) = await Task.Run(() =>
@@ -1678,9 +1677,8 @@ public sealed partial class StreamWindow : Window
                 return;
             }
 
-            var creds = System.IO.Path.Combine(AppContext.BaseDirectory, "creds");
-            var cert = System.IO.Path.Combine(creds, "client.crt");
-            var key = System.IO.Path.Combine(creds, "client.key");
+            var cert = CredStore.CrtPath;
+            var key = CredStore.KeyPath;
             var host = _host;
 
             var (bytes, error) = await Task.Run(() =>

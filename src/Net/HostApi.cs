@@ -138,7 +138,98 @@ internal static class HostApi
 
     /// <summary>取 /serverinfo 里的 MAC（唤醒用）。</summary>
     public static async Task<string?> GetMacAsync(string host, int httpPort = 47989, int timeoutMs = 2500)
-        => await ServerInfoFieldAsync(host, httpPort, "mac", timeoutMs).ConfigureAwait(false);
+    {
+        var mac = await ServerInfoFieldAsync(host, httpPort, "mac", timeoutMs).ConfigureAwait(false);
+        if (IsValidMac(mac))
+        {
+            return mac;
+        }
+
+        // Sunshine 在主机有虚拟网卡 / 隧道网卡（例如 astral、VDD）时会返回
+        // 00:00:00:00:00:00 —— 这时用 ARP 兜一次：局域网内可达就能拿到真实 MAC。
+        var arp = await GetMacViaArpAsync(host).ConfigureAwait(false);
+        return IsValidMac(arp) ? arp : null;
+    }
+
+    /// <summary>
+    /// MAC 是否有效。全 0、全 FF、不是 6 段的一律视为无效
+    /// （Sunshine 拿不到网卡 MAC 时会返回 00:00:00:00:00:00）。
+    /// </summary>
+    public static bool IsValidMac(string? mac)
+    {
+        if (string.IsNullOrWhiteSpace(mac))
+        {
+            return false;
+        }
+
+        var parts = mac.Split(new[] { ':', '-' }, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length != 6)
+        {
+            return false;
+        }
+
+        bool anyNonZero = false;
+        bool allBroadcast = true;
+        foreach (var part in parts)
+        {
+            if (!byte.TryParse(part, System.Globalization.NumberStyles.HexNumber, null, out var value))
+            {
+                return false;
+            }
+
+            if (value != 0)
+            {
+                anyNonZero = true;
+            }
+
+            if (value != 0xFF)
+            {
+                allBroadcast = false;
+            }
+        }
+
+        return anyNonZero && !allBroadcast;
+    }
+
+    /// <summary>从 ARP 表取局域网主机 MAC（主机返回全 0 时的兜底）。只对 IPv4 有效。</summary>
+    public static async Task<string?> GetMacViaArpAsync(string host)
+    {
+        try
+        {
+            System.Net.IPAddress? ip = null;
+            if (System.Net.IPAddress.TryParse(host, out var direct))
+            {
+                ip = direct;
+            }
+            else
+            {
+                var addrs = await System.Net.Dns.GetHostAddressesAsync(host).ConfigureAwait(false);
+                ip = addrs.FirstOrDefault(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork);
+            }
+
+            if (ip is null || ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                return null;
+            }
+
+            var mac = new byte[6];
+            var len = mac.Length;
+            var ipInt = BitConverter.ToUInt32(ip.GetAddressBytes(), 0);
+            if (SendARP(ipInt, 0, mac, ref len) != 0 || len != 6)
+            {
+                return null;
+            }
+
+            return string.Join(":", mac.Select(b => b.ToString("X2")));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("iphlpapi.dll", ExactSpelling = true)]
+    private static extern int SendARP(uint destIp, uint srcIp, byte[] macAddr, ref int phyAddrLen);
 
     /// <summary>
     /// 明文 HTTP GET /serverinfo，取 <paramref name="tag"/> 标签里的文本
@@ -177,8 +268,8 @@ internal static class HostApi
         var target = $"/appasset?appid={appId}&asset=boxart&index=0";
 
         if (!NativeTls.TryGetBytes(host, httpsPort, target,
-                Path.Combine(baseDir, "creds", "client.crt"),
-                Path.Combine(baseDir, "creds", "client.key"),
+                CredStore.CrtPath,
+                CredStore.KeyPath,
                 out var bytes, out _))
         {
             return null;
@@ -199,9 +290,9 @@ internal static class HostApi
         try
         {
             var baseDir = AppContext.BaseDirectory;
-            var certPath = Path.Combine(baseDir, "creds", "client.crt");
-            var keyPath = Path.Combine(baseDir, "creds", "client.key");
-            var uidPath = Path.Combine(baseDir, "creds", "uniqueid.txt");
+            var certPath = CredStore.CrtPath;
+            var keyPath = CredStore.KeyPath;
+            var uidPath = CredStore.UidPath;
 
             var uniqueId = File.Exists(uidPath) ? File.ReadAllText(uidPath).Trim() : "5325b8a3fdd68731";
             var query = $"uniqueid={Uri.EscapeDataString(uniqueId)}&uuid={Uri.EscapeDataString(uniqueId)}";
@@ -223,9 +314,9 @@ internal static class HostApi
         try
         {
             var baseDir = AppContext.BaseDirectory;
-            var certPath = Path.Combine(baseDir, "creds", "client.crt");
-            var keyPath = Path.Combine(baseDir, "creds", "client.key");
-            var uidPath = Path.Combine(baseDir, "creds", "uniqueid.txt");
+            var certPath = CredStore.CrtPath;
+            var keyPath = CredStore.KeyPath;
+            var uidPath = CredStore.UidPath;
 
             var uniqueId = File.Exists(uidPath) ? File.ReadAllText(uidPath).Trim() : "5325b8a3fdd68731";
             var query = $"uniqueid={Uri.EscapeDataString(uniqueId)}&uuid={Uri.EscapeDataString(uniqueId)}";
@@ -248,9 +339,9 @@ internal static class HostApi
     public static AppListResult GetAppList(string host, int httpsPort = 47984)
     {
         var baseDir = AppContext.BaseDirectory;
-        var certPath = Path.Combine(baseDir, "creds", "client.crt");
-        var keyPath = Path.Combine(baseDir, "creds", "client.key");
-        var uidPath = Path.Combine(baseDir, "creds", "uniqueid.txt");
+        var certPath = CredStore.CrtPath;
+        var keyPath = CredStore.KeyPath;
+        var uidPath = CredStore.UidPath;
 
         var uniqueId = File.Exists(uidPath) ? File.ReadAllText(uidPath).Trim() : "5325b8a3fdd68731";
         var query = $"uniqueid={Uri.EscapeDataString(uniqueId)}&uuid={Uri.EscapeDataString(uniqueId)}";
@@ -318,8 +409,8 @@ internal static class HostApi
     // ---------------- 主机显示缩放（Sunshine 扩展：/display-scale*，47984 + 客户端证书） ----------------
 
     private static (string Cert, string Key) ScaleCredentials() => (
-        Path.Combine(AppContext.BaseDirectory, "creds", "client.crt"),
-        Path.Combine(AppContext.BaseDirectory, "creds", "client.key"));
+        CredStore.CrtPath,
+        CredStore.KeyPath);
 
     /// <summary>
     /// 读取主机当前显示器的缩放信息：GET /display-scale-options。
