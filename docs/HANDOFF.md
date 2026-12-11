@@ -4,7 +4,7 @@
 > 当前状态、代码在哪、为什么这么写、别再踩的坑、接下来做什么。
 > 逐日的过程记录见 [PROGRESS.md](PROGRESS.md) 与 `git log`；构建/使用入门见 [README.md](README.md)。
 
-**当前版本：`1.1.75`**（`VERSION` 文件是唯一来源；已发布 Release：`v1.1.75`）
+**当前版本：`1.1.76.5`**（`VERSION` 文件是唯一来源；已发布 Release：`v1.1.75`，1.1.76.x 未发版）
 
 ---
 
@@ -1121,3 +1121,23 @@ app cards: availH=333 rowGap=30 rows=2 coverH=103 coverW=73 slotH=151 panelH=332
 
 **工作方式**：涉及 GPU/交换链的改动，先在本地用测试窗口（`SUI_Create` + `HudDraw` 的 PowerShell harness）
 自测再打包；「对齐某个外部实现」要逐项单独验证，不要一口气替换一批参数。
+
+### 9.x 1.1.76.x（2026-12-11，未发版）
+
+- **客户端证书目录迁出安装目录**：`CredStore`（`%LOCALAPPDATA%\MoonlightForPC\creds`）。
+  原因：`Program Files` 普通用户不可写，开发/绿色运行时 `bin\...\creds` 也不存在，
+  结果报 `load client certificate: ... No such file or directory`、扫码即失败。
+  首次访问会把 exe 目录（安装版）里的旧证书自动迁移过来，已配对用户无需重新配对。
+- **MAC 全零兜底**：Sunshine 在有虚拟/隧道网卡时 `/serverinfo` 返回 `00:00:00:00:00:00`
+  （本机实测确认）。新增 `HostApi.IsValidMac`（拒绝全 0/全 FF/非 6 段）+
+  `GetMacViaArpAsync`（`SendARP` 从 ARP 表取真实 MAC）；`HostStore.Load` 会清掉历史里的全零 MAC，
+  避免永远显示全 0 且不再触发查询。WOL 同样按可达地址 + 有效性校验。
+- **电脑详情弹窗不再阻塞**：先 `ShowAsync` 再后台查 MAC，查到后原位刷新文本（之前要等
+  `GetMacAsync` 最多 2.5s 才弹窗）。
+- **电脑详情支持逐行管理地址**：每个地址一行（主地址标注）、单独「移除」；
+  移除主地址时第一个备选自动提升；只剩一个时按钮禁用；保存后连接/探测立即不再使用该地址。
+- **码率上限统一 1000 Mbps**：串流内控制面板（200）、HUD（100）、设置页（1000）三处不一致，
+  且 `bitrateChanged` 恒真 → 应用任何参数都会把码率截断写回设置（表现为"码率老变回 200"）。
+  现在三处统一 1000，且只在值真的变化时才写回。
+- **行尾教训**：用脚本批量改 C# 时 `io.open(...).read()` 会把 CRLF 折叠成 LF，
+  必须按二进制读写或事后统一还原（本次已修复并单独提交）。
