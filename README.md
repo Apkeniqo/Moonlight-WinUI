@@ -5,7 +5,7 @@
 **Windows 上的 Moonlight / Sunshine 串流客户端**
 WinUI 3 界面 + 原生 Win32 渲染窗口
 
-![version](https://img.shields.io/badge/version-1.1.75-blue)
+![version](https://img.shields.io/badge/version-1.1.78-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
@@ -65,7 +65,9 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 | 画面 | 保持宽高比、黑边填充窗口材质、窗口 / 全屏切换 |
 | 输入 | 键盘、鼠标（绝对 / 相对两种模式、自动指针锁定、滚轮、灵敏度、左右键交换） |
 | 光标 | 本地光标模式（主机推送形状）与视频内合成两种方式 |
-| 剪贴板 | 文本与图片双向同步（`0x5508`） |
+| 剪贴板 | 文本、图片、**文件**双向同步（`0x5508`）：文件走虚拟剪贴板（`FileGroupDescriptorW` + 延迟 `FileContents`），**粘贴时才开始传输**；保留目录结构；单批默认上限 1 GB（可调，超限提示“文件大小超过设定值（xxxMB），将不会复制”）；成功提示可关闭 |
+| 文件传输 | 主机 ⇄ 客户端双方向：主机复制的文件在客户端粘贴（延时拉取 + 系统复制窗口），客户端复制的文件在主机粘贴（kind 4 offer + kind 5 分块回传）；需要 Foundation Sunshine 与 Panel agent |
+
 | 触控 | 多点触控：`WM_TOUCH` + `WM_POINTER*` 双路径上报（坐标按视频区归一化） |
 | 非标准端口 | RTSP / 视频 / 控制 / 音频端口全部按主机返回解析，HTTPS 端口按 HTTP 端口 −5 推导；同 IP 不同端口的多个主机可共存 |
 | 多地址 | 同一台电脑可同时记录多个地址（换了 IP 或又加了域名时**不覆盖原地址**）：在线探测与连接并行尝试，任意一个可达就能连；换地址不会要求重新配对（1.1.74） |
@@ -107,10 +109,10 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 
 ```powershell
 # 静默安装到默认路径
-MoonlightForPC-Setup-1.1.75.exe /silent
+MoonlightForPC-Setup-1.1.78.exe /silent
 
 # 静默安装到指定路径
-MoonlightForPC-Setup-1.1.75.exe /silent /dir="D:\Apps\Moonlight For PC"
+MoonlightForPC-Setup-1.1.78.exe /silent /dir="D:\Apps\Moonlight For PC"
 
 # 卸载
 & "C:\Program Files\Moonlight For PC\Uninstall.exe" /uninstall
@@ -241,6 +243,8 @@ HTTP 侧接口：
 | `POST /api/v1/clipboard/blob` | 剪贴板上传图片 |
 | `GET /api/v1/clipboard/blob/<id>` | 剪贴板下载图片 |
 | `POST /display-scale` | 主机显示缩放调整 |
+| `GET /file-transfer/<id>/<index>`（47984，需客户端证书） | 拉取主机复制的文件（支持 `Range` 续传） |
+| `POST /file-transfer/chunk/<ticket>`（47984） | 回传客户端复制的文件分块 |
 
 ## 已知限制
 
@@ -252,7 +256,8 @@ HTTP 侧接口：
 - **系统无 GPU 时不支持**：设备管理器禁用显卡后 D3D 设备无法建立，软件解码即使解出帧也无法上屏；
 - **安装包未做代码签名**：SmartScreen 会提示「未知发布者」，选择「仍要运行」即可（正在申请 SignPath / Azure Trusted Signing）；
 - **日志在 `%LOCALAPPDATA%\MoonlightForPC`**：安装目录（Program Files）普通权限不可写，从 1.1.75 起不再往那里写日志；
-- **多地址暂不支持手动清理**：换 IP 后旧地址会保留为备选，暂需手改 `hosts.json` 删除；串流中途断线不会自动切到备选地址（退出重进即可）。
+- **多地址**：换 IP 后旧地址会保留为备选，可在「电脑详情」里逐条删除；串流中途断线不会自动切到备选地址（退出重进即可）。
+- **文件传输**：需主机为 Foundation Sunshine（含 `file_transfer`）且 `clipboard_sync` 开启、Panel agent 在运行；单批默认上限 1 GB（设置里可改，0 = 不限制）；客户端侧目录结构完整保留，主机端目录取决于 Panel 实现；尚未提供传输面板/取消（粘贴后可点系统复制窗口的取消，或等 Explorer 取消）。
 - **设置保存在三个候选位置**：`%LOCALAPPDATA%\MoonlightForPC` → `%TEMP%\MoonlightForPC` → 程序目录，取第一个可写的。
 
 ## 路线图
