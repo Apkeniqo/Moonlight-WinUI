@@ -261,7 +261,9 @@ public sealed partial class MainWindow : Window
                 work.Y + (work.Height - h) / 2,
                 w,
                 h);
-            _openStartRect = ScaleRect(_openTargetRect, 0.94);
+            // 不再用 94% 起点：逐帧 SetWindowPos/MoveAndResize 会让窗口
+            // 每帧重排一次，看起来像"整个窗口消失又重新出现"。
+            _openStartRect = _openTargetRect;
 
             // 先以 94% 尺寸出现，Loaded 后再展开到 100%（类似 Microsoft Store 的窗口展开）
             ApplyRectNow(_openStartRect);
@@ -335,7 +337,10 @@ public sealed partial class MainWindow : Window
 
     private static int LerpInt(int a, int b, double t) => (int)Math.Round(a + (b - a) * t);
 
-    /// <summary>94% → 100% 展开（200ms，ease-out cubic），窗口内容跟着一起长出来。</summary>
+    /// <summary>
+    /// 打开动画：逐帧 MoveAndResize 在 WinUI 3 上会引发整窗重排（视觉上是"闪一下/消失再出现"），
+    /// 这里改成一次性收敛到目标矩形。要恢复展开效果时再把 <see cref="_openAnimating"/> 那段打开。
+    /// </summary>
     private void StartOpenAnimation()
     {
         if (_openAnimating)
@@ -344,6 +349,12 @@ public sealed partial class MainWindow : Window
         }
         _openAnimating = true;
         LogActualRect("open animation start");
+        ApplyRectNow(_openTargetRect);
+        LogDiag("open animation done（一次性定位，无逐帧动画）");
+        return;
+#pragma warning disable CS0162
+        // ---- 以下为旧的 94% → 100% 逐帧展开实现，保留备查 ----
+        {
 
         var start = _openStartRect;
         var target = _openTargetRect;
@@ -380,6 +391,8 @@ public sealed partial class MainWindow : Window
             }
         };
         timer.Start();
+        }
+#pragma warning restore CS0162
     }
 
     // ---------------- 设备卡片 ----------------
