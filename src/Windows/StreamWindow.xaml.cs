@@ -1795,57 +1795,98 @@ public sealed partial class StreamWindow : Window
     /// 下载\Moonlight For PC\&lt;主机&gt;-&lt;时间&gt;，进度用画面内 toast 提示。
     /// 协议见 foundation-sunshine src/file_transfer/file_transfer.h。
     /// </summary>
-    private async Task ReceiveHostFilesAsync(string json)
+    /// <summary>
+    /// 主机推来的文件 offer（剪贴板帧 kind=4）：<b>不预先落盘</b>，只把文件名/大小登记成
+    /// 剪贴板里的「虚拟文件」（CFSTR_FILEDESCRIPTORW）；用户在自己这边粘贴时，
+    /// 系统才逐个请求内容，我们那时才从主机下载（CFSTR_FILECONTENTS 延迟渲染）。
+    /// 协议见 foundation-sunshine src/file_transfer/file_transfer.h。
+    /// </summary>
+    private Task ReceiveHostFilesAsync(string json)
     {
-        if (_fileTransferBusy)
-        {
-            ChildDiag("file transfer：上一批还在接收，忽略新 offer");
-            _video.SetToast("正在接收上一批文件，请稍候", 3000);
-            return;
-        }
-
         if (!FileTransfer.TryParseOffer(json, out var offer, out var parseError))
         {
             ChildDiag($"file transfer：offer 解析失败（{parseError}）");
-            return;
+            return Task.CompletedTask;
         }
 
-        _fileTransferBusy = true;
         try
         {
-            var dir = FileTransfer.CreateTargetDir(_host);
-            ChildDiag($"file transfer ← host offer id={offer.Id[..8]}… files={offer.Files.Count} " +
-                      $"total={offer.TotalSize} dir={dir}");
-            _video.SetToast($"正在接收 {offer.Label}…", 3000);
+            // 加到剪贴板的顺序 → offer.files 原始索引（目录条目跳过）
+            var sourceIndexes = new List<int>();
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            var result = await FileTransfer.DownloadAsync(
-                offer,
-                _host,
-                _settings.HostPort - 5,
-                dir,
-                progress => DispatcherQueue.TryEnqueue(() => _video.SetToast(progress, 2500))).ConfigureAwait(true);
-
-            ChildDiag($"file transfer：success={result.Success} files={result.SavedFiles} " +
-                      $"bytes={result.SavedBytes} msg={result.Message}");
-
-            if (result.Success)
+            var clipboard = new VirtualFileDataObject(index =>
             {
-                _video.SetToast($"{result.Message} → 下载\\Moonlight For PC\\{System.IO.Path.GetFileName(dir)}", 6000);
-            }
-            else
+                if (index < 0 || index >= sourceIndexes.Count)
+                {
+                    return string.Empty;
+                }
+
+                try
+                {
+                    var path = FileTransfer.MaterializeFile(
+                        offer, sourceIndexes[index], _host, _settings.HostPort - 5);
+                    ChildDiag($"file transfer：粘贴取文件 #{sourceIndexes[index]} → " +
+                              (path.Length > 0 ? path : "失败"));
+                    return path;
+                }
+                catch (Exception ex)
+                {
+                    ChildDiag($"file transfer：粘贴取文件异常 {ex.Message}");
+                    return string.Empty;
+                }
+            });
+
+            for (var i = 0; i < offer.Files.Count; i++)
             {
-                _video.SetToast(result.Message, 6000);
+                var entry = offer.Files[i];
+                if (entry.Dir)
+                {
+                    continue;
+                }
+
+                var name = System.IO.Path.GetFileName(entry.Path.Replace('\\', '/'));
+                if (string.IsNullOrWhiteSpace(name))
+                {
+                    continue;
+                }
+
+                // 资源管理器只按扁平文件名粘贴，同名的加序号
+                var unique = name;
+                var n = 2;
+                while (!used.Add(unique))
+                {
+                    var stem = System.IO.Path.GetFileNameWithoutExtension(name);
+                    var ext = System.IO.Path.GetExtension(name);
+                    unique = $"{stem} ({n++}){ext}";
+                }
+
+                sourceIndexes.Add(i);
+                clipboard.Add(unique, entry.Size, DateTime.Now);
             }
+
+            if (clipboard.Count == 0)
+            {
+                ChildDiag("file transfer：offer 里没有可粘贴的文件");
+                return Task.CompletedTask;
+            }
+
+            var ok = clipboard.SetClipboard();
+            ChildDiag($"file transfer ← host offer id={offer.Id[..8]}… files={clipboard.Count} " +
+                      $"clipboard={ok}");
+            _video.SetToast(
+                ok
+                    ? $"主机发来 {offer.Label}，粘贴时开始传输（Ctrl+V）"
+                    : "主机发来文件，但放入剪贴板失败",
+                5000);
         }
         catch (Exception ex)
         {
-            ChildDiag($"file transfer：异常 {ex.Message}");
-            _video.SetToast("接收文件失败：" + ex.Message, 5000);
+            ChildDiag($"file transfer：放剪贴板异常 {ex.Message}");
+            _video.SetToast("接收文件信息失败：" + ex.Message, 5000);
         }
-        finally
-        {
-            _fileTransferBusy = false;
-        }
+
+        return Task.CompletedTask;
     }
 
     private static void ChildDiag(string text)

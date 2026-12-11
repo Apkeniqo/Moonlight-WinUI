@@ -277,6 +277,69 @@ internal static class FileTransfer
         return new DownloadResult(true, savedFiles, savedBytes, summary);
     }
 
+    /// <summary>
+    /// 取 offer 里第 <paramref name="offerIndex"/> 个文件的字节到临时文件，返回路径。
+    /// 这是「粘贴时下载」的落点：资源管理器请求 CFSTR_FILECONTENTS 时才调用，
+    /// 文件落盘位置由用户粘贴到哪决定，不预先写进「下载」。
+    /// </summary>
+    public static string MaterializeFile(
+        FileTransferOffer offer,
+        int offerIndex,
+        string host,
+        int httpsPort)
+    {
+        if (offerIndex < 0 || offerIndex >= offer.Files.Count)
+        {
+            return string.Empty;
+        }
+
+        var entry = offer.Files[offerIndex];
+        var rel = SafeRelativePath(entry.Path);
+        if (rel.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        var cert = CredStore.CrtPath;
+        var key = CredStore.KeyPath;
+        if (!File.Exists(cert) || !File.Exists(key))
+        {
+            return string.Empty;
+        }
+
+        var cacheDir = Path.Combine(Path.GetTempPath(), "MoonlightFileTransfer", offer.Id);
+        Directory.CreateDirectory(cacheDir);
+
+        var name = Path.GetFileName(rel.Replace('/', Path.DirectorySeparatorChar));
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            name = offerIndex.ToString();
+        }
+
+        var dest = Path.Combine(cacheDir, $"{offerIndex}-{name}");
+
+        // 已经取过且大小对上就直接复用（同一个文件可能被粘贴多次）
+        if (File.Exists(dest) && (entry.Size <= 0 || new FileInfo(dest).Length == entry.Size))
+        {
+            return dest;
+        }
+
+        if (File.Exists(dest))
+        {
+            TryDelete(dest);
+        }
+
+        var route = $"/api/v1/file-transfer/{offer.Id}/{offerIndex}";
+        var status = NativeTls.DownloadToFile(host, httpsPort, route, cert, key, 0, dest, out var error);
+        if (status != 200 && status != 206)
+        {
+            TryDelete(dest);
+            return string.Empty;
+        }
+
+        return dest;
+    }
+
     public static string FormatSize(long bytes)
     {
         if (bytes < 1024)
