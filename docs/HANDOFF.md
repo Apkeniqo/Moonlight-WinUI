@@ -1141,3 +1141,29 @@ app cards: availH=333 rowGap=30 rows=2 coverH=103 coverW=73 slotH=151 panelH=332
   现在三处统一 1000，且只在值真的变化时才写回。
 - **行尾教训**：用脚本批量改 C# 时 `io.open(...).read()` 会把 CRLF 折叠成 LF，
   必须按二进制读写或事后统一还原（本次已修复并单独提交）。
+
+### 9.y 1.1.77.x 文件传输（虚拟剪贴板，1.1.77.20）
+
+**方向**：主机复制文件 → 客户端粘贴（已通）；客户端复制 → 主机粘贴（kind 4/5 + chunk POST，已实现，主机构建需带 Panel）。
+
+**最终方案**（多轮试错后的结论）：
+
+- 剪贴板用**虚拟文件**（`CFSTR_FILEDESCRIPTORW` + `CFSTR_FILECONTENTS` 延迟渲染），**不预先下载**；
+  粘贴时 Explorer 读我们的 `IStream` 才开始从主机拉数据（`GET /api/v1/file-transfer/<id>/<index>`，走 `PT_DownloadOpen/Read`）。
+- 实现文件：`src/Interop/WindowsVirtualClipboard.cs`（**移植自 Osmium，MIT**）、`src/Streaming/HostDownloadStream.cs`、`src/Interop/IDataObjectAsyncCapability.cs`。
+- 关键坑（都已修，按出现顺序）：
+  1. `FILEDESCRIPTORW` 必须包含 **POINTL**（漏了 8 字节 → 后续字段整体错位）
+  2. **`FD_UNICODE = 0x80000000`**（不是 `0x80`），否则文件名按 ANSI 解释 → 粘贴无反应
+  3. `EnumFormatEtc` 必须用系统 **`SHCreateStdEnumFmtEtc`**（托管枚举器跨进程封送不可靠 → Shell 只看得到 DropEffect）
+  4. **每个文件一条 `FileContents`**（只列一条时 Shell 只复制第一个文件）
+  5. `IStream::Stat` 必须返回真实 `cbSize`，否则报“磁盘空间不足”
+  6. 放完剪贴板用 **`OleIsCurrentClipboard`** 校验（Shell 会缓存旧对象，对应 GameViewer 的 `clipboard_object_mismatch`）
+  7. `RemoteFileStream` 从**网络流**读会阻塞 Shell；`Stat`/`Seek` 要支持 `STREAM_SEEK_END` 探测
+- **不要再用 `OpenClipboard + SetClipboardData(CF_HDROP)`**：那条路 `IsClipboardFormatAvailable=True` 但 Explorer 粘贴无反应（本案实测），说明裸 HDROP 写入在本机不可靠。虚拟文件失败时才回退。
+- **目录**：描述符里目录条目 `flags=0x80000004`、`fileAttributes=0x10`，`cFileName` 写反斜杠相对路径；虚拟剪贴板本身可表达目录树。
+
+**逆向参考（只取结构事实，不复用代码）**：网易 GameViewer（C++/Qt5）用 `CliprdrDataObject : IDataObject` + `fmt_filedesc`/`fmt_filecontents`/`fmt_hdrop` 三格式 + 分段确认（`desc_segment`/`segment_id`）+ `clear_broken_clipboard_object`；无 `IFileOperation`，其“系统复制窗口”就是 Explorer 自己的复制对话框。
+
+**死代码清理**：删除 `VirtualFileDataObject.cs`、`StreamToIStream.cs`、`FileDropClipboard.cs`、`TaskbarProgress.cs`、`ClipboardHdropObject.cs`、`NetworkIStream.cs`，以及 `FileTransfer` 里的预下载方法；`pairtls` 的 `PT_DownloadToFile` 暂留（未调用，作为备用底层能力）。
+
+**未做**：下载阶段的“传输面板 + Esc 取消 + `.part` 续传”；客户端→主机的多文件/目录还原验证（协议已发相对路径与目录条目，主机 Panel 会建目录）。
