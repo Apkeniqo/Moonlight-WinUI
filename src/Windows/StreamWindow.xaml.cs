@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI;
@@ -230,10 +231,26 @@ public sealed partial class StreamWindow : Window
             }
         };
 
+        // 本地复制文件 → 通知主机（客户端→主机方向的原生剪贴板文件传输）
+        try
+        {
+            Clipboard.ContentChanged += OnClipboardContentChanged;
+        }
+        catch
+        {
+        }
+
         // 关窗先解锁（恢复系统指针），再 MS_Stop / ML_Close，别把主机会话挂着
         Closed += (_, _) =>
         {
             _closed = true;
+            try
+            {
+                Windows.ApplicationModel.DataTransfer.Clipboard.ContentChanged -= OnClipboardContentChanged;
+            }
+            catch
+            {
+            }
             ExitPointerLock("window closed");
             _perfTimer.Stop();
             _perfTimer.Tick -= PerfTimer_Tick;
@@ -1749,8 +1766,19 @@ public sealed partial class StreamWindow : Window
             }
             if (kind == 4)
             {
-                // 主机复制的文件（foundation-sunshine 文件传输 offer）：后台拉到「下载」目录
+                // 主机复制的文件（offer）：放进剪贴板，粘贴时才传输。
+                // 期间抑制剪贴板监听，避免把主机推来的列表又当成"本地复制"发回去（回环）
+                _suppressFileOfferUntil = DateTime.UtcNow.AddSeconds(4);
                 _ = ReceiveHostFilesAsync(System.Text.Encoding.UTF8.GetString(payload));
+                return;
+            }
+            if (kind == 5)
+            {
+                // 主机粘贴了我们在客户端复制的文件：按 offset 读本地文件并 POST 回去
+                var request = System.Text.Encoding.UTF8.GetString(payload);
+                var host = _host;
+                var httpsPort = _settings.HostPort - 5;
+                _ = Task.Run(() => HostFileOffer.HandleChunkRequest(request, host, httpsPort));
                 return;
             }
 
@@ -1795,10 +1823,61 @@ public sealed partial class StreamWindow : Window
     /// 下载\Moonlight For PC\&lt;主机&gt;-&lt;时间&gt;，进度用画面内 toast 提示。
     /// 协议见 foundation-sunshine src/file_transfer/file_transfer.h。
     /// </summary>
+    private DateTime _suppressFileOfferUntil = DateTime.MinValue;
+
     /// <summary>
-    /// 主机推来的文件 offer（剪贴板帧 kind=4）：<b>不预先落盘</b>，只把文件名/大小登记成
-    /// 剪贴板里的「虚拟文件」（CFSTR_FILEDESCRIPTORW）；用户在自己这边粘贴时，
-    /// 系统才逐个请求内容，我们那时才从主机下载（CFSTR_FILECONTENTS 延迟渲染）。
+    /// 本地剪贴板里出现文件时，把列表发给主机（剪贴板帧 kind=4，客户端→主机方向）。
+    /// 主机粘贴时再通过 kind=5 逐块来取，所以这里只发元数据，不传内容。
+    /// </summary>
+    private async void OnClipboardContentChanged(object? sender, object e)
+    {
+        try
+        {
+            if (_closed || _suppressClipboardSend || DateTime.UtcNow < _suppressFileOfferUntil)
+            {
+                return;
+            }
+
+            var content = Clipboard.GetContent();
+            if (content is null || !content.Contains(StandardDataFormats.StorageItems))
+            {
+                return;
+            }
+
+            var items = await content.GetStorageItemsAsync();
+            if (items is null || items.Count == 0)
+            {
+                return;
+            }
+
+            HostFileOffer.Logger ??= ChildDiag;
+            HostFileOffer.MaxTotalBytes = _settings.FileTransferMaxMb <= 0
+                ? 0
+                : (long)_settings.FileTransferMaxMb * 1024 * 1024;
+            var ok = await HostFileOffer.PublishAsync(items);
+            ChildDiag($"file offer → host ok={ok} items={items.Count}");
+            if (ok)
+            {
+                if (_settings.FileTransferNotifySuccess)
+                {
+                    _video.SetToast($"客户端成功复制{items.Count}个文件，粘贴时开始传输", 3000);
+                }
+            }
+            else if (_settings.FileTransferMaxMb > 0)
+            {
+                _video.SetToast($"文件大小超过设定值（{_settings.FileTransferMaxMb}MB），将不会复制", 5000);
+            }
+        }
+        catch (Exception ex)
+        {
+            ChildDiag($"file offer：监听异常 {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 主机推来的文件 offer（剪贴板帧 kind=4）：<b>不预先落盘</b>，只在剪贴板里登记文件名/大小
+    /// （CF_HDROP 延迟渲染）；用户在自己这边粘贴时，系统才发 WM_RENDERFORMAT，
+    /// 我们那时才从主机下载并交出真实路径。
     /// 协议见 foundation-sunshine src/file_transfer/file_transfer.h。
     /// </summary>
     private Task ReceiveHostFilesAsync(string json)
@@ -1811,74 +1890,106 @@ public sealed partial class StreamWindow : Window
 
         try
         {
-            // 加到剪贴板的顺序 → offer.files 原始索引（目录条目跳过）
-            var sourceIndexes = new List<int>();
-            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            var clipboard = new VirtualFileDataObject(index =>
+            // 大小上限：超过设置值（默认 1 GB）整批忽略。大文件要传完才能粘贴，
+            // 临时目录也吃不消，直接丢弃 + 提示比默默占满磁盘更可控。
+            var maxMb = _settings.FileTransferMaxMb;
+            if (maxMb > 0)
             {
-                if (index < 0 || index >= sourceIndexes.Count)
+                long total = offer.TotalSize;
+                if (total <= 0)
                 {
-                    return string.Empty;
+                    foreach (var f in offer.Files)
+                    {
+                        total += f.Size;
+                    }
                 }
 
-                try
+                var limit = (long)maxMb * 1024 * 1024;
+                if (total > limit)
                 {
-                    var path = FileTransfer.MaterializeFile(
-                        offer, sourceIndexes[index], _host, _settings.HostPort - 5);
-                    ChildDiag($"file transfer：粘贴取文件 #{sourceIndexes[index]} → " +
-                              (path.Length > 0 ? path : "失败"));
-                    return path;
+                    ChildDiag($"file transfer：忽略 offer id={offer.Id[..8]}… 大小 {total} 字节，" +
+                              $"超过上限 {maxMb} MB");
+                    _video.SetToast($"文件大小超过设定值（{maxMb}MB），将不会复制", 6000);
+                    return Task.CompletedTask;
                 }
-                catch (Exception ex)
-                {
-                    ChildDiag($"file transfer：粘贴取文件异常 {ex.Message}");
-                    return string.Empty;
-                }
-            });
+            }
+
+            // 相对路径 → offer 索引（目录条目也要登记，粘贴时按原文件夹树还原）
+            var indexByRel = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var clipboardItems = new List<(string RelPath, bool IsDir)>();
+            var fileCount = 0;
 
             for (var i = 0; i < offer.Files.Count; i++)
             {
                 var entry = offer.Files[i];
-                if (entry.Dir)
+                var rel = entry.Path.Replace('\\', '/').Trim('/');
+                if (rel.Length == 0 || !indexByRel.TryAdd(rel, i))
                 {
                     continue;
                 }
 
-                var name = System.IO.Path.GetFileName(entry.Path.Replace('\\', '/'));
-                if (string.IsNullOrWhiteSpace(name))
+                clipboardItems.Add((rel, entry.Dir));
+                if (!entry.Dir)
                 {
-                    continue;
+                    fileCount++;
                 }
-
-                // 资源管理器只按扁平文件名粘贴，同名的加序号
-                var unique = name;
-                var n = 2;
-                while (!used.Add(unique))
-                {
-                    var stem = System.IO.Path.GetFileNameWithoutExtension(name);
-                    var ext = System.IO.Path.GetExtension(name);
-                    unique = $"{stem} ({n++}){ext}";
-                }
-
-                sourceIndexes.Add(i);
-                clipboard.Add(unique, entry.Size, DateTime.Now);
             }
 
-            if (clipboard.Count == 0)
+            if (fileCount == 0)
             {
                 ChildDiag("file transfer：offer 里没有可粘贴的文件");
                 return Task.CompletedTask;
             }
 
-            var ok = clipboard.SetClipboard();
-            ChildDiag($"file transfer ← host offer id={offer.Id[..8]}… files={clipboard.Count} " +
-                      $"clipboard={ok}");
-            _video.SetToast(
-                ok
-                    ? $"主机发来 {offer.Label}，粘贴时开始传输（Ctrl+V）"
-                    : "主机发来文件，但放入剪贴板失败",
-                5000);
+            // 只放虚拟剪贴板，**不预先下载**：Explorer 粘贴时才通过 RemoteFileStream
+            // 按需从主机拉数据（HostDownloadStream），它自己的复制窗口就是进度条。
+            WindowsVirtualClipboard.Logger = ChildDiag;
+
+            var host = _host;
+            var httpsPort = _settings.HostPort - 5;
+            var notify = _settings.FileTransferNotifySuccess;
+            var files = fileCount;
+
+            var clipboard = new WindowsVirtualClipboard();
+            foreach (var (rel, isDir) in clipboardItems)
+            {
+                if (!indexByRel.TryGetValue(rel, out var idx))
+                {
+                    continue;
+                }
+
+                var entry = offer.Files[idx];
+                if (entry.Dir)
+                {
+                    clipboard.Add(rel, 0, true);
+                    continue;
+                }
+
+                var fileIndex = idx;
+                var fileSize = entry.Size;
+                clipboard.Add(rel, fileSize, false, null, () => new HostDownloadStream(
+                    host,
+                    httpsPort,
+                    $"/api/v1/file-transfer/{offer.Id}/{fileIndex}",
+                    fileSize));
+            }
+
+            ChildDiag($"file transfer：虚拟剪贴板 entries={clipboardItems.Count} files={files}");
+            var hr = clipboard.Publish();
+
+            if (hr != 0)
+            {
+                ChildDiag($"file transfer：虚拟剪贴板失败（hr=0x{hr:X8}）");
+                _video.SetToast("放入剪贴板失败，请复制文件后重试", 5000);
+            }
+            else if (notify)
+            {
+                _video.SetToast($"主机端成功复制{files}个文件，粘贴时开始传输", 5000);
+            }
+
+
+
+
         }
         catch (Exception ex)
         {

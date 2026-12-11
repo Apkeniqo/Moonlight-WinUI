@@ -1429,6 +1429,36 @@ extern "C" __declspec(dllexport) int MS_SendClipboardRef(const char* json, int l
     return rc;
 }
 
+// 文件列表（offer JSON）发到主机：kind 4。协议见 foundation-sunshine
+// src/file_transfer/file_transfer.h —— 客户端复制的文件，主机粘贴时再逐块来取。
+// （MLC 的 Limelight.h 只定义到 kind 3，kind 4 是 foundation-sunshine 新增的）
+extern "C" __declspec(dllexport) int MS_SendClipboardFileOffer(const char* json, int length)
+{
+    if (!json || length <= 0)
+    {
+        return -1;
+    }
+
+    if (length > 60000)
+    {
+        SLog("剪贴板：文件列表 JSON 太大（%d 字节），跳过", length);
+        return -2;
+    }
+
+    std::vector<uint8_t> payload((size_t)length + 10);
+    payload[0] = 1;                          // version
+    payload[1] = 4;                          // kind = file transfer offer
+    const uint32_t token = (uint32_t)GetTickCount();
+    const uint32_t len = (uint32_t)length;
+    memcpy(payload.data() + 2, &token, 4);
+    memcpy(payload.data() + 6, &len, 4);
+    memcpy(payload.data() + 10, json, (size_t)length);
+
+    const int rc = LiSendClipboardData(payload.data(), (int)payload.size());
+    SLog("剪贴板：发送文件列表 %d 字节 → rc=%d", length, rc);
+    return rc;
+}
+
 void ClLogMessage(const char* format, ...)
 {
     char text[2048] = {};

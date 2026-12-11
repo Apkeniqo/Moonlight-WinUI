@@ -45,6 +45,19 @@ public sealed partial class MainWindow : Window
 
     /// <summary>主窗口实例（串流窗口要在这里弹错误提示）。</summary>
     public static MainWindow? Instance { get; private set; }
+
+    /// <summary>主窗口的 HWND（任务栏进度条要挂在有任务栏按钮的窗口上）。</summary>
+    public IntPtr TaskbarHwnd()
+    {
+        try
+        {
+            return WinRT.Interop.WindowNative.GetWindowHandle(this);
+        }
+        catch
+        {
+            return IntPtr.Zero;
+        }
+    }
     private FrameworkElement? _activePage;
     private bool _settingsReady;
     private int _cardRowsRetries;   // 面板没生成时的有限重试次数
@@ -1934,6 +1947,11 @@ public sealed partial class MainWindow : Window
         AboutVersionText.Text = $"本体版本 v{AppVersion.Current}";
 
         BitrateBox.Value = Math.Clamp(_settings.BitrateKbps / 1000.0, 5, 1000);
+        FileTransferMaxBox.Value = Math.Clamp(_settings.FileTransferMaxMb, 0, 1048576);
+        FileTransferNotifySwitch.IsOn = _settings.FileTransferNotifySuccess;
+        FileTransferMaxText.Text = _settings.FileTransferMaxMb <= 0
+            ? "不限制"
+            : $"{_settings.FileTransferMaxMb} MB";
         MouseSensitivitySlider.Value = Math.Clamp(_settings.MouseSensitivity, 0.3, 2.0);
         MouseSensitivityText.Text = $"{_settings.MouseSensitivity:F2}×";
         CodecBox.SelectedIndex = Math.Clamp(_settings.Codec, 0, 4);
@@ -2016,6 +2034,37 @@ public sealed partial class MainWindow : Window
         _settings.MouseSensitivity = Math.Round(e.NewValue, 2);
         MouseSensitivityText.Text = $"{_settings.MouseSensitivity:F2}×";
         PersistSettings($"指针灵敏度 {_settings.MouseSensitivity:F2}×");
+    }
+
+    private void FileTransferNotifySwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (FileTransferNotifySwitch is null)
+        {
+            return;
+        }
+
+        _settings.FileTransferNotifySuccess = FileTransferNotifySwitch.IsOn;
+        _settings.Save();
+        LogDiag($"文件传输成功提示：{FileTransferNotifySwitch.IsOn}");
+    }
+
+    private void FileTransferMaxBox_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs e)
+    {
+        if (double.IsNaN(e.NewValue))
+        {
+            return;
+        }
+
+        var mb = (int)Math.Clamp(e.NewValue, 0, 1048576);
+        if (mb == _settings.FileTransferMaxMb)
+        {
+            return;
+        }
+
+        _settings.FileTransferMaxMb = mb;
+        FileTransferMaxText.Text = mb <= 0 ? "不限制" : $"{mb} MB";
+        _settings.Save();
+        LogDiag($"文件传输上限：{mb} MB");
     }
 
     private void BitrateBox_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs e)
@@ -2345,6 +2394,8 @@ public sealed partial class MainWindow : Window
         ReverseScrollSwitch.IsOn = defaults.ReverseScroll;
         ClipboardImageSwitch.IsOn = defaults.ClipboardImageSync;
         PerfOverlaySwitch.IsOn = defaults.ShowPerformanceOverlay;
+        FileTransferMaxBox.Value = defaults.FileTransferMaxMb;
+        FileTransferNotifySwitch.IsOn = defaults.FileTransferNotifySuccess;
         OverlayOpacitySlider.Value = defaults.OverlayOpacity * 100;
         OverlayPositionBox.SelectedIndex = 0;
         KeepAwakeSwitch.IsOn = defaults.KeepAwake;
@@ -2364,6 +2415,8 @@ public sealed partial class MainWindow : Window
         _settings.ClipboardImageSync = defaults.ClipboardImageSync;
         _settings.AppCardRows = defaults.AppCardRows;
         _settings.ShowPerformanceOverlay = defaults.ShowPerformanceOverlay;
+        _settings.FileTransferMaxMb = defaults.FileTransferMaxMb;
+        _settings.FileTransferNotifySuccess = defaults.FileTransferNotifySuccess;
         _settings.HideRemoteCursor = defaults.HideRemoteCursor;
         _settings.OverlayOpacity = defaults.OverlayOpacity;
         _settings.OverlayPosition = defaults.OverlayPosition;

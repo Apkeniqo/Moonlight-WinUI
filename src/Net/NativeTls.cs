@@ -269,6 +269,120 @@ internal static class NativeTls
         }
     }
 
+    /// <summary>
+    /// 回答主机的分块请求（客户端→主机方向的文件传输）：
+    /// <c>POST /api/v1/file-transfer/chunk/&lt;ticket&gt;</c>，body 是从 offset 起的字节。
+    /// 读不到文件时用空 body + <c>X-File-Transfer-Error</c> 头告知主机。
+    /// </summary>
+    public static bool TryPostChunk(
+        string host, int port, string ticket, byte[] body, string? errorWord, out string error)
+    {
+        error = string.Empty;
+
+        try
+        {
+            var route = "/api/v1/file-transfer/chunk/" + ticket;
+            var headers = errorWord is { Length: > 0 }
+                ? "X-File-Transfer-Error: " + errorWord + "\r\n"
+                : null;
+
+            var buffer = new byte[4096];
+            var errorBuffer = new byte[1024];
+            ApplyHostPin(host, port);
+
+            var length = PT_Request("POST", host, port, route, CredStore.CrtPath, CredStore.KeyPath,
+                body.Length > 0 ? "application/octet-stream" : null, headers,
+                body.Length > 0 ? body : null, body.Length, buffer, buffer.Length,
+                errorBuffer, errorBuffer.Length);
+
+            if (length < 0)
+            {
+                error = Encoding.UTF8.GetString(errorBuffer).TrimEnd('\0');
+                return false;
+            }
+
+            return true;
+        }
+        catch (DllNotFoundException)
+        {
+            error = "pairtls.dll 缺失";
+            return false;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            error = "pairtls.dll 版本过旧（没有 PT_Request）";
+            return false;
+        }
+    }
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    private static extern IntPtr PT_DownloadOpen(
+        string host, int port, string target, string certPath, string keyPath,
+        byte[] errOut, int errCap);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int PT_DownloadRead(IntPtr handle, byte[] buffer, int length);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void PT_DownloadClose(IntPtr handle);
+
+    /// <summary>打开一个流式下载（剪贴板虚拟文件的 IStream 用）。失败返回 IntPtr.Zero。</summary>
+    public static IntPtr DownloadOpen(
+        string host, int port, string target, string certPath, string keyPath, out string error)
+    {
+        error = string.Empty;
+        var errorBuffer = new byte[1024];
+
+        try
+        {
+            ApplyHostPin(host, port);
+            var handle = PT_DownloadOpen(host, port, target, certPath, keyPath,
+                errorBuffer, errorBuffer.Length);
+            if (handle == IntPtr.Zero)
+            {
+                error = Encoding.UTF8.GetString(errorBuffer).TrimEnd('\0');
+            }
+
+            return handle;
+        }
+        catch (DllNotFoundException)
+        {
+            error = "pairtls.dll 缺失";
+            return IntPtr.Zero;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            error = "pairtls.dll 版本过旧（没有 PT_DownloadOpen）";
+            return IntPtr.Zero;
+        }
+    }
+
+    public static int DownloadRead(IntPtr handle, byte[] buffer, int length)
+    {
+        try
+        {
+            return PT_DownloadRead(handle, buffer, length);
+        }
+        catch
+        {
+            return -1;
+        }
+    }
+
+    public static void DownloadClose(IntPtr handle)
+    {
+        try
+        {
+            if (handle != IntPtr.Zero)
+            {
+                PT_DownloadClose(handle);
+            }
+        }
+        catch
+        {
+        }
+    }
+
     public static bool TryGet(
         string host, int port, string target, string certPath, string keyPath,
         out string body, out string error)
@@ -305,45 +419,5 @@ internal static class NativeTls
         }
     }
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
-    private static extern int PT_DownloadToFile(
-        string host, int port, string target, string certPath, string keyPath,
-        ulong fromOffset, string filePath, byte[] errOut, int errCap);
 
-    /// <summary>
-    /// 流式下载到本地文件（文件传输用）：正文直接写盘，不在内存里堆整个文件。
-    /// <paramref name="fromOffset"/> &gt; 0 时按断点续传发 Range 请求（服务端 206）。
-    /// 返回 HTTP 状态码（200 / 206 = 成功），失败返回 -1 并给出错误文本。
-    /// </summary>
-    public static int DownloadToFile(
-        string host, int port, string target, string certPath, string keyPath,
-        ulong fromOffset, string filePath, out string error)
-    {
-        error = string.Empty;
-        var errorBuffer = new byte[1024];
-
-        try
-        {
-            ApplyHostPin(host, port);
-            var status = PT_DownloadToFile(host, port, target, certPath, keyPath,
-                fromOffset, filePath, errorBuffer, errorBuffer.Length);
-
-            if (status < 0)
-            {
-                error = Encoding.UTF8.GetString(errorBuffer).TrimEnd('\0');
-            }
-
-            return status;
-        }
-        catch (DllNotFoundException)
-        {
-            error = "pairtls.dll 缺失";
-            return -1;
-        }
-        catch (EntryPointNotFoundException)
-        {
-            error = "pairtls.dll 版本过旧（没有 PT_DownloadToFile）";
-            return -1;
-        }
-    }
 }

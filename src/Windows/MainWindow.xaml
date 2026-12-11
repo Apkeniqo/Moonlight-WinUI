@@ -278,6 +278,23 @@
                     </StackPanel>
 
                     <StackPanel Orientation="Horizontal" Spacing="12">
+                        <TextBlock Text="文件传输上限" Width="110" VerticalAlignment="Center" />
+                        <NumberBox x:Name="FileTransferMaxBox" Width="200" Minimum="0" Maximum="1048576"
+                                   SmallChange="256" SpinButtonPlacementMode="Compact"
+                                   ValueChanged="FileTransferMaxBox_ValueChanged" />
+                        <TextBlock x:Name="FileTransferMaxText" VerticalAlignment="Center" Opacity="0.8"
+                                   Text="1024 MB" />
+                    </StackPanel>
+                    <TextBlock Text="主机发来的文件超过该大小会被直接忽略；0 = 不限制"
+                               Opacity="0.55" FontSize="12" Margin="0,-8,0,0" />
+
+                    <ToggleSwitch x:Name="FileTransferNotifySwitch" Header="文件传输成功提示"
+                                  OnContent="开启" OffContent="关闭"
+                                  Toggled="FileTransferNotifySwitch_Toggled" />
+                    <TextBlock Text="只影响「已通知主机可粘贴 / 主机发来文件」这类成功提示；超过上限的提示始终显示"
+                               Opacity="0.55" FontSize="12" Margin="0,-8,0,0" />
+
+                    <StackPanel Orientation="Horizontal" Spacing="12">
                         <TextBlock Text="码率" Width="110" VerticalAlignment="Center" />
                         <NumberBox x:Name="BitrateBox" Width="200" Minimum="1" Maximum="1000"
                                    SpinButtonPlacementMode="Compact" ValueChanged="BitrateBox_ValueChanged" />

@@ -66,6 +66,8 @@ public sealed class VideoSurface : IDisposable
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern int MS_SendClipboardRef(string json, int length);
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int MS_SendClipboardFileOffer(byte[] json, int length);
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern void SUI_SetFullscreen(int fullscreen);
 
 
@@ -777,6 +779,20 @@ public sealed class VideoSurface : IDisposable
         }
 
         return MS_SendClipboardRef(json, json.Length);
+    }
+
+    /// <summary>把文件列表（offer JSON）发给主机（剪贴板 kind=4）。按 UTF-8 字节长度传，中文路径不会截断。</summary>
+    public static int SendClipboardFileOffer(string json)
+    {
+        try
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes(json);
+            return MS_SendClipboardFileOffer(bytes, bytes.Length);
+        }
+        catch
+        {
+            return -1;
+        }
     }
 
     public (int Width, int Height) Size => (_panelWidth, _panelHeight);

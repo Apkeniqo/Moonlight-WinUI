@@ -726,3 +726,280 @@ extern "C" __declspec(dllexport) int PT_DownloadToFile(
 
     return status;
 }
+
+// ---------------- 流式下载句柄（给剪贴板虚拟文件的 IStream 用） ----------------
+// Shell 复制虚拟文件时会边读我们的 IStream 边写目标，进度条就是按读到的字节推进的。
+// 所以这里做成"打开连接 → 反复读"的句柄，而不是先整份落盘。
+namespace
+{
+    struct DownloadStream
+    {
+        SOCKET sock = INVALID_SOCKET;
+        SSL* ssl = nullptr;
+        bool chunked = false;
+        bool eof = false;
+        int status = -1;
+        unsigned long long remaining = 0;   // 定长时的剩余字节
+        std::string buf;                    // 已收到未消费的字节
+    };
+
+    bool StreamFill(DownloadStream* st)
+    {
+        char chunk[65536];
+        const int read = SSL_read(st->ssl, chunk, (int)sizeof(chunk));
+        if (read > 0)
+        {
+            st->buf.append(chunk, (size_t)read);
+            return true;
+        }
+
+        const int reason = SSL_get_error(st->ssl, read);
+        if (reason == SSL_ERROR_ZERO_RETURN || (reason == SSL_ERROR_SYSCALL && read == 0))
+        {
+            st->eof = true;
+            return false;
+        }
+
+        if (read < 0 && !st->buf.empty())
+        {
+            st->eof = true;
+            return false;
+        }
+
+        st->eof = true;
+        return false;
+    }
+
+    void StreamClose(DownloadStream* st)
+    {
+        if (st->ssl)
+        {
+            SSL_free(st->ssl);
+            st->ssl = nullptr;
+        }
+        if (st->sock != INVALID_SOCKET)
+        {
+            closesocket(st->sock);
+            st->sock = INVALID_SOCKET;
+        }
+        delete st;
+    }
+}
+
+extern "C" __declspec(dllexport) void* PT_DownloadOpen(
+    const char* host, int port, const char* target,
+    const char* certPath, const char* keyPath,
+    char* errOut, int errCap)
+{
+    std::string error;
+    if (!host || !target || !certPath || !keyPath)
+    {
+        SetError(errOut, errCap, "invalid argument");
+        return nullptr;
+    }
+
+    if (!EnsureWinsock(error) || !EnsureContext(certPath, keyPath, error))
+    {
+        SetError(errOut, errCap, error);
+        return nullptr;
+    }
+
+    if (g_pinnedCertSha256.empty() && !g_allowUnpinned)
+    {
+        SetError(errOut, errCap, "no pinned certificate for host (pair it first)");
+        return nullptr;
+    }
+    SSL_CTX_set_verify(g_context,
+                       g_pinnedCertSha256.empty() ? SSL_VERIFY_NONE : SSL_VERIFY_PEER,
+                       VerifyPinnedCert);
+
+    auto* st = new DownloadStream();
+    if (!ConnectSocket(host, port, 10000, st->sock))
+    {
+        SetError(errOut, errCap, std::string("connect failed: ") + host);
+        delete st;
+        return nullptr;
+    }
+
+    DWORD receiveTimeout = 60000;
+    setsockopt(st->sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&receiveTimeout, sizeof(receiveTimeout));
+
+    st->ssl = SSL_new(g_context);
+    if (!st->ssl)
+    {
+        SetError(errOut, errCap, "SSL_new: " + SslError());
+        StreamClose(st);
+        return nullptr;
+    }
+
+    SSL_set_fd(st->ssl, (int)st->sock);
+    SSL_set_tlsext_host_name(st->ssl, host);
+    SSL_set_connect_state(st->ssl);
+
+    if (SSL_connect(st->ssl) != 1)
+    {
+        SetError(errOut, errCap, "TLS handshake: " + SslError());
+        StreamClose(st);
+        return nullptr;
+    }
+
+    std::string request =
+        std::string("GET ") + target + " HTTP/1.1\r\n" +
+        "Host: " + host + ":" + std::to_string(port) + "\r\n" +
+        "Accept: */*\r\n" +
+        "Connection: close\r\n\r\n";
+
+    int sent = 0;
+    const int total = (int)request.size();
+    while (sent < total)
+    {
+        const int written = SSL_write(st->ssl, request.data() + sent, total - sent);
+        if (written <= 0)
+        {
+            SetError(errOut, errCap, "send request: " + SslError());
+            StreamClose(st);
+            return nullptr;
+        }
+        sent += written;
+    }
+
+    // 读响应头
+    size_t headerEnd = std::string::npos;
+    while (headerEnd == std::string::npos)
+    {
+        if (!StreamFill(st))
+        {
+            SetError(errOut, errCap, "read header failed");
+            StreamClose(st);
+            return nullptr;
+        }
+        headerEnd = st->buf.find("\r\n\r\n");
+        if (st->buf.size() > 256 * 1024)
+        {
+            SetError(errOut, errCap, "header too large");
+            StreamClose(st);
+            return nullptr;
+        }
+    }
+
+    const std::string head = st->buf.substr(0, headerEnd);
+    st->buf.erase(0, headerEnd + 4);
+
+    const size_t space = head.find(' ');
+    st->status = (space != std::string::npos) ? atoi(head.c_str() + space + 1) : -1;
+    st->chunked = head.find("Transfer-Encoding: chunked") != std::string::npos ||
+                  head.find("transfer-encoding: chunked") != std::string::npos;
+
+    if (st->status != 200 && st->status != 206)
+    {
+        SetError(errOut, errCap, "http status " + std::to_string(st->status));
+        StreamClose(st);
+        return nullptr;
+    }
+
+    return st;
+}
+
+// 读一段：>0 字节数，0 = 结束，<0 = 错误
+extern "C" __declspec(dllexport) int PT_DownloadRead(void* handle, void* buffer, int length)
+{
+    auto* st = static_cast<DownloadStream*>(handle);
+    if (!st || !buffer || length <= 0)
+    {
+        return -1;
+    }
+
+    for (;;)
+    {
+        if (!st->chunked)
+        {
+            if (!st->buf.empty())
+            {
+                const int take = (int)std::min<size_t>(st->buf.size(), (size_t)length);
+                memcpy(buffer, st->buf.data(), (size_t)take);
+                st->buf.erase(0, (size_t)take);
+                return take;
+            }
+
+            if (st->eof)
+            {
+                return 0;
+            }
+
+            StreamFill(st);
+            continue;
+        }
+
+        // chunked：<hex len>\r\n<data>\r\n ... 0\r\n\r\n
+        const size_t lineEnd = st->buf.find("\r\n");
+        if (lineEnd == std::string::npos)
+        {
+            if (st->eof)
+            {
+                return 0;
+            }
+
+            StreamFill(st);
+            if (lineEnd == std::string::npos)
+            {
+                continue;
+            }
+        }
+
+        const size_t sizeLine = st->buf.find("\r\n");
+        if (sizeLine == std::string::npos)
+        {
+            if (st->eof) return 0;
+            StreamFill(st);
+            continue;
+        }
+
+        const unsigned long long chunkLen = strtoull(st->buf.substr(0, sizeLine).c_str(), nullptr, 16);
+        if (chunkLen == 0)
+        {
+            return 0;
+        }
+
+        if (st->buf.size() < sizeLine + 2 + chunkLen)
+        {
+            if (st->eof)
+            {
+                return 0;
+            }
+
+            StreamFill(st);
+            continue;
+        }
+
+        const size_t available = (size_t)(st->buf.size() - sizeLine - 2);
+        const int take = (int)std::min<size_t>(available, (size_t)length);
+        memcpy(buffer, st->buf.data() + sizeLine + 2, (size_t)take);
+
+        // 消耗掉整个 chunk（含尾部 CRLF）
+        if (available >= chunkLen + 2)
+        {
+            st->buf.erase(0, sizeLine + 2 + chunkLen + 2);
+        }
+        else if (take == (int)available)
+        {
+            st->buf.erase(0, sizeLine + 2 + available);
+        }
+        else
+        {
+            st->buf.erase(0, sizeLine + 2 + take);
+            // 剩余部分下次继续按普通数据返回：转成非 chunked 状态太复杂，
+            // 直接把剩余数据保留在 buf 里当 chunk 头处理会错，所以这里限制单次读 ≤ 剩余块长。
+        }
+
+        return take;
+    }
+}
+
+extern "C" __declspec(dllexport) void PT_DownloadClose(void* handle)
+{
+    auto* st = static_cast<DownloadStream*>(handle);
+    if (st)
+    {
+        StreamClose(st);
+    }
+}

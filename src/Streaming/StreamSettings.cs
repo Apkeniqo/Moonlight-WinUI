@@ -64,6 +64,15 @@ public sealed class StreamSettings
     public bool QuitAfterStream { get; set; }
 
     /// <summary>是否记录诊断日志（app.log / childdiag.log / native diag）。关掉可减少磁盘写入。</summary>
+    /// <summary>
+    /// 主机推来的文件超过这个大小（MB）就整批丢弃；0 = 不限制。
+    /// 大文件在临时目录里落盘 + 传完才能粘贴，超过这条线基本没有使用价值，直接忽略更省事。
+    /// </summary>
+    public int FileTransferMaxMb { get; set; } = 1024;
+
+    /// <summary>文件传输成功时是否弹提示（"已通知主机可粘贴 / 主机发来文件"）。超限丢弃提示不受此开关影响。</summary>
+    public bool FileTransferNotifySuccess { get; set; } = true;
+
     public bool EnableLogging { get; set; } = true;
 
     /// <summary>
@@ -177,6 +186,7 @@ public sealed class StreamSettings
 
         BitrateKbps = Math.Clamp(BitrateKbps, 1000, 1000000);
         Codec = Math.Clamp(Codec, 0, 4);
+        FileTransferMaxMb = Math.Clamp(FileTransferMaxMb, 0, 1048576);
         return this;
     }
 
