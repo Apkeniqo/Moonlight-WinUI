@@ -139,6 +139,10 @@ public sealed partial class StreamWindow : Window
             }
         };
         // 试验：用反射设置 ProtectedCursor（Q&A 里说的客户端区域方案）
+        // 诊断日志统一走 DiagLog（%LOCALAPPDATA%\MoonlightForPC → TEMP → 程序目录），
+        // 不能直接写 AppContext.BaseDirectory：安装版在 Program Files，普通权限写不进去，
+        // 之前这里会抛 UnauthorizedAccessException（catch 里又写一次 → 从构造函数逃出去，
+        // 表现为"打开串流窗口失败：Access to the path ... is denied"）。
         try
         {
             var prop = typeof(Microsoft.UI.Xaml.UIElement).GetProperty(
@@ -148,19 +152,17 @@ public sealed partial class StreamWindow : Window
             {
                 var cursor = Microsoft.UI.Input.InputSystemCursor.Create(Microsoft.UI.Input.InputSystemCursorShape.IBeam);
                 prop.SetValue(RootGrid, cursor);
-                System.IO.File.AppendAllText(System.IO.Path.Combine(AppContext.BaseDirectory, "cursor-diag.log"),
-                    $"{DateTime.Now:HH:mm:ss} ProtectedCursor set via reflection: {prop.Name}\n");
+                DiagLog.Write("cursor-diag.log", $"ProtectedCursor set via reflection: {prop.Name}");
             }
             else
             {
-                System.IO.File.AppendAllText(System.IO.Path.Combine(AppContext.BaseDirectory, "cursor-diag.log"),
-                    $"{DateTime.Now:HH:mm:ss} ProtectedCursor property not found\n");
+                DiagLog.Write("cursor-diag.log", "ProtectedCursor property not found");
             }
         }
         catch (Exception ex)
         {
-            System.IO.File.AppendAllText(System.IO.Path.Combine(AppContext.BaseDirectory, "cursor-diag.log"),
-                $"{DateTime.Now:HH:mm:ss} ProtectedCursor failed: {ex.GetType().Name} {ex.Message}\n");
+            // 只记日志，绝不能再让异常从构造函数逃出去（会挡住整个串流窗口）
+            DiagLog.Write("cursor-diag.log", $"ProtectedCursor failed: {ex.GetType().Name} {ex.Message}");
         }
         InitOverlayBehavior();
         OverlayCanvas.SizeChanged += (_, _) => PositionOverlayButton();
@@ -1288,9 +1290,8 @@ public sealed partial class StreamWindow : Window
                         }
                     }
 
-                    System.IO.File.AppendAllText(
-                        System.IO.Path.Combine(AppContext.BaseDirectory, "cursor-diag.log"),
-                        $"{DateTime.Now:HH:mm:ss} updates={_video.CursorUpdateCount} visible={state.Visible} shape={state.ShapeId} {state.Width}x{state.Height} bytes={pixels?.Length ?? 0} alpha={alpha} hot={state.HotX},{state.HotY}\n");
+                    DiagLog.Write("cursor-diag.log",
+                        $"updates={_video.CursorUpdateCount} visible={state.Visible} shape={state.ShapeId} {state.Width}x{state.Height} bytes={pixels?.Length ?? 0} alpha={alpha} hot={state.HotX},{state.HotY}");
                 }
                 catch
                 {
@@ -2430,9 +2431,7 @@ public sealed partial class StreamWindow : Window
             StreamText.Text = "视频面初始化失败：" + ex.Message;
             try
             {
-                System.IO.File.WriteAllText(
-                    System.IO.Path.Combine(AppContext.BaseDirectory, "video-error.txt"),
-                    ex.ToString());
+                DiagLog.Write("video-error.log", ex.ToString());
             }
             catch
             {
@@ -2612,9 +2611,8 @@ public sealed partial class StreamWindow : Window
                 System.Threading.Interlocked.Exchange(ref _lastPumpWarnMs, Environment.TickCount64);
                 try
                 {
-                    System.IO.File.AppendAllText(
-                        System.IO.Path.Combine(AppContext.BaseDirectory, "render-heartbeat.log"),
-                        $"{DateTime.Now:HH:mm:ss.fff} !! 渲染泵停摆 {idle} ms（UI 线程被阻塞？）{Environment.NewLine}");
+                    DiagLog.Write("render-heartbeat.log",
+                        $"!! 渲染泵停摆 {idle} ms（UI 线程被阻塞？）");
                 }
                 catch { }
             }
@@ -3268,18 +3266,10 @@ public sealed partial class StreamWindow : Window
         AppendLog("pointer-lock.log", message);
     }
 
-    /// <summary>追加一行带时间戳的日志到程序目录；写失败静默（不干扰主流程）。</summary>
+    /// <summary>追加一行带时间戳的日志（统一走 DiagLog：%LOCALAPPDATA% → TEMP → 程序目录）。</summary>
     private static void AppendLog(string fileName, string message)
     {
-        try
-        {
-            System.IO.File.AppendAllText(
-                System.IO.Path.Combine(AppContext.BaseDirectory, fileName),
-                $"{DateTime.Now:HH:mm:ss.fff} {message}{Environment.NewLine}");
-        }
-        catch
-        {
-        }
+        DiagLog.Write(fileName, message);
     }
 
     private void VideoPanel_KeyDown(object sender, KeyRoutedEventArgs e)

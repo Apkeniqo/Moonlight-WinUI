@@ -64,9 +64,7 @@ internal static class WindowSubclass
 
             try
             {
-                System.IO.File.AppendAllText(
-                    System.IO.Path.Combine(AppContext.BaseDirectory, "cursor-diag.log"),
-                    $"{DateTime.Now:HH:mm:ss} subclass child {sb} hwnd={child}\n");
+                DiagLog.Write("cursor-diag.log", $"subclass child {sb} hwnd={child}");
             }
             catch
             {

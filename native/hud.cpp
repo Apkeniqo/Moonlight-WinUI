@@ -14,6 +14,9 @@
 
 #include <windows.h>
 #include <gdiplus.h>
+
+#include "logpath.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
@@ -78,21 +81,10 @@ void HudLog(const char* fmt, ...)
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
 
-    // 统一写 %LOCALAPPDATA%\MoonlightForPC\hud.log：安装版在 Program Files，
-    // 相对路径的日志会落到 CWD（通常是 System32）而丢失
-    char path[MAX_PATH] = {};
-    const char* la = getenv("LOCALAPPDATA");
-    if (la && la[0])
-    {
-        sprintf_s(path, sizeof(path), "%s\\MoonlightForPC\\hud.log", la);
-    }
-    else
-    {
-        strcpy_s(path, sizeof(path), "hud.log");
-    }
-
-    FILE* f = nullptr;
-    if (fopen_s(&f, path, "a") == 0 && f)
+    // 日志统一落 %LOCALAPPDATA%\MoonlightForPC（见 logpath.h）：
+    // 安装版在 Program Files，exe 目录/CWD 都写不进去
+    FILE* f = ML_OpenLogFile("hud.log");
+    if (f)
     {
         SYSTEMTIME st;
         GetLocalTime(&st);

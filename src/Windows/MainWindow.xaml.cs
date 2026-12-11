@@ -478,7 +478,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    /// <summary>在线状态是真探测：TCP 连主机配置的 HTTP 端口（默认 47989），1.2s 超时。</summary>
+    /// <summary>在线状态是真探测：按 Address → 备选地址依次 TCP 连 HTTP 端口（默认 47989），1.2s 超时。</summary>
     private async Task RefreshHostStatusAsync()
     {
         var snapshot = _hosts.ToList();
@@ -487,7 +487,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var probes = snapshot.Select(h => ProbeHostAsync(h.Address, h.Port)).ToArray();
+        var probes = snapshot.Select(h => ProbeHostEntryAsync(h)).ToArray();
         var results = await Task.WhenAll(probes);
 
         DispatcherQueue.TryEnqueue(() =>
@@ -500,16 +500,58 @@ public sealed partial class MainWindow : Window
                     continue;
                 }
 
-                var online = results[i];
-                // 非默认端口要显示出来：同 IP 多台机器光看地址分不清
-                var addr = host.Port == 47989 ? host.Address : $"{host.Address}:{host.Port}";
-                label.Text = online
+                var reachable = results[i];
+                if (string.IsNullOrWhiteSpace(reachable))
+                {
+                    label.Text = "离线";
+                    continue;
+                }
+
+                // 非默认端口要显示出来：同 IP 多台机器光看地址分不清。
+                // 走的是备选地址（换 IP / 域名）时也标出来，用户能知道实际连的是哪个。
+                var addr = host.Port == 47989 ? reachable : $"{reachable}:{host.Port}";
+                var onPrimary = string.Equals(reachable, host.Address, StringComparison.OrdinalIgnoreCase);
+                label.Text = onPrimary
                     ? (string.Equals(host.DisplayName, host.Address, StringComparison.OrdinalIgnoreCase)
                         ? (host.Port == 47989 ? "在线" : $"在线 · {addr}")
                         : $"在线 · {addr}")
-                    : "离线";
+                    : $"在线 · {addr}";
             }
         });
+    }
+
+    /// <summary>
+    /// 同一台电脑可能有多个地址（换了 IP、又加了域名）：**并行**探测 Address + AltAddresses，
+    /// 返回第一个可达的（谁先应答用谁，旧地址失效不会让用户多等超时）；全不通返回 null。
+    /// </summary>
+    private static async Task<string?> ProbeHostEntryAsync(HostEntry host, int timeoutMs = 1200)
+    {
+        var addresses = host.AllAddresses;
+        if (addresses.Count == 0)
+        {
+            return null;
+        }
+
+        var byTask = new Dictionary<Task<bool>, string>();
+        var pending = new List<Task<bool>>(addresses.Count);
+        foreach (var address in addresses)
+        {
+            var probe = ProbeHostAsync(address, host.Port, timeoutMs);
+            byTask[probe] = address;
+            pending.Add(probe);
+        }
+
+        while (pending.Count > 0)
+        {
+            var done = await Task.WhenAny(pending).ConfigureAwait(false);
+            pending.Remove(done);
+            if (await done.ConfigureAwait(false))
+            {
+                return byTask[done];
+            }
+        }
+
+        return null;
     }
 
     private static async Task<bool> ProbeHostAsync(string host, int port = 47989, int timeoutMs = 1200)
@@ -570,7 +612,7 @@ public sealed partial class MainWindow : Window
         var lines = new List<string>
         {
             $"名称：{host.DisplayName}",
-            $"地址：{host.Address}",
+            $"地址：{string.Join(" / ", host.AllAddresses)}",
             $"HTTP 端口：{host.Port}",
             $"HTTPS 端口：{host.HttpsPort}",
             $"MAC：{(string.IsNullOrWhiteSpace(host.Mac) ? "（未记录）" : host.Mac)}",
@@ -724,11 +766,25 @@ public sealed partial class MainWindow : Window
         SettingsHost.Visibility = Visibility.Collapsed;
         SwitchPage(ComputersPage, HostPage);
         HostTitle.Text = host.DisplayName;
-        HostStatus.Text = string.Empty;
+        HostStatus.Text = "正在连接…";
         HostMessage.Text = string.Empty;
         AppList.ItemsSource = null;
 
-        await LoadAppsAsync(host.Address, host.HttpsPort);
+        // 同一台电脑可能登记了多个地址（换 IP、又加了域名）：用第一个可达的那条去连
+        var reachable = await ProbeHostEntryAsync(host, 1500) ?? host.Address;
+        if (!string.Equals(reachable, host.Address, StringComparison.OrdinalIgnoreCase))
+        {
+            LogDiag($"host 多地址：{host.Address} 不在线，改用 {reachable}（{host.DisplayName}）");
+        }
+
+        _currentHost = reachable;
+        await LoadAppsAsync(reachable, host.HttpsPort);
+
+        // 用户可能已经切走（探测期间）——别把状态写回别的主机
+        if (!string.Equals(_currentHost, reachable, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
     }
 
     /// <summary>
@@ -2363,6 +2419,12 @@ public sealed partial class MainWindow : Window
                 // 所以直接拿证书访问需要认证的 /applist 来验真。
                 status.Text = "正在检查配对状态…";
                 var httpsPort = port > 5 ? port - 5 : 47984;   // 用户在对话框里填的是 HTTP 端口（47989）
+
+                // 同一台电脑换了 IP：新地址在 hosts.json 里没有证书指纹，而 pinning 是
+                // "未 pin 一律拒绝"，直接探会失败 → 被误判成没配对、要求重新配对。
+                // 先用 hostname 找到旧条目、把旧指纹挂成临时覆盖再探。
+                await AdoptPinnedCertAsync(host, port);
+
                 var probe = await Task.Run(() => HostApi.GetAppList(host, httpsPort));
                 var alreadyPaired = probe.Success;
                 PairingLog($"pair: 证书验真 success={probe.Success} https={httpsPort} msg={probe.Message}");
@@ -2416,6 +2478,12 @@ public sealed partial class MainWindow : Window
             }
             finally
             {
+                HostStore.ClearPinOverride(host, port);
+                if (port > 5)
+                {
+                    HostStore.ClearPinOverride(host, port - 5);
+                }
+
                 pairingInProgress = false;
                 if (succeeded)
                 {
@@ -2432,6 +2500,50 @@ public sealed partial class MainWindow : Window
         }
 
         await dialog.ShowAsync();
+    }
+
+    /// <summary>
+    /// 同一台电脑换了 IP：新地址在 hosts.json 里没有证书指纹，pinning 会把它当"未配对"拒绝。
+    /// 先用明文 /serverinfo 拿到 hostname，找到同端口同名且有指纹的旧条目，把旧指纹挂成临时覆盖，
+    /// 让证书验真能通过；已配对的话后面 AddHostAfterPairingAsync 会把地址更新到新 IP。
+    /// </summary>
+    private async Task AdoptPinnedCertAsync(string address, int httpPort)
+    {
+        try
+        {
+            if (HostStore.GetServerCertFingerprint(_hosts, address, httpPort).Length > 0)
+            {
+                return;
+            }
+
+            var hostname = await HostApi.GetHostnameAsync(address, httpPort);
+            if (string.IsNullOrWhiteSpace(hostname))
+            {
+                return;
+            }
+
+            var old = _hosts.FirstOrDefault(h =>
+                h.Port == httpPort &&
+                !string.IsNullOrWhiteSpace(h.Name) &&
+                !string.IsNullOrWhiteSpace(h.ServerCertSha256) &&
+                string.Equals(h.Name, hostname.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (old is null)
+            {
+                return;
+            }
+
+            HostStore.SetPinOverride(address, httpPort, old.ServerCertSha256);
+            if (httpPort > 5)
+            {
+                HostStore.SetPinOverride(address, httpPort - 5, old.ServerCertSha256);
+            }
+
+            PairingLog($"换 IP：{old.Address} → {address}（hostname={hostname}），沿用证书指纹探测");
+        }
+        catch (Exception ex)
+        {
+            PairingLog($"换 IP 指纹沿用失败：{ex.Message}");
+        }
     }
 
     /// <summary>配对成功后把这台电脑写进 hosts.json，并重建卡片（显示名优先用主机自己报的 hostname）。

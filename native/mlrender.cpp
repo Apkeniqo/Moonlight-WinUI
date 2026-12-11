@@ -16,6 +16,8 @@
 #include <d3dcompiler.h>
 #include <dbghelp.h>
 
+#include "logpath.h"
+
 #pragma comment(lib, "dbghelp.lib")
 
 #include <cstdio>
@@ -521,16 +523,9 @@ bool PipeProbe()
 
 void Log(const char* fmt, ...)
 {
-    static char path[MAX_PATH] = {};
-    if (path[0] == 0)
-    {
-        GetModuleFileNameA(nullptr, path, MAX_PATH);
-        char* slash = strrchr(path, '\\');
-        if (slash) { *(slash + 1) = 0; }
-        strcat_s(path, "decoder.log");
-    }
-    FILE* f = nullptr;
-    if (fopen_s(&f, path, "a") == 0 && f)
+    // 日志统一落 %LOCALAPPDATA%\MoonlightForPC（见 logpath.h）；写不进去就静默跳过
+    FILE* f = ML_OpenLogFile("decoder.log");
+    if (f)
     {
         va_list ap;
         va_start(ap, fmt);
@@ -566,16 +561,15 @@ LONG WINAPI CrashHandler(EXCEPTION_POINTERS* info)
     Log("!!! 崩溃 code=0x%08X addr=%p module=%s", (unsigned)code, addr, module);
 
     char dump[MAX_PATH] = {};
-    GetModuleFileNameA(nullptr, dump, MAX_PATH);
-    char* slash = strrchr(dump, '\\');
-    if (slash) { *(slash + 1) = 0; }
 
     SYSTEMTIME st;
     GetLocalTime(&st);
     char name[80] = {};
     sprintf_s(name, "crash-%04d%02d%02d-%02d%02d%02d.dmp",
               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    strcat_s(dump, name);
+
+    // dump 跟日志同目录（%LOCALAPPDATA%\MoonlightForPC），安装版也能写
+    ML_LogFilePath(dump, sizeof(dump), name);
 
     HANDLE file = CreateFileA(dump, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file != INVALID_HANDLE_VALUE)
@@ -2461,15 +2455,6 @@ HCURSOR BuildCursorFromHost(int* outId)
 // 触摸诊断（写 decoder.log，和 streamwin 的 Diag 同一个文件）
 static void SLogTouch(const char* fmt, ...)
 {
-    static char path[MAX_PATH] = {};
-    if (path[0] == 0)
-    {
-        GetModuleFileNameA(nullptr, path, MAX_PATH);
-        char* slash = strrchr(path, '\\');
-        if (slash) { *(slash + 1) = 0; }
-        strcat_s(path, "decoder.log");
-    }
-
     char line[512] = {};
     va_list ap;
     va_start(ap, fmt);
@@ -2478,8 +2463,8 @@ static void SLogTouch(const char* fmt, ...)
 
     SYSTEMTIME st;
     GetLocalTime(&st);
-    FILE* f = nullptr;
-    if (fopen_s(&f, path, "a") == 0 && f)
+    FILE* f = ML_OpenLogFile("decoder.log");
+    if (f)
     {
         fprintf(f, "%02d:%02d:%02d.%03d [touch] %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, line);
         fclose(f);

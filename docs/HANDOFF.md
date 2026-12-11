@@ -4,7 +4,7 @@
 > 当前状态、代码在哪、为什么这么写、别再踩的坑、接下来做什么。
 > 逐日的过程记录见 [PROGRESS.md](PROGRESS.md) 与 `git log`；构建/使用入门见 [README.md](README.md)。
 
-**当前版本：`1.1.73`**（`VERSION` 文件是唯一来源；已发布 Release：`v1.1.73`）
+**当前版本：`1.1.75`**（`VERSION` 文件是唯一来源；已发布 Release：`v1.1.73`）
 
 ---
 
@@ -18,7 +18,7 @@ Windows 上能用的 Moonlight 客户端：WinUI 3 界面 + 独立 Win32 串流�
 |---|---|
 | WinUI 3 外壳（材质 / 导航 / 原生标题栏 / 卡片） | ✅ |
 | 配对（`/pair` 五阶段，PIN） | ✅ |
-| 主机列表 / 在线探测 / 应用列表与封面 | ✅ |
+| 主机列表 / 在线探测 / 应用列表与封面 | ✅ 多地址（换 IP / 新域名后任一可达即可连，1.1.74） |
 | 独立 Win32 串流窗口（标题栏、全屏、比例适配、材质） | ✅ |
 | D3D11VA 解码 + NV12/P010 上屏（H.264 / HEVC / AV1） | ✅ |
 | HDR10 / HLG 串流（10-bit 交换链 + BT.2020/PQ） | ✅ 已解决全屏/切换时的白闪（1.1.73，见 §10.3） |
@@ -88,7 +88,7 @@ build.bat            :: 4) WinUI 主程序（内部用 -restore + VS 的 MSBuild
 | `ControlWindow.cs` | 无边框「传输控制」浮层（分辨率/码率/全屏/主机缩放） |
 | `VideoSurface.cs` | 与 native 层的 P/Invoke 封装（创建窗口、推包、鼠标键盘、光标） |
 | `HostApi.cs` | 主机 HTTP 接口（`/applist`、`/serverinfo`、`/display-scale*`、剪贴板 blob） |
-| `HostStore.cs` | `hosts.json` 持久化（按地址/主机名合并） |
+| `HostStore.cs` | `hosts.json` 持久化；同一台电脑的主地址 + 备选地址（`AltAddresses`）、证书指纹（按主地址或任一别名都能查到） |
 | `Pairing.cs` | 配对协议五阶段 |
 | `NativeTls.cs` | `pairtls.dll` 封装（带客户端证书的 GET / POST） |
 | `StreamSettings.cs` | 设置模型 + `Saved` 事件（材质/行数/码率/剪贴板开关等） |
@@ -109,6 +109,7 @@ build.bat            :: 4) WinUI 主程序（内部用 -restore + VS 的 MSBuild
 | `perfcard.cpp` | 性能浮窗（分层窗口，按前台状态置顶） |
 | `hud.cpp` / `panel.cpp` | 旧版 HUD 与原生控制面板 |
 | `pairtls.cpp` | OpenSSL 实现的 HTTPS 客户端（配对、剪贴板、显示缩放） |
+| `logpath.h` | 日志落点选择：`ML_OpenLogFile` / `ML_LogFilePath`，`%LOCALAPPDATA%\MoonlightForPC` → `%TEMP%\MoonlightForPC` → exe 目录（1.1.75 起所有 native 日志都走它） |
 | `third_party/moonlight-common-c` | MLC 源码（含 Sunshine 扩展），`build-mlc.bat` 编译 |
 
 ---
@@ -145,9 +146,27 @@ C# 立即重算面板位置。早期用 120ms 轮询，拖动时明显滞后。
 Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 所以换 IP 不需要重新配对 —— 判据用 **hostname**（`/serverinfo` 明文可取），不要用 `PairStatus`（见 §4）。
 
+**同一台电脑多地址（1.1.74）**：`HostEntry.Address` 是首选地址，`AltAddresses` 存旧 IP / 新域名等。
+- 加主机时按 hostname + 端口匹配到已有条目 → **不替换 Address，追加成备选地址**（用户要求：换 IP 不丢原地址）；
+- 在线探测、进入主机详情、开串流都按 `AllAddresses`（Address → AltAddresses）依次探测，第一个可达的即用；卡片状态显示实际走的是哪个地址（如 `在线 · 127.0.0.1`）；
+- 证书指纹按「主地址或任一备选地址」都能查到（`HostStore.FindByAddress`），串流 pinning 不用改；
+- 换 IP 后第一次配对探测：新地址还没有指纹会被 pinning 挡掉 → 误判未配对。
+  配对对话框先用明文 `/serverinfo` 取 hostname，找到同端口同名的旧条目，把旧指纹挂成
+  `HostStore.SetPinOverride` 临时覆盖再探（配对结束清除）。
+- 注意：**hostname 也改了**（或旧条目已被删除）就匹配不到了，仍需重配（见 §5 限制）。
+
 **显示缩放**：走 Sunshine 扩展的三个接口（47984，客户端证书）：
 `GET /displays`、`GET /display-scale-options`、`POST /display-scale`（JSON `scale_percent`）。
 返回的 `supported_scale_percents` 直接填下拉；`restart_required/effective_immediately` 决定提示文案。
+
+**日志落点（1.1.75 统一）**：C# 统一走 `DiagLog.Write`（内部 `AppDataStore`：
+`%LOCALAPPDATA%\MoonlightForPC` → `%TEMP%\MoonlightForPC` → 程序目录，逐级降级、写失败静默）；
+native 统一走 `native/logpath.h` 的 `ML_OpenLogFile` / `ML_LogFilePath`，候选顺序相同。
+**任何日志都不许直接写 `AppContext.BaseDirectory` / `GetModuleFileNameA` 的目录**：
+安装版在 Program Files，普通权限写不进去；更危险的是「写入失败 → 进 catch → catch 里又写同一个文件」
+会把异常二次抛出（§4 #30，表现为串流窗口打不开）。
+文件名约定：`app.log`（主窗口）、`childdiag.log`（串流窗口）、`decoder.log`（native 会话/解码/菜单/音频/触摸）、
+`hud.log`、`pointer-lock.log`、`pairing.log`、`cursor-diag.log`、`crash-*.dmp`。
 
 ---
 
@@ -176,7 +195,7 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 | 13 | 长按出现两个指示标 | 系统触摸反馈（长按圆环）叠在远程光标上 | `SetWindowFeedbackSetting` 关掉全套触摸反馈 |
 | 14 | 150% 缩放下本机分辨率变 3840×2400 | `GetSystemMetrics × RasterizationScale` 重复放大 | `ScreenInfo.PrimaryPixels()` |
 | 15 | 最外侧应用卡片悬停被裁 | `FluentCard` 的 slot 等于卡片尺寸，放大 5% 溢出 | slot = 卡片 × 1.05，模板宽度用 `SlotWidth` |
-| 16 | 主机换 IP 就要求重新配对 | 添加主机的唯一入口就是配对流程 | 先按 hostname 判断是否已有该主机，直接换地址 |
+| 16 | 主机换 IP 就要求重新配对 | 添加主机的唯一入口就是配对流程；而且新地址在 hosts.json 里没有证书指纹，pinning 会在探配对状态时直接拒绝（误判"未配对"） | ① 按 hostname + 端口认到已有条目（1.1.74 起**追加为备选地址，不替换**）；② 配对探测前 `AdoptPinnedCertAsync` 用 hostname 找到旧条目、`SetPinOverride` 挂旧指纹再探 |
 | 17 | `PairStatus` 判断“未配对”但实际能连 | `PairStatus` 按 uniqueid 判，与证书是否被接受无关；同一台主机同一时刻：证书 HTTPS 返回 1、**明文 HTTP 返回 0** | 判配对只用客户端证书访问 `/applist`，明文 `PairStatus` 不可作判据 |
 | 18 | MLC 编译以 `LNK2019` 失败退出 | 自带测试工程 `ControllerHandoffQueueTest.c` 没有 `main` | `build-mlc.bat` 加 `-DBUILD_TESTING=OFF` |
 | 19 | 新克隆第一次构建报 `NETSDK1004` | 没有 `project.assets.json` | MSBuild 加 `-restore` |
@@ -190,6 +209,7 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 | 27 | 帧延迟永远 0 / `perf:` 日志不出现 | `PerfStats` 加字段后 C# 没重编，旧 dll 只有 6 个 float，native 写 `out[6]` 写穿托管结构体 → `MS_Perf` 崩（异常被定时器吞） | 改 native 结构体后同时 `touch` C# 源并核对 `MoonlightWinUI.dll` 时间戳 |
 | 28 | 改了 native 代码但 dll 不更新 | `build-native.bat` 被 edit 改成 LF 行尾，cmd 解析失败（`'/MD' is not recognized`），`mlsession.cpp` 从未编译 | `.bat` 必须 CRLF；改完 `file` / `cat -A` 确认 |
 | 29 | 性能浮窗“改了没反应” | `StartPerfCard` 组装 `lines` 后调 `PerfUpdate(Array.Empty<string>(), true)`，内容被丢弃，原生卡片从未显示 | 删除整条死路径（`perfcard.cpp` + `PERF_*` + 定时器） |
+| 30 | 安装版串流报 `Access to the path ...cursor-diag.log is denied`、进不了串流（开发机正常） | `StreamWindow` 构造函数里调试日志直接写 `AppContext.BaseDirectory`（Program Files 普通权限不可写），而且 **catch 分支里又写一次** → 异常从构造函数逃出，被 `OpenStreamWindow` 的 catch 显示成「打开串流窗口失败」 | 日志一律走 `DiagLog.Write` / `AppDataStore`（`%LOCALAPPDATA%` → TEMP → 程序目录）；native 走 `native/logpath.h` 的同序候选；catch 里禁止再写盘。删文件没用——失败的是目录权限 |
 
 ---
 
@@ -197,21 +217,26 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 
 1. **无手柄支持**：只实现键鼠与触控。
 2. **无 mDNS 自动发现**：主机需手动添加；电脑页的「刷新」只做 TCP 端口探测。
-3. **HDR / HEVC Main10**：需要 P010 上屏，尚未实现。
-4. **换 IP 判定依赖 hostname**：如果主机名也改了，仍会走一次配对（可用 `PairStatus` 兜底，
-   但那个字段不可靠，只能当第三备选）。
-5. **卡片悬停倍数与 slot 挂钩**：`FluentCard.HoverScale` 被 `AppEntry.SlotWidth/SlotHeight` 和
+3. **HDR 已支持**（HEVC Main10 / P010 上屏、HDR10/HLG）；全屏白闪已于 1.1.73 修复（§10.3）。
+4. **换 IP 判定依赖 hostname**：hostname 也改了就匹配不到，仍需重配；
+   多地址（1.1.74）只在「hostname 相同 + 端口相同」时合并，端口不同一律当另一台机器（FRP 场景）。
+5. **多地址没有清理 UI**：换 IP 后旧地址会一直留在 `AltAddresses`，目前只能手改 `hosts.json` 删除；
+   连接取「并行探测里最先应答」的地址，不保证优先局域网（谁先回谁先用）。
+6. **串流中断不会切备选地址**：自动重连固定用进入串流时的地址；该地址失效要退出重进（点卡片会重新解析）。
+7. **日志位置（1.1.75 起）**：全部写 `%LOCALAPPDATA%\MoonlightForPC`；
+   安装目录里 1.1.74 及以前留下的 `decoder.log` / `cursor-diag.log` 不会再更新，可手动删。
+8. **卡片悬停倍数与 slot 挂钩**：`FluentCard.HoverScale` 被 `AppEntry.SlotWidth/SlotHeight` 和
    `UpdateAppCardSize`（`ItemWidth = ceil(封面宽×HoverScale)`）共同引用；不要再把槽位尺寸写成卡片尺寸，
    否则悬停放大又会被裁。
-6. **演示模式**需要自备 `test-1080p60.mp4`（未入库）。
+9. **演示模式**需要自备 `test-1080p60.mp4`（未入库）。
 
 ---
 
 ## 6. 待办（按建议优先级）
 
-> 状态基准：v1.1.72.1（相对上个 release v1.1.68 已完成 HDR、证书 pinning、非标准端口、D3D 丢失修复、降级提示系统）
+> 状态基准：v1.1.75（v1.1.73 已发布；1.1.74 / 1.1.75 为本地迭代）
 
-**已完成（v1.1.68 → v1.1.72.1）**
+**已完成（v1.1.68 → v1.1.75）**
 - HDR 串流（HDR10 / HLG）：10-bit 交换链 + BT.2020/PQ、P010 上屏、SDR→PQ 回退
 - 主机证书 pinning（native `pairtls` + C# HTTPS 请求），未 pin 一律拒绝，仅配对阶段放行
 - 非标准端口全链路（RTSP / 视频 / 控制 / 音频 / HTTPS-5）
@@ -220,19 +245,25 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 - PyroWave + HDR 颜色契约（PQ / HLG / BT.2020+SDR），主机不满足时降级 SDR 并提示
 - 降级提示系统：`Notify` → `ML_PollNotice` → HUD 胶囊（32 位 alpha、圆角、半透明、16ms 定时器驱动）
 - **HDR 全屏/切换白闪**（1.1.73 解决）：固定交换链尺寸 + 强制 DWM 合成 + HLG 不塞 HDR10 元数据，见 §10.3 / §10.6
+- **主窗口打开体验**（1.1.72.19–20）：首次显示前定几何并居中 + 94%→100% 展开；卡片/设置控件延后到首帧后
+- **「恢复串流」卡死**（1.1.72.21）：不在 `SUI_Create` 的调用栈里同步 ResizeBuffers/Present；`OpenStreamWindow` 加异常保护
+- **同一台电脑多地址**（1.1.74）：换 IP / 新增域名不替换原地址，`AltAddresses` 并存，任一可达即可连
+- **日志统一**（1.1.75）：C# `DiagLog` + native `logpath.h`，全部落 `%LOCALAPPDATA%\MoonlightForPC`
 
 **P0（体验缺口）**
 - 手柄输入（SDL3 或 XInput 热插拔已做基础版，见 §9）
-- 主机「换 IP / 换名」后的自动重绑 UI（现在依赖配对对话框里的隐式判定）
+- 主机「换名」（hostname 也变）后的自动重绑 UI（换 IP 已由多地址解决；现在依赖配对对话框里的隐式判定）
 - 真机验证 PyroWave + HDR 端到端（需要主机 HDR 链路 + `hdrMode` 生效，1.1.72.1 已带该参数）
 
 **P1（功能对齐）**
 - 分辨率热切换的过渡帧（参考 `moonlight-vplus` 的 `ResolutionSwitchController`：请求后等新分辨率首帧，5s 超时再回退重连）
+- 串流中断后自动切到同一主机的备选地址（现在重连固定用进入串流时的地址）
 - mDNS 主机发现
 - 剪贴板互锁提示（当前是静默同步）
 - 音频：扬声器切换 / 麦克风（`/mic` 通道 + WASAPI 采集）
 
 **P2（打磨）**
+- 多地址清理 UI（右键「移除失效地址」），目前要手改 `hosts.json`
 - 关于页 / 应用图标 / 暗色标题栏一致性
 - 性能浮窗更多指标（解码耗时、丢帧率、FEC 重传次数）
 - PyroWave 主机侧 CPU 编码占用偏高（实测 30% vs HEVC 10%）：需与主机侧确认能否走 GPU 编码；客户端只读日志无法定论
@@ -247,7 +278,8 @@ Sunshine 的 `named_devices` 只记 `cert/uuid/name`，**不绑 IP**。
 
 1. 改代码 → 本地构建验证：**先结束正在运行的 `MoonlightWinUI.exe`**（否则 `mlrender.dll` / 主程序被占用无法覆盖），
    直接编到默认输出目录，**不要**用 `-p:OutDir=` 编到临时目录。
-2. 递增 `VERSION`（`1.0.NN`），`MoonlightWinUI.csproj` 从该文件读版本。
+2. 版本号（规则见 `AGENTS.md`）：同一个问题的修复过程中主版本只 +1 一次，期间用子版本推进
+   （`1.1.73` → `1.1.73.1` …）；用户确认 OK 后主版本 +1、子号归零。`VERSION` 是唯一来源，csproj 从它读版本。
 3. 构建产物直接落在 `bin/x64/Debug/net8.0-windows10.0.19041.0/win-x64/`，从该目录启动确认。
 4. 提交 + 推送：
 
@@ -259,6 +291,21 @@ git push origin main      # 远端 https://github.com/Apkeniqo/Moonlight-WinUI
 
 5. **绝不要提交**：`native/creds/`（证书私钥）、`settings.json`、`*.log`。
    `.gitignore` 里已有兜底规则；新增文件类型时先确认是否含主机信息。
+
+6. **CI 发 Release（现在的主路径）**：
+
+```bash
+git tag v1.1.75
+git push origin v1.1.75     # 推送 tag 触发 .github/workflows/build.yml
+```
+
+   - CI 顺序：`build-mlc.bat` → `build-native.bat` → `tools/package-release.ps1` → 上传 artifact →
+     `softprops/action-gh-release` 直接发正式 Release；
+   - 同一天发布的旧 Release 会被 workflow 最后一步自动标成 Pre-release（跨天的不动）；
+   - **CI 的 Release 正文是固定模板**，发完要用 API 把正文补成本次修复项
+     （`PATCH /repos/Apkeniqo/Moonlight-WinUI/releases/{id}`，token 用 git 已保存的凭据，
+     `GET /releases/tags/{tag}` 拿 id；`/releases/tags/{tag}` 只能 GET，PATCH 必须用 id）；
+   - 网络：先直连，失败再走本机代理 `127.0.0.1:7890`（FlClash），`git -c http.proxy= …` 是强制直连。
 
 ---
 
@@ -281,6 +328,8 @@ HTTP 侧 `/displays`、`/display-scale-options`、`POST /display-scale`、`/api/
 
 | 版本 | 内容 |
 |---|---|
+| 1.1.75 | 修「安装版串流报 Access to the path ...cursor-diag.log is denied、进不了串流」：调试日志不再直接写 `AppContext.BaseDirectory`，全部走 `DiagLog`（`%LOCALAPPDATA%` → TEMP → 程序目录）；`ProtectedCursor` 试验的 catch 里不再二次写盘。**native 侧一并统一**：新增 `native/logpath.h`（`ML_OpenLogFile` / `ML_LogFilePath`），`decoder.log`（mlrender/mlsession/streamwin/mlaudio/perfcard）、`hud.log`、crash dump 全部落到 `%LOCALAPPDATA%\MoonlightForPC`，写失败静默降级 |
+| 1.1.74 | 同一台电脑多地址：换 IP/新增域名不再替换原地址，`HostEntry.AltAddresses` 并存；在线状态与连接都按 Address → AltAddresses 探测，任一可达即可连；配对探测前用 hostname 沿用旧证书指纹（修「换 IP 后要求重新配对」） |
 | 1.1.73 | HDR 闪白收口 + 主窗口打开体验：固定交换链 / 强制合成 / 不塞 HDR10 元数据；窗口显示前定几何 + 94%→100% 展开；「恢复串流」卡死防御；崩溃日志改写到 `%LOCALAPPDATA%` |
 | 1.1.72.21 | 「点恢复串流卡死闪退」防御：`ML_SetFixedSwapSize` 不再在 `SUI_Create` 调用栈里同步 ResizeBuffers/Present（窗口刚建、设备刚初始化时同步 GPU 调用会卡住 UI 线程）；`ML_Init` 用交换链实际尺寸；composed lock 只在串流窗口存在时创建；`OpenStreamWindow` 加异常保护 + 日志；C# 崩溃日志改写 `%LOCALAPPDATA%\MoonlightForPC\startup-error.txt` |
 | 1.1.72.20 | 修「打开先闪一个比主窗口大的黑窗」：只调 `AppWindow.MoveAndResize` 时首次 `ShowWindow` 仍用 WinUI 缓存的默认矩形；Activate 前用 Win32 `SetWindowPos` 压 HWND（`PrepareBeforeShow`） |
@@ -302,6 +351,45 @@ HTTP 侧 `/displays`、`/display-scale-options`、`POST /display-scale`、`/api/
 | 1.0.46 | 接入主机显示缩放（DPI 三个接口） |
 | 1.0.45 | 多点触控、触摸反馈关闭、单双击去重 |
 | 1.0.44–1.0.31 | 断线重连、性能浮窗层级、控制面板跟随、刷新按钮等 |
+
+### 1.1.75 —— 日志统一 + 安装版串流打不开（本地迭代）
+
+- **现象**：M9RGVD3（装在 `C:\Program Files\Moonlight For PC`）点串流就报
+  「打开串流窗口失败：Access to the path ...cursor-diag.log is denied」，进不了串流；开发机（`bin/` 目录）正常；
+  删掉该日志文件后照样报。
+- **根因**：`StreamWindow` 构造函数里 2026-11-20 加的 `ProtectedCursor` 试验代码，三处直接
+  `File.AppendAllText(AppContext.BaseDirectory\cursor-diag.log)`。Program Files 普通权限不可写 →
+  第一处抛 `UnauthorizedAccessException` → 进 catch → **catch 里又写同一个文件** → 二次抛出、
+  从构造函数逃出，被 `OpenStreamWindow` 的 catch 显示成提示。文件曾经存在是因为某次以管理员身份跑过。
+- **修法**：C# 全改 `DiagLog.Write`（`AppDataStore` 三级降级，不抛）；native 新增
+  [`native/logpath.h`](../native/logpath.h)（`ML_OpenLogFile` / `ML_LogFilePath`），
+  `decoder.log`（mlrender / mlsession / streamwin / mlaudio / perfcard）、`hud.log`、crash dump 全部改落
+  `%LOCALAPPDATA%\MoonlightForPC`；**catch 分支里禁止再写盘**。
+- **验证**：本地跑一次真实串流，`decoder.log` 只出现在 `%LOCALAPPDATA%\MoonlightForPC`，exe 目录不再生成。
+
+### 1.1.74 —— 同一台电脑多地址（本地迭代）
+
+- **需求**（用户原话）：换 IP 后不直接替换原来的 IP / 域名，而是添加到列表，其中任何一个地址可用时都能连。
+- **实现**：
+  - `HostEntry.AltAddresses` 存备选地址；`AddOrUpdate` 按 hostname + 端口认到同一台时**追加别名，不替换 `Address`**；
+  - `HostStore.FindByAddress` 让主地址 / 任一别名都能取到同一台的证书指纹；
+  - `ProbeHostEntryAsync` 并行探测所有地址、谁先应答用谁；卡片状态显示实际地址（`在线 · 127.0.0.1`）；
+  - `ShowHostPageAsync` 用可达地址进详情 / 开串流；
+  - 换 IP 第一次配对探测会被 pinning 挡掉（误判未配对）→ 新增 `AdoptPinnedCertAsync`：明文 `/serverinfo`
+    取 hostname，找同端口同名旧条目，用 `HostStore.SetPinOverride` 挂旧指纹再探，配对结束清除。
+- **验证**：把主地址改成不可达的 `10.255.255.1`、备选 `127.0.0.1`，卡片显示「在线 · 127.0.0.1」。
+- **限制**：没有清理失效地址的 UI；hostname 也改了就匹配不到（仍要重配）；串流中不切备选地址（§5）。
+
+### 1.1.73 —— HDR 闪白收口 / 主窗口打开 / 恢复串流防御（已发布）
+
+- **HDR 闪白**：详见 §10.3（结论）与 §10.6（四条规避）。
+- **主窗口打开**：
+  - 窗口尺寸/位置从 `RootGrid.Loaded` 提前到构造函数（`AppWindow` + Win32 `SetWindowPos` 双写，`PrepareBeforeShow`），
+    修「先闪一个比主窗口大的黑窗」——只调 `AppWindow.MoveAndResize` 时首次 `ShowWindow` 仍用 WinUI 缓存的默认矩形；
+  - Loaded 后做 94%→100% 展开（200ms ease-out），卡片 / 设置控件延后到首帧之后的低优先级队列；
+- **「恢复串流」卡死**：`ML_SetFixedSwapSize` 原先在 `SUI_Create` 调用栈里同步 `ResizeBuffers`/`Present`
+  （窗口刚建、D3D 刚初始化）会卡 UI 线程；改为只登记、下一帧由 `ML_Frame` 执行；`ML_Init` 改用交换链实际尺寸；
+  composed lock 只在串流窗口存在时创建；`OpenStreamWindow` 全程 try/catch + 日志。
 
 ### 1.1.52 —— 设置页自绘平滑滚动（已定稿）
 
@@ -869,13 +957,16 @@ app cards: availH=333 rowGap=30 rows=2 coverH=103 coverW=73 slotH=151 panelH=332
 
 ---
 
-## 10. HDR 专项（1.1.72.x，进行中）
+## 10. HDR 专项（1.1.72.x–1.1.73，已收口）
 
 ### 10.1 拓扑（重要，容易搞反）
 
 - **当前测试方向是「M9RGVD3 串本机」**：本机（192.168.3.3）是**主机**，跑 Foundation Sunshine；
   M9RGVD3 是**客户端**，装的是本项目的安装包。
-- 客户端日志：`\\DESKTOP-M9RGVD3\Moonlight For PC\decoder.log`（`hud.log` / `childdiag.log` 同目录）
+- 客户端日志（1.1.75 起）：`%LOCALAPPDATA%\MoonlightForPC\`（`decoder.log` / `app.log` / `childdiag.log` /
+  `hud.log` / `cursor-diag.log` / `startup-error.txt`）；M9RGVD3 的 `C$` 默认不可访问，要它把文件拷到
+  `\\DESKTOP-M9RGVD3\Moonlight For PC\` 共享里才能从这边读。
+  1.1.74 及以前的版本日志在 `\\DESKTOP-M9RGVD3\Moonlight For PC\`（安装目录），装新版后那边不再更新。
 - 主机日志：`C:\Program Files\Sunshine\config\sunshine.log`
 - M9RGVD3 的共享对我方**只读**，装包要它自己取：
   `\\192.168.3.3\Programs & Files\Projects\Moonlight WinUI3\dist\MoonlightForPC-Setup-<ver>.exe`
@@ -948,7 +1039,7 @@ app cards: availH=333 rowGap=30 rows=2 coverH=103 coverW=73 slotH=151 panelH=332
 
 **绝对不要再用「改背景色」这类手段**：用户明确否定过——那是把白闪换成黑闪，不是修问题。
 
-### 10.6 1.1.72.16~18 的四条规避（已打包，待真机验证）
+### 10.6 1.1.72.16–1.1.73 的四条规避（已真机验证）
 
 已确认的现场特征（2026-12-06 用户确认）：**只有 HDR 串流闪**，SDR 不闪；闪是**整屏过白一帧**
 （不是黑、不是撕裂）；**最大化状态下串流过程中也会偶发**（不只切换那一刻）。

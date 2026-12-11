@@ -8,6 +8,8 @@
 
 #include <windows.h>
 #include <string>
+
+#include "logpath.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -32,15 +34,6 @@ const int kPadY = 4;
 // 诊断：写到 exe 目录的 decoder.log（和 streamwin 的 Diag 同一个文件）
 void PLog(const char* fmt, ...)
 {
-    static char path[MAX_PATH] = {};
-    if (path[0] == 0)
-    {
-        GetModuleFileNameA(nullptr, path, MAX_PATH);
-        char* slash = strrchr(path, '\\');
-        if (slash) { *(slash + 1) = 0; }
-        strcat_s(path, "decoder.log");
-    }
-
     char line[512] = {};
     va_list ap;
     va_start(ap, fmt);
@@ -49,8 +42,8 @@ void PLog(const char* fmt, ...)
 
     SYSTEMTIME st;
     GetLocalTime(&st);
-    FILE* f = nullptr;
-    if (fopen_s(&f, path, "a") == 0 && f)
+    FILE* f = ML_OpenLogFile("decoder.log");
+    if (f)
     {
         fprintf(f, "%02d:%02d:%02d.%03d [perf] %s\n",
                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, line);

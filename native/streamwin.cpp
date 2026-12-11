@@ -10,6 +10,7 @@
 #include <gdiplus.h>
 #include <cstdarg>
 #include <cstdio>
+#include "logpath.h"
 #include <string>
 
 #pragma comment(lib, "dwmapi.lib")
@@ -110,15 +111,6 @@ void Diag(const char* fmt, ...)
         return;
     }
 
-    static char path[MAX_PATH] = {};
-    if (path[0] == 0)
-    {
-        GetModuleFileNameA(nullptr, path, MAX_PATH);
-        char* slash = strrchr(path, '\\');
-        if (slash) { *(slash + 1) = 0; }
-        strcat_s(path, "decoder.log");
-    }
-
     char line[512] = {};
     va_list ap;
     va_start(ap, fmt);
@@ -127,8 +119,11 @@ void Diag(const char* fmt, ...)
 
     SYSTEMTIME st;
     GetLocalTime(&st);
-    FILE* f = nullptr;
-    if (fopen_s(&f, path, "a") == 0 && f)
+
+    // 日志统一落 %LOCALAPPDATA%\MoonlightForPC（见 logpath.h）：
+    // 安装版在 Program Files，以前写 exe 目录会静默失败、日志全丢
+    FILE* f = ML_OpenLogFile("decoder.log");
+    if (f)
     {
         fprintf(f, "%02d:%02d:%02d.%03d [menu] %s\n",
                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, line);

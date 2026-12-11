@@ -127,10 +127,12 @@ internal static class AppDataStore
 
     private static void Log(string line)
     {
+        // 这里本身就是"主路径写不进"的现场记录，不能再写程序目录（安装版同样写不进）
         try
         {
+            Directory.CreateDirectory(TempDir);
             File.AppendAllText(
-                Path.Combine(ExeDir, "storage-error.log"),
+                Path.Combine(TempDir, "storage-error.log"),
                 $"{DateTime.Now:HH:mm:ss.fff} {line}{Environment.NewLine}");
         }
         catch

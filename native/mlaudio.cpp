@@ -20,6 +20,9 @@
 //   void MA_Stats(int* sampleRate, int* channels, long long* playedFrames, long long* underruns);
 
 #include <windows.h>
+
+#include "logpath.h"
+
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <functiondiscoverykeys_devpkey.h>
@@ -56,15 +59,6 @@ constexpr int kMaxOpusFrames = 5760;       // Opus 单包最长 120ms @48k
 
 void ALog(const char* fmt, ...)
 {
-    static char path[MAX_PATH] = {};
-    if (path[0] == 0)
-    {
-        GetModuleFileNameA(nullptr, path, MAX_PATH);
-        char* slash = strrchr(path, '\\');
-        if (slash) { *(slash + 1) = 0; }
-        strcat_s(path, "decoder.log");
-    }
-
     char line[2048];
     va_list ap;
     va_start(ap, fmt);
@@ -74,8 +68,9 @@ void ALog(const char* fmt, ...)
     SYSTEMTIME st;
     GetLocalTime(&st);
 
-    FILE* f = nullptr;
-    if (fopen_s(&f, path, "a") == 0 && f)
+    // 日志统一落 %LOCALAPPDATA%\MoonlightForPC（见 logpath.h）
+    FILE* f = ML_OpenLogFile("decoder.log");
+    if (f)
     {
         fprintf(f, "%02d:%02d:%02d.%03d [audio] %s\n",
                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, line);

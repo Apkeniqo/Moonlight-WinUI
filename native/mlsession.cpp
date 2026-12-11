@@ -30,6 +30,8 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#include "logpath.h"
+
 #include <openssl/err.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
@@ -719,15 +721,6 @@ int VerifyPinnedCert(int preverify, X509_STORE_CTX* ctx)
 // 和 mlrender 一样写 exe 目录的 decoder.log，方便一次看到网络 + 解码两条线
 void SLog(const char* fmt, ...)
 {
-    static char path[MAX_PATH] = {};
-    if (path[0] == 0)
-    {
-        GetModuleFileNameA(nullptr, path, MAX_PATH);
-        char* slash = strrchr(path, '\\');
-        if (slash) { *(slash + 1) = 0; }
-        strcat_s(path, "decoder.log");
-    }
-
     char line[4096];
     va_list ap;
     va_start(ap, fmt);
@@ -737,8 +730,9 @@ void SLog(const char* fmt, ...)
     SYSTEMTIME st;
     GetLocalTime(&st);
 
-    FILE* f = nullptr;
-    if (fopen_s(&f, path, "a") == 0 && f)
+    // 日志统一落 %LOCALAPPDATA%\MoonlightForPC（见 logpath.h），安装版才写得进去
+    FILE* f = ML_OpenLogFile("decoder.log");
+    if (f)
     {
         fprintf(f, "%02d:%02d:%02d.%03d [session] %s\n",
                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, line);
