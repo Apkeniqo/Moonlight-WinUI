@@ -5,7 +5,7 @@
 **Windows 上的 Moonlight / Sunshine 串流客户端**
 WinUI 3 界面 + 原生 Win32 渲染窗口
 
-![version](https://img.shields.io/badge/version-1.1.73-blue)
+![version](https://img.shields.io/badge/version-1.1.75-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
@@ -58,7 +58,7 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 | 能力 | 说明 |
 |---|---|
 | 视频解码 | H.264 / HEVC / AV1，D3D11VA 硬件解码 + 软件回退 |
-| HDR | HDR10（PQ）与 HLG：10-bit 交换链 + BT.2020/PQ 输出；SDR 内容自动 SDR→PQ（203 nits 参考白），HLG 走反 OETF→线性→PQ，HDR10 直出；性能浮窗显示当前 HDR 格式 |
+| HDR | HDR10（PQ）与 HLG：10-bit 交换链 + BT.2020/PQ 输出；SDR 内容自动 SDR→PQ（203 nits 参考白），HLG 走反 OETF→线性→PQ，HDR10 直出；性能浮窗显示当前 HDR 格式；**全屏 / 切换窗口 / 最大化不再闪白**（1.1.73） |
 | PyroWave（实验） | 帧内编码实验路径，**需要 Foundation Sunshine**；解码器输出直接上屏，GPU 零拷贝（Y/Cb/Cr 三张共享纹理，Vulkan → D3D11）**默认启用**，想强制走 CPU 回读设 `ML_PYROWAVE_GPU=0`；主机颜色契约不满足 HDR 时自动降级 SDR 并提示 |
 | 音频 | Opus 解码 → WASAPI 共享模式输出 |
 | 分辨率 | 运行时动态切换（`0x5506`），可单独调整码率而不重连 |
@@ -68,6 +68,7 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 | 剪贴板 | 文本与图片双向同步（`0x5508`） |
 | 触控 | 多点触控：`WM_TOUCH` + `WM_POINTER*` 双路径上报（坐标按视频区归一化） |
 | 非标准端口 | RTSP / 视频 / 控制 / 音频端口全部按主机返回解析，HTTPS 端口按 HTTP 端口 −5 推导；同 IP 不同端口的多个主机可共存 |
+| 多地址 | 同一台电脑可同时记录多个地址（换了 IP 或又加了域名时**不覆盖原地址**）：在线探测与连接并行尝试，任意一个可达就能连；换地址不会要求重新配对（1.1.74） |
 | 主机证书 pinning | 配对时记录主机证书 SHA-256，之后每个请求校验证书，未 pin 一律拒绝（仅配对阶段放行），防止连到同域名下未配对的另一台机器 |
 | 降级提示 | 硬件解码回退软解、PyroWave GPU 回退、HDR 降级等事件显示为画面中下方胶囊提示（淡入淡出、不压暗画面） |
 | 性能浮窗 | FPS / 码率 / 网络延迟 / 丢包 / 解码耗时，位置与透明度可调 |
@@ -80,7 +81,7 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 - 开屏过渡、页面切换动画（按 Windows 官方 Page Refresh 规范实现）；
 - 电脑页与应用页统一的刷新按钮与在线状态探测；
 - 配对流程（PIN + 客户端证书）、应用列表与封面、远程结束运行中的应用；
-- 已配对主机再次添加时直接更换地址，不再重复配对；
+- 已配对主机再次添加时沿用配对身份、把新地址**追加**为备选地址，不再重复配对；
 - 单实例启动：重复启动直接激活已运行窗口；
 - 设置页支持鼠标滚轮、拖条与触屏拖动（带惯性）；
 - Wake-on-LAN 远程唤醒。
@@ -91,6 +92,8 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 - 检测到程序运行中时提示是否关闭后继续；
 - 分阶段安装进度（解压 / 注册表 / 快捷方式 / 卸载信息）；
 - 完成后按钮切换为「打开 / 关闭」，无多余弹窗；
+- 日志统一写 `%LOCALAPPDATA%\MoonlightForPC`（`app.log` / `decoder.log` / `childdiag.log` 等），
+  安装目录（Program Files）不再产生日志文件；
 - 支持静默安装与命令行卸载（见下）。
 
 ## 下载与安装
@@ -104,10 +107,10 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 
 ```powershell
 # 静默安装到默认路径
-MoonlightForPC-Setup-1.1.73.exe /silent
+MoonlightForPC-Setup-1.1.75.exe /silent
 
 # 静默安装到指定路径
-MoonlightForPC-Setup-1.1.73.exe /silent /dir="D:\Apps\Moonlight For PC"
+MoonlightForPC-Setup-1.1.75.exe /silent /dir="D:\Apps\Moonlight For PC"
 
 # 卸载
 & "C:\Program Files\Moonlight For PC\Uninstall.exe" /uninstall
@@ -248,6 +251,8 @@ HTTP 侧接口：
 - **PyroWave GPU 零拷贝默认启用**：想强制走 CPU 回读设环境变量 `ML_PYROWAVE_GPU=0`；
 - **系统无 GPU 时不支持**：设备管理器禁用显卡后 D3D 设备无法建立，软件解码即使解出帧也无法上屏；
 - **安装包未做代码签名**：SmartScreen 会提示「未知发布者」，选择「仍要运行」即可（正在申请 SignPath / Azure Trusted Signing）；
+- **日志在 `%LOCALAPPDATA%\MoonlightForPC`**：安装目录（Program Files）普通权限不可写，从 1.1.75 起不再往那里写日志；
+- **多地址暂不支持手动清理**：换 IP 后旧地址会保留为备选，暂需手改 `hosts.json` 删除；串流中途断线不会自动切到备选地址（退出重进即可）。
 - **设置保存在三个候选位置**：`%LOCALAPPDATA%\MoonlightForPC` → `%TEMP%\MoonlightForPC` → 程序目录，取第一个可写的。
 
 ## 路线图
@@ -257,6 +262,7 @@ HTTP 侧接口：
 | 代码签名（SignPath / Azure Trusted Signing） | 准备中 |
 | 手柄支持（XInput / DInput） | 规划中 |
 | HDR 支持（HDR10 / HLG） | **已完成**（1.1.72.1）；HDR 全屏闪白修复（1.1.73） |
+| 主机多地址（换 IP / 域名） | **已完成**（1.1.74） |
 | 主机证书 pinning | **已完成**（1.1.72.1） |
 | mDNS 主机发现 | 规划中 |
 | 麦克风支持 | 规划中 |
