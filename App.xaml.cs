@@ -52,6 +52,9 @@ public partial class App : Application
     {
         try
         {
+            // 先把旧版本留在 exe 目录的配对身份搬到 %LOCALAPPDATA%，再打开主窗口
+            CredStore.EnsureMigrated();
+
             _window = new MainWindow();
 
             // Activate 之前把窗口矩形压成目标值：只调 AppWindow 的话，第一次 ShowWindow
