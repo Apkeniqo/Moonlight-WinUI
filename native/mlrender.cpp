@@ -1469,6 +1469,17 @@ __declspec(dllexport) int ML_SetHdrOutput(int enabled)
         return -1;
     }
 
+    // 新 back buffer 的内容是未定义的（常见呈现为绿色），而重连后往往要等主机发 IDR
+    // 才有第一帧 —— 这里先清黑并显示，避免"重连恢复后大面积绿幕"。
+    if (g.rtv && g.ctx && g.swap)
+    {
+        const float clear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        g.ctx->OMSetRenderTargets(1, &g.rtv, nullptr);
+        g.ctx->ClearRenderTargetView(g.rtv, clear);
+        g.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        g.swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+    }
+
     Log("交换链已重建：%s", wantHdr ? "10-bit HDR" : "8-bit SDR");
     return 0;
 }

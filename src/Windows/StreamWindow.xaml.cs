@@ -578,6 +578,8 @@ public sealed partial class StreamWindow : Window
     private ControlWindow? _controlWindow;
     // ---- 断线自动重连 ----
     private DispatcherTimer? _connWatch;
+    private DispatcherTimer? _idrTimer;     // 重连恢复后催 IDR（主机可能迟迟不发关键帧 → 绿/黑屏）
+    private int _idrRetryLeft;
     private int _reconnectAttempts;
     private bool _reconnecting;
     private bool _wasConnected;
@@ -1377,6 +1379,60 @@ public sealed partial class StreamWindow : Window
         }
     }
 
+    /// <summary>
+    /// 重连恢复后催 IDR：主机在会话刚恢复时可能不主动发关键帧（HEVC 下画面一片绿/黑）。
+    /// 每 2 秒请求一次，最多 4 次；期间一旦有帧（Fps > 1）就停。
+    /// </summary>
+    private void StartIdrRecovery()
+    {
+        if (_video is null)
+        {
+            return;
+        }
+
+        _idrRetryLeft = 4;
+        try { _video.RequestIdrFrame(); } catch { }
+        ChildDiag("reconnect: 请求 IDR（第 1 次）");
+
+        _idrTimer ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        if (!_idrTimer.IsEnabled)
+        {
+            _idrTimer.Tick += IdrRetryTick;
+            _idrTimer.Start();
+        }
+    }
+
+    private void IdrRetryTick(object? sender, object e)
+    {
+        if (_closed || _video is null)
+        {
+            _idrTimer?.Stop();
+            return;
+        }
+
+        // 已经有帧在走，说明 IDR 到了
+        float fps = 0;
+        try { fps = _video.GetPerf().Fps; } catch { }
+        if (fps > 1)
+        {
+            _idrTimer?.Stop();
+            _idrRetryLeft = 0;
+            ChildDiag($"reconnect: 画面已恢复（fps={fps:F0}）");
+            return;
+        }
+
+        if (--_idrRetryLeft <= 0)
+        {
+            _idrTimer?.Stop();
+            ChildDiag("reconnect: IDR 重试耗尽，仍未收到画面");
+            ShowStatus("重连后未收到画面，如仍为绿/黑屏请退出串流重进");
+            return;
+        }
+
+        try { _video.RequestIdrFrame(); } catch { }
+        ChildDiag($"reconnect: 再次请求 IDR（剩余 {_idrRetryLeft}）");
+    }
+
     private async void ConnectionWatchTick(object? sender, object e)
     {
         if (_closed || _demo || _video is null || _reconnecting || _gaveUpReconnect || !_firstFrameShown)
@@ -1409,6 +1465,9 @@ public sealed partial class StreamWindow : Window
                 hideTimer.IsRepeating = false;
                 hideTimer.Tick += (_, _) => HideReconnectOverlay();
                 hideTimer.Start();
+
+                // 重连后主机可能迟迟不发 IDR（HEVC 下表现就是一片绿/黑），主动催几次
+                StartIdrRecovery();
             }
 
             _wasConnected = true;
