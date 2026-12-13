@@ -1183,17 +1183,26 @@ void PresentFrame()
 
     // 呈现帧率统计（每 2 秒一条）：和 ML_Frame 的 frame= 日志配合，
     // 就能区分"接收不够"还是"渲染泵不够"。
+    // 注意：窗口起点只在"打印"时更新，否则每帧刷新起点会让间隔永远是单帧间隔 → 永不打印。
     {
         static std::atomic<long long> shown{ 0 };
-        static std::atomic<ULONGLONG> lastTick{ 0 };
+        static std::atomic<ULONGLONG> windowStart{ 0 };
+        static std::atomic<long long> windowBase{ 0 };
+
         const long long n = shown.fetch_add(1) + 1;
         const ULONGLONG now = GetTickCount64();
-        const ULONGLONG prev = lastTick.exchange(now);
-        if (prev != 0 && now - prev >= 2000)
+        const ULONGLONG start = windowStart.load();
+        if (start == 0)
         {
-            shown.store(0);
+            windowStart.store(now);
+            windowBase.store(n);
+        }
+        else if (now - start >= 2000)
+        {
+            const long long base = windowBase.exchange(n);
+            windowStart.store(now);
             Log("render-fps: %.1f fps（%lld 帧 / %llums）",
-                (double)n * 1000.0 / (double)(now - prev), n, (unsigned long long)(now - prev));
+                (double)(n - base) * 1000.0 / (double)(now - start), n - base, (unsigned long long)(now - start));
         }
     }
 
