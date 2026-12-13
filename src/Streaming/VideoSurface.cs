@@ -265,6 +265,28 @@ public sealed class VideoSurface : IDisposable
     private static extern int ML_Frame();
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void ML_SetRenderThread(int enable, int fps);
+
+    /// <summary>
+    /// 渲染线程：启用后由 native 专用线程按 fps 调 ML_Frame，
+    /// C# 侧 <see cref="Render"/> 不再自己驱动（否则双泵）。
+    /// </summary>
+    public bool UseNativeRenderThread { get; private set; }
+
+    public void SetNativeRenderThread(bool enable, int fps)
+    {
+        try
+        {
+            ML_SetRenderThread(enable ? 1 : 0, fps);
+            UseNativeRenderThread = enable;
+        }
+        catch
+        {
+            UseNativeRenderThread = false;
+        }
+    }
+
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern void ML_Resize(int width, int height);
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
@@ -805,7 +827,13 @@ public sealed class VideoSurface : IDisposable
             return false;
         }
 
-        bool drew = ML_Frame() != 0;
+        // 渲染线程模式下由 native 线程泵帧，这里只拉统计（双泵会翻倍消耗并丢帧）
+        bool drew = false;
+        if (!UseNativeRenderThread)
+        {
+            drew = ML_Frame() != 0;
+        }
+
         ML_Stats(out int decoded, out double ms, out double frameLatencyMs);
         ML_Queue(out int depth, out long pushed, out long dropped);
         QueueDepth = depth;
@@ -892,11 +920,20 @@ public sealed class VideoSurface : IDisposable
         // 0=SDR 1=HDR10/PQ 2=HLG；同样要在 MS_Start 之前
         MS_SetHdrMode(hdrMode);
 
-        return MS_Start(host, width, height, fps, bitrateKbps, appId, httpPort, serverCertSha256 ?? string.Empty);
+        var rc2 = MS_Start(host, width, height, fps, bitrateKbps, appId, httpPort, serverCertSha256 ?? string.Empty);
+
+        // 起来之后把渲染泵交给 native 专用线程（UI 线程驱动实测只能到 ~85fps）
+        if (rc2 == 0)
+        {
+            SetNativeRenderThread(true, fps > 0 ? fps : 60);
+        }
+
+        return rc2;
     }
 
     public void StopStream()
     {
+        SetNativeRenderThread(false, 0);
         MS_Stop();
     }
 
@@ -982,6 +1019,8 @@ public sealed class VideoSurface : IDisposable
 
     public void Dispose()
     {
+        SetNativeRenderThread(false, 0);
+
         if (_initialized)
         {
             MS_Stop();   // 关窗口时把主机的会话也收掉

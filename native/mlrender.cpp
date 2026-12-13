@@ -2043,6 +2043,75 @@ extern "C" __declspec(dllexport) int ML_GetMonitorHdrNits(float* maxNits, float*
     return found ? 1 : 0;
 }
 
+// ---- 渲染线程（把 ML_Frame 从 WinUI UI 线程搬到专用线程，稳定泵帧）----
+// 背景：Win32 串流窗口是隐藏的，CompositionTarget.Rendering 不来送帧，
+// 原先靠 UI 线程 8ms 定时器兜底，但 UI 线程还要跑 XAML/面板/日志，
+// 实测被拖到 ~11.8ms/帧（≈85fps），100fps 串流跑不满。
+static std::thread g_renderThread;
+static std::atomic<bool> g_renderThreadRun{ false };
+static std::atomic<int> g_renderThreadFps{ 100 };
+
+static void RenderThreadProc()
+{
+    timeBeginPeriod(1);
+    using clock = std::chrono::steady_clock;
+
+    auto next = clock::now();
+    while (g_renderThreadRun.load(std::memory_order_relaxed))
+    {
+        int fps = g_renderThreadFps.load(std::memory_order_relaxed);
+        if (fps < 30) { fps = 30; }
+        if (fps > 240) { fps = 240; }
+        const auto step = std::chrono::microseconds(1000000 / fps);
+
+        ML_Frame();
+
+        next += step;
+        const auto now = clock::now();
+        if (now < next)
+        {
+            std::this_thread::sleep_until(next);
+        }
+        else
+        {
+            next = now;   // 落后就不追帧，避免堆积
+        }
+    }
+
+    timeEndPeriod(1);
+}
+
+extern "C" __declspec(dllexport) void ML_SetRenderThread(int enable, int fps)
+{
+    if (enable)
+    {
+        g_renderThreadFps.store(fps > 0 ? fps : 100);
+        if (g_renderThreadRun.exchange(true))
+        {
+            return;   // 已在跑，只更新目标 fps
+        }
+
+        if (g_renderThread.joinable())
+        {
+            g_renderThread.join();
+        }
+
+        g_renderThread = std::thread(RenderThreadProc);
+        Log("渲染线程启动：目标 %d fps", g_renderThreadFps.load());
+        return;
+    }
+
+    if (g_renderThreadRun.exchange(false))
+    {
+        if (g_renderThread.joinable())
+        {
+            g_renderThread.join();
+        }
+
+        Log("渲染线程已停止");
+    }
+}
+
 __declspec(dllexport) void ML_Resize(int w, int h)
 {
     if (!g.swap || w < 2 || h < 2)
