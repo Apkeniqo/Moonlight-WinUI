@@ -56,8 +56,7 @@ internal static class CredStore
     /// </summary>
     public static void EnsureMigrated()
     {
-        AppDataStore.Append("app.log",
-            $"{DateTime.Now:HH:mm:ss.fff} creds: migrate start src={ExeCredsDir} srcExists={Directory.Exists(ExeCredsDir)}{Environment.NewLine}");
+        CredDiag.Report(PrimaryCredsDir, ExeCredsDir);
 
         _ = Dir;
 
