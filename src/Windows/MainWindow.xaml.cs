@@ -1415,7 +1415,7 @@ public sealed partial class MainWindow : Window
         {
             Header = "刷新率（Hz）",
             Minimum = 10,
-            Maximum = 240,
+            Maximum = 500,
             SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
             Value = _settings.Fps > 0 ? _settings.Fps : 60,
         };
@@ -1436,9 +1436,9 @@ public sealed partial class MainWindow : Window
         }
 
         var fps = (int)Math.Round(box.Value);
-        if (fps < 10 || fps > 240)
+        if (fps < 10 || fps > 500)
         {
-            PersistSettings("刷新率超出范围（10–240 Hz）");
+            PersistSettings("刷新率超出范围（10–500 Hz）");
             return;
         }
 

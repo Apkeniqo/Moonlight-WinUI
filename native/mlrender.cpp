@@ -2061,7 +2061,7 @@ static void RenderThreadProc()
     {
         int fps = g_renderThreadFps.load(std::memory_order_relaxed);
         if (fps < 30) { fps = 30; }
-        if (fps > 240) { fps = 240; }
+        if (fps > 500) { fps = 500; }
         const auto step = std::chrono::microseconds(1000000 / fps);
 
         ML_Frame();

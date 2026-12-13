@@ -112,7 +112,7 @@ public sealed class StreamSettings
     /// <summary>用户自定义刷新率（Hz），下拉框里追加显示。</summary>
     public List<int> CustomRefreshRates { get; set; } = new();
 
-    public static readonly int[] RefreshRates = { 30, 60, 90, 120, 144 };
+    public static readonly int[] RefreshRates = { 30, 60, 90, 120, 144, 165, 180, 240, 360 };
 
     // 和 hosts.json 一样放到 %LOCALAPPDATA%：Program Files 下写不进去
     public static string FilePath => Path.Combine(AppDataStore.PrimaryDir, "settings.json");
@@ -179,7 +179,8 @@ public sealed class StreamSettings
             Height = 1080;
         }
 
-        if (Fps < 10 || Fps > 240)
+        // 上限放到 500：主机能编多少由主机决定，客户端不再替它限流
+        if (Fps < 10 || Fps > 500)
         {
             Fps = 60;
         }

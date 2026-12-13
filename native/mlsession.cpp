@@ -2496,8 +2496,7 @@ __declspec(dllexport) void MS_Perf(float* out)
     out[1] = encodeMs;
     out[2] = decodeMs;
     out[3] = netMs;
-    out[4] = (float)LiGetEstimatedVideoFrameLossPercentage();
-    out[5] = g_perfKbps;
+    out[4] = (float)LiGetEstimatedVideoFrameLossPercentage();    out[5] = g_perfKbps;
     // 帧延迟 = 端到端：主机编码 + 网络单程 + 客户端解码 + 上屏
     out[6] = encodeMs + netMs + decodeMs + renderMs;
 
@@ -2505,8 +2504,8 @@ __declspec(dllexport) void MS_Perf(float* out)
         static int perfLogTick = 0;
         if (++perfLogTick % 60 == 0)
         {
-            SLog("perf: enc=%.1f net=%.1f dec=%.1f render=%.1f e2e=%.1f", encodeMs, netMs, decodeMs, renderMs, out[6]);
-        }
+            SLog("perf: enc=%.1f net=%.1f dec=%.1f render=%.1f e2e=%.1f fps=%.1f loss=%.1f%% kbps=%.0f",
+                 encodeMs, netMs, decodeMs, renderMs, out[6], out[0], out[4], out[5]);
     }
 }
 
@@ -2578,3 +2577,4 @@ extern "C" __declspec(dllexport) int MS_GetRumble(int* low, int* high)
     if (high) { *high = (int)g_rumbleHigh.load(); }
     return 0;
 }
+} // extern "C"
