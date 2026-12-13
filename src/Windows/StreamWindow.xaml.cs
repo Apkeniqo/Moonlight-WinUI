@@ -1372,7 +1372,8 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
-        _connWatch ??= new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(800) };
+        // 断线判定间隔：500ms（原来 800ms，用户要求更跟手）
+        _connWatch ??= new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         if (!_connWatch.IsEnabled)
         {
             _connWatch.Tick += ConnectionWatchTick;
@@ -1460,7 +1461,9 @@ public sealed partial class StreamWindow : Window
 
         if (connected)
         {
-            if (_wasConnected && _reconnectAttempts > 0)
+            // 注意：不能用 _wasConnected 判断 —— 进入重连时它已被置 false，
+            // 用它做条件会导致「已恢复连接」的隐藏逻辑永远不执行，遮罩卡住不消失。
+            if (_reconnectAttempts > 0)
             {
                 ChildDiag("reconnect: 已恢复连接");
 
@@ -1468,7 +1471,7 @@ public sealed partial class StreamWindow : Window
                 HideStatus();
                 ReconnectRing.IsActive = false;
                 var hideTimer = DispatcherQueue.CreateTimer();
-                hideTimer.Interval = TimeSpan.FromSeconds(1.2);
+                hideTimer.Interval = TimeSpan.FromMilliseconds(600);
                 hideTimer.IsRepeating = false;
                 hideTimer.Tick += (_, _) => HideReconnectOverlay();
                 hideTimer.Start();
