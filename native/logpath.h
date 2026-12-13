@@ -16,6 +16,21 @@
 /// 以追加方式打开日志文件；目录逐级降级，全失败返回 nullptr。
 inline FILE* ML_OpenLogFile(const char* fileName)
 {
+    // 镜像目录：客户端设置里指定后（C# 通过 ML_LOG_DIR 环境变量传进来），
+    // 日志优先写到这里。远程排障时把它设成对方机器可读的共享路径即可拿到客户端日志。
+    char mirror[MAX_PATH] = {};
+    if (GetEnvironmentVariableA("ML_LOG_DIR", mirror, MAX_PATH) > 0 && mirror[0])
+    {
+        char mpath[MAX_PATH] = {};
+        CreateDirectoryA(mirror, nullptr);
+        sprintf_s(mpath, sizeof(mpath), "%s\\%s", mirror, fileName);
+        FILE* mf = nullptr;
+        if (fopen_s(&mf, mpath, "a") == 0 && mf)
+        {
+            return mf;
+        }
+    }
+
     char path[MAX_PATH] = {};
 
     char la[MAX_PATH] = {};

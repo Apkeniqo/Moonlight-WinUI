@@ -295,6 +295,14 @@
                                Opacity="0.55" FontSize="12" Margin="0,-8,0,0" />
 
                     <StackPanel Orientation="Horizontal" Spacing="12">
+                        <TextBlock Text="诊断日志目录" Width="110" VerticalAlignment="Center" />
+                        <TextBox x:Name="LogDirBox" Width="320" PlaceholderText="留空 = %LOCALAPPDATA%\MoonlightForPC"
+                                 TextChanged="LogDirBox_TextChanged" />
+                    </StackPanel>
+                    <TextBlock Text="排障用：填写后 native/C# 日志写到该目录（可设为对方机器能读的共享路径）"
+                               Opacity="0.55" FontSize="12" Margin="0,-8,0,0" />
+
+                    <StackPanel Orientation="Horizontal" Spacing="12">
                         <TextBlock Text="码率" Width="110" VerticalAlignment="Center" />
                         <NumberBox x:Name="BitrateBox" Width="200" Minimum="1" Maximum="1000"
                                    SpinButtonPlacementMode="Compact" ValueChanged="BitrateBox_ValueChanged" />

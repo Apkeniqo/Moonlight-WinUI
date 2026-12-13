@@ -1243,6 +1243,22 @@ void PresentFrame()
 
 void DrawFrame(AVFrame* frame)
 {
+
+    // 绿幕诊断：帧格式/关键帧/尺寸
+    {
+        static int lastFmt = -1;
+        static int logged = 0;
+        const int fmtNow = (int)frame->format;
+        if (fmtNow != lastFmt || logged < 3)
+        {
+            lastFmt = fmtNow;
+            logged++;
+            Log("DrawFrame: fmt=%d %dx%d key=%d hdr=%d hdrFmt=%d copyW=%d copyH=%d",
+                fmtNow, frame->width, frame->height,
+                (frame->flags & AV_FRAME_FLAG_KEY) ? 1 : 0,
+                g.hdrOutput ? 1 : 0, g.hdrFormat, g.copyW, g.copyH);
+        }
+    }
     if (frame->width > 0 && frame->height > 0)
     {
         g.streamW = frame->width;
@@ -1962,6 +1978,9 @@ __declspec(dllexport) int ML_Frame(void)
         drew = true;
         if (dn % 120 == 0)
         {
+            Log("present: dn=%llu key=%d hdr=%d hdrFmt=%d copy=%dx%d",
+                (unsigned long long)dn, g.sawKeyFrame.load() ? 1 : 0,
+                g.hdrOutput ? 1 : 0, g.hdrFormat, g.copyW, g.copyH);
             // 无条件打一条：软解不出画面时用它区分"没到上屏这一层"还是"上传/格式不对"
             Log("draw=%llu queue=%d fmt=%d %dx%d",
                 (unsigned long long)dn, (int)g.queueDepth,

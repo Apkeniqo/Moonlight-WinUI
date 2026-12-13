@@ -73,6 +73,9 @@ public sealed class StreamSettings
     /// <summary>文件传输成功时是否弹提示（"已通知主机可粘贴 / 主机发来文件"）。超限丢弃提示不受此开关影响。</summary>
     public bool FileTransferNotifySuccess { get; set; } = true;
 
+    /// <summary>诊断日志镜像目录（空 = 默认 %LOCALAPPDATA%）。排障时指向对方可读的共享路径。</summary>
+    public string LogDir { get; set; } = string.Empty;
+
     public bool EnableLogging { get; set; } = true;
 
     /// <summary>

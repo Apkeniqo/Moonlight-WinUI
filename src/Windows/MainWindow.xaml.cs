@@ -1962,6 +1962,7 @@ public sealed partial class MainWindow : Window
         BitrateBox.Value = Math.Clamp(_settings.BitrateKbps / 1000.0, 5, 1000);
         FileTransferMaxBox.Value = Math.Clamp(_settings.FileTransferMaxMb, 0, 1048576);
         FileTransferNotifySwitch.IsOn = _settings.FileTransferNotifySuccess;
+        LogDirBox.Text = _settings.LogDir;
         FileTransferMaxText.Text = _settings.FileTransferMaxMb <= 0
             ? "不限制"
             : $"{_settings.FileTransferMaxMb} MB";
@@ -2047,6 +2048,33 @@ public sealed partial class MainWindow : Window
         _settings.MouseSensitivity = Math.Round(e.NewValue, 2);
         MouseSensitivityText.Text = $"{_settings.MouseSensitivity:F2}×";
         PersistSettings($"指针灵敏度 {_settings.MouseSensitivity:F2}×");
+    }
+
+    private void LogDirBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (LogDirBox is null || _settings is null)
+        {
+            return;
+        }
+
+        var value = (LogDirBox.Text ?? string.Empty).Trim();
+        if (string.Equals(value, _settings.LogDir, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _settings.LogDir = value;
+        _settings.Save();
+
+        try
+        {
+            Environment.SetEnvironmentVariable("ML_LOG_DIR", value.Length > 0 ? value : null);
+        }
+        catch
+        {
+        }
+
+        LogDiag($"诊断日志目录：{(value.Length > 0 ? value : "(默认)")}");
     }
 
     private void FileTransferNotifySwitch_Toggled(object sender, RoutedEventArgs e)

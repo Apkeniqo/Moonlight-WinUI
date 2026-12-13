@@ -52,6 +52,19 @@ public partial class App : Application
     {
         try
         {
+            // 日志镜像目录：native 的 ML_OpenLogFile 读这个环境变量（远程排障用）
+            try
+            {
+                var logDir = StreamSettings.Load().LogDir;
+                if (!string.IsNullOrWhiteSpace(logDir))
+                {
+                    Environment.SetEnvironmentVariable("ML_LOG_DIR", logDir);
+                }
+            }
+            catch
+            {
+            }
+
             // 先把旧版本留在 exe 目录的配对身份搬到 %LOCALAPPDATA%，再打开主窗口
             CredStore.EnsureMigrated();
 
