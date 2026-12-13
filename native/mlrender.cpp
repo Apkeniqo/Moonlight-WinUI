@@ -1282,12 +1282,27 @@ void DrawFrame(AVFrame* frame)
         tex->GetDesc(&desc);
         const bool tenBit = (desc.Format == DXGI_FORMAT_P010 || desc.Format == DXGI_FORMAT_P016);
 
-        if (!EnsureCopyTexture(frame->width, frame->height, tenBit))
+        // 用解码纹理的**实际尺寸**建 copyTex：DXVA 的 HEVC/AV1 纹理常按 128 对齐
+        // （2560x1440 实际可能是 2560x1536）。拿 frame->width/height 建目标纹理会让
+        // CopySubresourceRegion 尺寸不匹配而整块失败，copyTex 保持全 0 —— 全 0 NV12 = 绿。
+        // 参考 moonlight-qt：Adjust AV1 surface alignment to match FFmpeg behavior
+        const int texW = (int)desc.Width;
+        const int texH = (int)desc.Height;
+        if (!EnsureCopyTexture(texW, texH, tenBit))
         {
             return;
         }
 
         g.ctx->CopySubresourceRegion(g.copyTex, 0, 0, 0, 0, tex, (UINT)slice, nullptr);
+        static int lastCopySig = -1;
+        const int copySig = (int)desc.Format * 1000 + texW + texH;
+        if (lastCopySig != copySig)
+        {
+            lastCopySig = copySig;
+            Log("copy 纹理：src=%dx%d fmt=%d slice=%d → copy=%dx%d",
+                texW, texH, (int)desc.Format, slice, g.copyW, g.copyH);
+        }
+
         PresentFrame();
         return;
     }
