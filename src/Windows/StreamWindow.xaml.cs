@@ -216,6 +216,8 @@ public sealed partial class StreamWindow : Window
         // 从后台线程记一行日志，用来区分"解码卡住"和"UI 线程被卡住"。
         _lastRenderTickMs = Environment.TickCount64;
         StartRenderHeartbeat();
+        StartConnectionWatch();   // ���依赖「显示性能信息」开关，独立启动
+
 
         // 切走窗口就解锁：不然指针一直藏着，用户会以为鼠标坏了
         Activated += (_, e) =>
@@ -587,6 +589,8 @@ public sealed partial class StreamWindow : Window
     private long _lastPackets = -1;       // 上一次看到的接收包数
     private long _lastPacketsTick;        // 包数最后一次变化的时刻
     private long _reconnectStartTick;     // 本轮重连开始时刻（判断恢复要看这之后有没有新包）
+    private bool _packetsGrew;            // 本次采样包数是否真的增长（排除 StartStream 清零）
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _overlayHideTimer;   // 「已重新连接」提示的隐藏定时器（可取消）
     private const int StallMs = 1500;     // 多久没有新包就判定断线（不等 MLC 的 TCP 超时）
     private bool _gaveUpReconnect;
     private const int MaxReconnectAttempts = 5;
@@ -1401,9 +1405,11 @@ public sealed partial class StreamWindow : Window
         ChildDiag("reconnect: 请求 IDR（第 1 次）");
 
         _idrTimer ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        // 每次重连都重新绑定会叠加多个 handler（日志里「画面已恢复」连打 2~3 次）
+        _idrTimer.Tick -= IdrRetryTick;
+        _idrTimer.Tick += IdrRetryTick;
         if (!_idrTimer.IsEnabled)
         {
-            _idrTimer.Tick += IdrRetryTick;
             _idrTimer.Start();
         }
     }
@@ -1446,11 +1452,9 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
-        // StartStream 只是启动线程，native 侧服务器握手还要几秒：这段时间不算断线
-        if (Environment.TickCount64 < _reconnectGraceUntil)
-        {
-            return;
-        }
+        // StartStream 只是启动线程，native 侧握手还要几秒：这段时间不判「断线」，
+        // 但**不能**挡住「恢复」判定（否则包回来了还要干等 8 秒才收遮罩）。
+        var inGrace = Environment.TickCount64 < _reconnectGraceUntil;
 
         bool connected;
         bool stalled;
@@ -1463,6 +1467,9 @@ public sealed partial class StreamWindow : Window
             var nowTick = Environment.TickCount64;
             if (packets != _lastPackets)
             {
+                // StartStream 会把 native 的包计数清零：那不是「新包到达」，
+                // 否则一启动就误判"已恢复"，遮罩闪一下又弹回来。
+                _packetsGrew = packets > _lastPackets;
                 _lastPackets = packets;
                 _lastPacketsTick = nowTick;
             }
@@ -1470,8 +1477,9 @@ public sealed partial class StreamWindow : Window
             // 首帧还没来时不算停滞（启动阶段本来就没包）
             stalled = _wasConnected && _lastPacketsTick > 0 && nowTick - _lastPacketsTick > StallMs;
         }
-        catch
+        catch (Exception ex)
         {
+            ChildDiag($"watch: StreamStats 异常 {ex.GetType().Name} {ex.Message}");
             return;
         }
 
@@ -1480,8 +1488,9 @@ public sealed partial class StreamWindow : Window
         // 单看 connected 会把 stalled 忽略掉，遮罩只能等 10 秒才弹。
         var healthy = connected && !stalled;
 
-        // 恢复条件：健康，或者本轮重连之后已经有新包（画面真的在动）
-        if (healthy || (_reconnectAttempts > 0 && _lastPacketsTick > _reconnectStartTick))
+        // 恢复条件：健康，或者本轮重连之后确实有新包（排除包计数归零造成的假恢复）
+        if (healthy || (_reconnectAttempts > 0 && _packetsGrew && _lastPackets > 0 &&
+                        _lastPacketsTick > _reconnectStartTick))
         {
             // 注意：不能用 _wasConnected 判断 —— 进入重连时它已被置 false，
             // 用它做条件会导致「已恢复连接」的隐藏逻辑永远不执行，遮罩卡住不消失。
@@ -1492,10 +1501,21 @@ public sealed partial class StreamWindow : Window
                 ShowReconnectOverlay("已重新连接", "画面即将恢复");
                 HideStatus();
                 ReconnectRing.IsActive = false;
+                _overlayHideTimer?.Stop();
                 var hideTimer = DispatcherQueue.CreateTimer();
                 hideTimer.Interval = TimeSpan.FromMilliseconds(600);
                 hideTimer.IsRepeating = false;
-                hideTimer.Tick += (_, _) => HideReconnectOverlay();
+                hideTimer.Tick += (_, _) =>
+                {
+                    // 期间又断了：别用旧的定时器把新一轮遮罩藏掉
+                    if (_reconnecting || _reconnectAttempts > 0)
+                    {
+                        return;
+                    }
+
+                    HideReconnectOverlay();
+                };
+                _overlayHideTimer = hideTimer;
                 hideTimer.Start();
 
                 // 重连后主机可能迟迟不发 IDR（HEVC 下表现就是一片绿/黑），主动催几次
@@ -1506,6 +1526,11 @@ public sealed partial class StreamWindow : Window
             _reconnectAttempts = 0;
             _reconnectGraceUntil = 0;
             return;
+        }
+
+        if (inGrace)
+        {
+            return;   // 建连宽限期内不判「断线」（恢复判定在上面，不受影响）
         }
 
         if (!_wasConnected && _reconnectAttempts == 0)
@@ -1587,7 +1612,7 @@ public sealed partial class StreamWindow : Window
             ChildDiag($"reconnect: StartStream rc={rc}");
             if (rc == 0)
             {
-                _reconnectGraceUntil = Environment.TickCount64 + 8000;   // 给 native 建连留 8 秒
+                _reconnectGraceUntil = Environment.TickCount64 + 3000;   // 建连宽限期（只防误判断线，恢复不等它）
             }
 
             // 重连后主机的光标模式会重置，重新申请本地光标
@@ -2454,7 +2479,8 @@ public sealed partial class StreamWindow : Window
         if (_useWin32Stream && _childVideoCreated && _video is not null && p.Fps > 0 && !_firstFrameShown)
         {
             _firstFrameShown = true;
-            StartConnectionWatch();   // 首帧之后盯着连接状态，断了自动重连
+            // 断线看门狗改在串流启动成功时就会启动（见 StartChildStream），这里只兜底一次
+            StartConnectionWatch();
             _video.SetWindowVideoReady(true);
             _video.SetWindowStatus(string.Empty);   // 首帧到了，把「正在建立视频会话…」遮罩收掉
             _stageTimer?.Stop();

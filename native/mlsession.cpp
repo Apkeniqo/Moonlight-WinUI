@@ -79,7 +79,9 @@ namespace {
 
 constexpr int kDefaultHttpPort = 47989;   // Sunshine 默认 HTTP 端口（HTTPS = HTTP - 5）
 int g_httpsPort = 47984;                 // 本次会话实际用的 HTTPS 端口（由 MS_Start 的 httpPort 决定）
-constexpr int kServerInfoTimeoutMs = 8000;
+// 断网/网络刚恢复时，主机 SYN 可能还被挡：8000ms 会白等到超时，上层只能干等。
+// 局域网正常 100ms 内必有响应，2.2s 足够；失败就让上层尽快重试。
+constexpr int kServerInfoTimeoutMs = 2200;
 constexpr int kLaunchTimeoutMs = 120000; // 主机启动应用可能要很久，照抄 Qt 的 LAUNCH_TIMEOUT_MS
 
 // ---------------------------------------------------------------- 全局状态
