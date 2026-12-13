@@ -584,6 +584,10 @@ public sealed partial class StreamWindow : Window
     private bool _reconnecting;
     private bool _wasConnected;
     private long _reconnectGraceUntil;   // StartStream 返回后的宽限期（native 建连要几秒，别被看门狗连环掐断）
+    private long _lastPackets = -1;       // 上一次看到的接收包数
+    private long _lastPacketsTick;        // 包数最后一次变化的时刻
+    private long _reconnectStartTick;     // 本轮重连开始时刻（判断恢复要看这之后有没有新包）
+    private const int StallMs = 1500;     // 多久没有新包就判定断线（不等 MLC 的 TCP 超时）
     private bool _gaveUpReconnect;
     private const int MaxReconnectAttempts = 5;
 
@@ -1449,17 +1453,30 @@ public sealed partial class StreamWindow : Window
         }
 
         bool connected;
+        bool stalled;
         try
         {
-            var (_, _, isConnected) = _video.StreamStats();
+            var (packets, _, isConnected) = _video.StreamStats();
             connected = isConnected;
+
+            // 断网时 MLC 要等 TCP 超时（约 10 秒）才报断开，先用「包数停滞」快速判定
+            var nowTick = Environment.TickCount64;
+            if (packets != _lastPackets)
+            {
+                _lastPackets = packets;
+                _lastPacketsTick = nowTick;
+            }
+
+            // 首帧还没来时不算停滞（启动阶段本来就没包）
+            stalled = _wasConnected && _lastPacketsTick > 0 && nowTick - _lastPacketsTick > StallMs;
         }
         catch
         {
             return;
         }
 
-        if (connected)
+        // 恢复条件：MLC 报已连接，或者本轮重连之后已经有新包（画面真的在动）
+        if (connected || (_reconnectAttempts > 0 && _lastPacketsTick > _reconnectStartTick))
         {
             // 注意：不能用 _wasConnected 判断 —— 进入重连时它已被置 false，
             // 用它做条件会导致「已恢复连接」的隐藏逻辑永远不执行，遮罩卡住不消失。
@@ -1491,7 +1508,11 @@ public sealed partial class StreamWindow : Window
             return;   // 还没连上过，不当作断线
         }
 
+        ChildDiag($"reconnect: 判定断线 connected={connected} stalled={stalled} " +
+                    $"lastPkt={_lastPackets} 静默={(Environment.TickCount64 - _lastPacketsTick)}ms");
+
         _wasConnected = false;   // 重连期间不接受"断线"判定，等宽限期过或真正连上
+        _reconnectStartTick = Environment.TickCount64;
         _reconnecting = true;
         try
         {
