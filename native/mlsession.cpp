@@ -1721,7 +1721,19 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
 
     sc.width = width;
     sc.height = height;
-    sc.fps = fps;
+
+    // 主机侧在部分请求档位会把最小帧间隔钉在 8.33ms（120fps），
+    // 表现为"请求 240 实际只出 180"，而请求 480 反而能出 260。
+    // 这里给请求值留一点余量，让它落在不受该限制的档位；
+    // 用户设置仍按原值显示，实际只会 ≥ 设定值（≤ 编码器能力）。
+    int hostFps = fps;
+    if (fps > 120 && fps < 480)
+    {
+        hostFps = (fps * 115 + 99) / 100;   // 1.15 倍，向上取整
+        if (hostFps > 500) { hostFps = 500; }
+    }
+
+    sc.fps = hostFps;
     sc.bitrate = bitrateKbps;
     // 视频包大小：1024 是官方老默认值，但 PyroWave 帧内编码单帧可达 700KB+，
     // 1024 字节一包意味着 100fps 下 79k pps，Realtek 千兆网卡/驱动在这个 pps
@@ -1915,7 +1927,7 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
                   "/%s?appid=%d&mode=%dx%dx%d&additionalStates=1&sops=0&clientname=MoonlightWinUI"
                   "&rikey=%s&rikeyid=%d&localAudioPlayMode=0"
                   "&surroundAudioInfo=%d&remoteControllersBitmap=0&gcmap=0&gcpersist=0&hdrMode=%d%s%s",
-                  verb, launchAppId, width, height, fps,
+                  verb, launchAppId, width, height, hostFps,
                   riKeyHex.c_str(), riKeyId,
                   SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(sc.audioConfiguration),
                   g_hdrMode, hdrCaps,
@@ -1927,6 +1939,11 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
 
     const char* verb = (currentGame != 0) ? "resume" : "launch";
     int appIdUsed = appId;
+
+    if (hostFps != fps)
+    {
+        SLog("请求帧率：设定 %d → 向主机请求 %d（避开 8.33ms 最小帧间隔档位）", fps, hostFps);
+    }
 
     SetStage(Phase::Starting, "%s：请主机启动应用 %d…", verb, appId);
 
