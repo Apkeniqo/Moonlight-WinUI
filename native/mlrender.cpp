@@ -439,6 +439,8 @@ struct Renderer
     std::atomic<double> lastPresentMs{0};
     std::atomic<int> pyrowaveActive{0};   // PyroWave 解码在 mlsession，这里只存标志给 UI 查
     std::atomic<int> queueDepth{0};
+    // 重连/切解码器后必须先见到关键帧，否则 HEVC/H.264 会解出一片绿
+    std::atomic<bool> sawKeyFrame{false};
 };
 
 Renderer g;
@@ -489,6 +491,13 @@ bool CreateRenderTarget();
 void ApplyHostHdrColorSpace();
 
 extern "C" void LiRequestIdrFrame(void);
+
+// mlsession 在每次 MS_Start（含重连）时调用：清掉关键帧标志，避免把上一会话的参考帧当有效
+extern "C" __declspec(dllexport) void ML_ResetKeyFrame(void)
+{
+    g.sawKeyFrame.store(false);
+    // 日志由调用方（MS_Start）记录，这里在 Log 定义之前不能调用
+}
 
 // 请求主机补发关键帧（换解码器 / 分辨率变化后用），后台线程延迟 200ms 发，避免打断当前流程
 void RequestIdrSoon()
@@ -1031,6 +1040,25 @@ extern "C" __declspec(dllexport) int ML_PollNotice(char* buf, int cap)
 void PresentFrame()
 {
     const double presentStart = NowSeconds();
+
+    // 还没见到关键帧：解码输出是绿/灰块，别上屏；保持黑屏等 IDR
+    if (!g.sawKeyFrame.load() && g.pyrowaveActive.load() != 2)
+    {
+        static bool loggedWait = false;
+        if (!loggedWait)
+        {
+            loggedWait = true;
+            Log("尚未收到关键帧：保持黑屏");
+        }
+
+        const float clearWait[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        g.ctx->OMSetRenderTargets(1, &g.rtv, nullptr);
+        g.ctx->ClearRenderTargetView(g.rtv, clearWait);
+        g.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        g.swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        HudDraw(g.swap, g.w, g.h);
+        return;
+    }
     D3D11_VIEWPORT vp = { 0, 0, (float)g.w, (float)g.h, 0, 1 };
     g.ctx->OMSetRenderTargets(1, &g.rtv, nullptr);
     g.ctx->RSSetViewports(1, &vp);
@@ -1548,6 +1576,7 @@ __declspec(dllexport) int ML_SetVideoFormat(int mlcFormat)
     }
 
     std::lock_guard<std::mutex> decodeLock(g.decodeLock);
+    g.sawKeyFrame.store(false);   // 换解码器后旧参考帧作废，重新等 IDR
     bool ok = OpenDecoder(want, hardware);
 
     // 硬解失败：AV1 回退软解；其它编码器也尽量回退，别让整场会话直接黑屏
@@ -1608,6 +1637,24 @@ bool DecodeQueuedPacketsLocked()
             break;
         }
         memcpy(g.pkt->data, au.data(), au.size());
+        // 没见过关键帧时，P/B 帧解出来就是绿/灰块：直接丢掉，等 IDR
+        if (!g.sawKeyFrame.load() && (g.pkt->flags & AV_PKT_FLAG_KEY) == 0)
+        {
+            static std::atomic<long long> droppedBeforeIdr{0};
+            const long long n = droppedBeforeIdr.fetch_add(1) + 1;
+            if (n == 1 || n % 200 == 0)
+            {
+                Log("等待关键帧：已丢弃 %lld 个非关键帧包", (long long)n);
+            }
+            continue;
+        }
+
+        if ((g.pkt->flags & AV_PKT_FLAG_KEY) != 0 && !g.sawKeyFrame.load())
+        {
+            g.sawKeyFrame.store(true);
+            Log("收到关键帧，恢复上屏");
+        }
+
         const int sendRet = avcodec_send_packet(g.dec, g.pkt);
 
         // 解码器缓冲满时 send 返回 EAGAIN，这一包并没有被消费：先取干净再重送一次
@@ -1788,6 +1835,24 @@ __declspec(dllexport) int ML_Frame(void)
             break;
         }
         memcpy(g.pkt->data, au.data(), au.size());
+        // 没见过关键帧时，P/B 帧解出来就是绿/灰块：直接丢掉，等 IDR
+        if (!g.sawKeyFrame.load() && (g.pkt->flags & AV_PKT_FLAG_KEY) == 0)
+        {
+            static std::atomic<long long> droppedBeforeIdr{0};
+            const long long n = droppedBeforeIdr.fetch_add(1) + 1;
+            if (n == 1 || n % 200 == 0)
+            {
+                Log("等待关键帧：已丢弃 %lld 个非关键帧包", (long long)n);
+            }
+            continue;
+        }
+
+        if ((g.pkt->flags & AV_PKT_FLAG_KEY) != 0 && !g.sawKeyFrame.load())
+        {
+            g.sawKeyFrame.store(true);
+            Log("收到关键帧，恢复上屏");
+        }
+
         const int sendRet = avcodec_send_packet(g.dec, g.pkt);
 
         // 解码器缓冲满时 send 会返回 EAGAIN，而这一包并没有被消费。
@@ -2257,6 +2322,8 @@ __declspec(dllexport) void ML_Queue(int* depth, long long* pushed, long long* dr
 __declspec(dllexport) void ML_Close(void)
 {
     std::lock_guard<std::mutex> decodeLock(g.decodeLock);
+
+    g.sawKeyFrame.store(false);   // 下次会话必须重新等关键帧
 
     g.running = false;
     if (g.feeder.joinable())

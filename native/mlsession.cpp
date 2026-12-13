@@ -58,6 +58,7 @@ extern "C" void ML_PushPacket(const void* data, int len);
 
 // mlrender.cpp：按协商结果切 H.264 / HEVC 解码器（VIDEO_FORMAT_* 值）
 extern "C" int ML_SetVideoFormat(int mlcFormat);
+extern "C" void ML_ResetKeyFrame(void);   // mlrender.cpp：重置"等关键帧"标志
 extern "C" int ML_SetHdrContent(int mode);
 // mlrender.cpp：查询当前显示器（DXGI_OUTPUT_DESC1）的 HDR 亮度能力，供 launch 上报亮度校准
 extern "C" int ML_GetMonitorHdrNits(float* maxNits, float* minNits, float* maxFullNits);
@@ -2203,6 +2204,9 @@ __declspec(dllexport) int MS_Start(const char* host, int width, int height, int 
     {
         return -4;
     }
+
+    // 每次会话（含重连）都要重新等关键帧：否则第一帧是 P 帧，HEVC/H.264 会解出一片绿
+    ML_ResetKeyFrame();
 
     // 主机证书 pin（配对时记录）：必须非空并匹配，防止连到同域名下的另一台机器。
     // 老记录没有指纹时直接拒绝，提示重新配对（不再"静默不校验"）。
