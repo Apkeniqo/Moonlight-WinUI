@@ -151,6 +151,10 @@ static pyrowave_decoder g_pyroDec = nullptr;
 
 // 本会话已提交的解码单元数：0 表示还没拿到关键帧（对齐 moonlight-qt 的 FFmpegVideoDecoder::m_FramesIn）
 static std::atomic<int> g_framesIn{0};
+
+// IDR 等待兜底的起始时间戳（MS_Start 清零）：函数内 static 会跨会话残留，
+// 导致重连后立刻放宽、不等 IDR 就喂 P 帧 → 绿。
+static std::atomic<long long> g_firstRejectTick{0};
 static int g_pyroWidth = 0;
 static int g_pyroHeight = 0;
 static long long g_pyroFrames = 0;
@@ -1548,17 +1552,16 @@ int DrSubmitDecodeUnit(PDECODE_UNIT du)
     // 把 P 帧喂给解码器会解出绿/灰块（重连后大面积绿幕的根因）。
     if (g_framesIn.load() == 0 && du->frameType != FRAME_TYPE_IDR)
     {
-        // 兜底：主机一直不发 IDR 时不能永远黑屏 —— 拒绝超过 3 秒就放宽一次
-        static std::atomic<long long> firstRejectTick{0};
-        if (firstRejectTick.load() == 0)
+        // 兜底：主机一直不发 IDR 时不能永远黑屏 —— 拒绝超过 3 秒就放宽一次（时间戳在 MS_Start 清零）
+        if (g_firstRejectTick.load() == 0)
         {
-            firstRejectTick.store((long long)GetTickCount64());
+            g_firstRejectTick.store((long long)GetTickCount64());
         }
-        if ((long long)GetTickCount64() - firstRejectTick.load() > 3000)
+        if ((long long)GetTickCount64() - g_firstRejectTick.load() > 3000)
         {
             SLog("等待 IDR 超时 3 秒，放宽接受非关键帧（frameType=%d）", (int)du->frameType);
             g_framesIn.store(1);
-            firstRejectTick.store(0);
+            g_firstRejectTick.store(0);
         }
         else
         {
@@ -1593,8 +1596,8 @@ int DrSubmitDecodeUnit(PDECODE_UNIT du)
         return DR_OK;
     }
 
-    // DECODE_UNIT.frameType: 1 = IDR（key），2 = I，3 = P，4 = B
-    const int isKey = (du->frameType == 1 || du->frameType == 2) ? 1 : 0;
+    // MLC 的 frameType 只有两种：FRAME_TYPE_PFRAME(0) / FRAME_TYPE_IDR(1)
+    const int isKey = (du->frameType == FRAME_TYPE_IDR) ? 1 : 0;
     ML_PushPacketEx(au.data(), (int)au.size(), isKey);
     g_framesIn.fetch_add(1);
     g_bytes += (long long)au.size();
@@ -2243,6 +2246,7 @@ __declspec(dllexport) int MS_Start(const char* host, int width, int height, int 
     // 每次会话（含重连）都要重新等关键帧：否则第一帧是 P 帧，HEVC/H.264 会解出一片绿
     ML_ResetKeyFrame();
     g_framesIn.store(0);
+    g_firstRejectTick.store(0);
 
     // 主机证书 pin（配对时记录）：必须非空并匹配，防止连到同域名下的另一台机器。
     // 老记录没有指纹时直接拒绝，提示重新配对（不再"静默不校验"）。

@@ -398,6 +398,7 @@ struct Renderer
     // --- 解码 ---
     AVCodecContext* dec = nullptr;
     AVCodecID codecId = AV_CODEC_ID_NONE;   // 当前解码器对应的编码器（H264 / HEVC / AV1）
+    int mlcFormat = 0;                      // 上次 ML_SetVideoFormat 的原始 MLC 格式码（区分 HEVC 8bit / Main10）
     bool software = false;                  // true = 软件解码（AV1 走这条）
     AVBufferRef* hw = nullptr;
     AVPacket* pkt = nullptr;
@@ -494,11 +495,32 @@ void ApplyHostHdrColorSpace();
 
 extern "C" void LiRequestIdrFrame(void);
 
+void RequestIdrSoon();   // 定义在下方
+
 // mlsession 在每次 MS_Start（含重连）时调用：清掉关键帧标志，避免把上一会话的参考帧当有效
+// 每次 MS_Start（含重连）调用：重连复用同一个 AVCodecContext，
+// 不 flush 的话上一会话的 DPB/SPS 会污染新流，FFmpeg 会静默输出全 0 帧（NV12 全 0 = 整屏绿）。
 extern "C" __declspec(dllexport) void ML_ResetKeyFrame(void)
 {
     g.sawKeyFrame.store(false);
     g.hasFrame.store(false);
+
+    {
+        std::lock_guard<std::mutex> lock(g.decodeLock);
+        if (g.dec)
+        {
+            avcodec_flush_buffers(g.dec);   // 丢掉上一会话的参考帧与参数集缓存
+        }
+        if (g.hold) { av_frame_unref(g.hold); }
+        if (g.frame) { av_frame_unref(g.frame); }
+    }
+    {
+        std::lock_guard<std::mutex> q(g.qmutex);
+        g.queue.clear();
+        g.queueDepth = 0;
+    }
+
+    RequestIdrSoon();   // 主动向主机要关键帧（重连后主机不一定会自己发）
     // 日志由调用方（MS_Start）记录，这里在 Log 定义之前不能调用
 }
 
@@ -861,7 +883,10 @@ bool ReadWholeFile(const char* path, std::vector<uint8_t>& out)
 // 懒创建 NV12 拷贝纹理 + 两个平面 SRV（硬解/软解共用）
 bool EnsureCopyTexture(int width, int height, bool tenBit = false)
 {
-    if (g.copyTex && g.copyW == width && g.copyH == height && g.copyTenBit == tenBit)
+    // 必须同时校验 SRV：DrCleanup 会释放 g.srvY/g.srvUV 却保留 copyTex，
+    // 只按尺寸命中缓存就会拿到 nullptr SRV → 采样全 0 → 整屏绿。
+    if (g.copyTex && g.srvY && g.srvUV &&
+        g.copyW == width && g.copyH == height && g.copyTenBit == tenBit)
     {
         return true;
     }
@@ -1615,8 +1640,13 @@ __declspec(dllexport) int ML_SetVideoFormat(int mlcFormat)
         return -2;
     }
 
-    if (g.dec && g.codecId == want)
+    if (g.dec && g.codecId == want && g.mlcFormat == mlcFormat)
     {
+        // 重连复用同一个解码器：必须丢掉上一会话的参考帧(DPB)，
+        // 否则新流的 IDR 会与旧 poc/frame_num 冲突，解出全 0 帧（绿）。
+        avcodec_flush_buffers(g.dec);
+        g.sawKeyFrame.store(false);
+        g.hasFrame.store(false);
         return 0; // 已经是这个编码器
     }
 
@@ -1698,13 +1728,23 @@ bool DecodeQueuedPacketsLocked()
             continue;
         }
 
-        if ((g.pkt->flags & AV_PKT_FLAG_KEY) != 0 && !g.sawKeyFrame.load())
+        const int sendRet = avcodec_send_packet(g.dec, g.pkt);
+
+        // 只有真正喂进解码器才算「有关键帧」：send 失败时解出的绿帧不能被放行
+        if (sendRet >= 0 && (g.pkt->flags & AV_PKT_FLAG_KEY) != 0 && !g.sawKeyFrame.load())
         {
             g.sawKeyFrame.store(true);
             Log("收到关键帧，恢复上屏");
         }
-
-        const int sendRet = avcodec_send_packet(g.dec, g.pkt);
+        else if (sendRet < 0 && sendRet != AVERROR(EAGAIN))
+        {
+            static std::atomic<int> sendErr{ 0 };
+            if (sendErr.fetch_add(1) < 5)
+            {
+                Log("!! send_packet 失败 %d（codec=%d key=%d）", sendRet, (int)g.codecId,
+                    (g.pkt->flags & AV_PKT_FLAG_KEY) ? 1 : 0);
+            }
+        }
 
         // 解码器缓冲满时 send 返回 EAGAIN，这一包并没有被消费：先取干净再重送一次
         if (sendRet == AVERROR(EAGAIN))
@@ -1906,13 +1946,23 @@ __declspec(dllexport) int ML_Frame(void)
             continue;
         }
 
-        if ((g.pkt->flags & AV_PKT_FLAG_KEY) != 0 && !g.sawKeyFrame.load())
+        const int sendRet = avcodec_send_packet(g.dec, g.pkt);
+
+        // 只有真正喂进解码器才算「有关键帧」：send 失败时解出的绿帧不能被放行
+        if (sendRet >= 0 && (g.pkt->flags & AV_PKT_FLAG_KEY) != 0 && !g.sawKeyFrame.load())
         {
             g.sawKeyFrame.store(true);
             Log("收到关键帧，恢复上屏");
         }
-
-        const int sendRet = avcodec_send_packet(g.dec, g.pkt);
+        else if (sendRet < 0 && sendRet != AVERROR(EAGAIN))
+        {
+            static std::atomic<int> sendErr{ 0 };
+            if (sendErr.fetch_add(1) < 5)
+            {
+                Log("!! send_packet 失败 %d（codec=%d key=%d）", sendRet, (int)g.codecId,
+                    (g.pkt->flags & AV_PKT_FLAG_KEY) ? 1 : 0);
+            }
+        }
 
         // 解码器缓冲满时 send 会返回 EAGAIN，而这一包并没有被消费。
         // 以前直接忽略就等于丢了整帧（丢到 IDR 的话画面会一直停在上一帧，
@@ -2379,6 +2429,22 @@ __declspec(dllexport) void ML_Queue(int* depth, long long* pushed, long long* dr
     if (depth) { *depth = g.queueDepth.load(); }
     if (pushed) { *pushed = g.pushed.load(); }
     if (dropped) { *dropped = g.dropped.load(); }
+}
+
+// 清黑并 Present 一次：重连/停流后不要停留在上一帧（可能是缺参考帧解出的绿帧）
+extern "C" __declspec(dllexport) void ML_ClearToBlack(void)
+{
+    if (!g.ctx || !g.rtv || !g.swap)
+    {
+        return;
+    }
+    const float clear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    g.ctx->OMSetRenderTargets(1, &g.rtv, nullptr);
+    g.ctx->ClearRenderTargetView(g.rtv, clear);
+    g.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    g.swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+    g.sawKeyFrame.store(false);
+    g.hasFrame.store(false);
 }
 
 __declspec(dllexport) void ML_Close(void)
@@ -3658,6 +3724,11 @@ extern "C" __declspec(dllexport) void ML_PyroDestroyShared(void)
     if (g.srvCr) { g.srvCr->Release(); g.srvCr = nullptr; }
     g.pyroSrv3Ready = false;
 
+    // 关键：SRV 被清掉了，必须让 copyTex 缓存失效，否则重连后 EnsureCopyTexture
+    // 命中缓存不重建 SRV，PresentFrame 绑 nullptr 采样 → YUV(0,0,0) 整屏绿。
+    g.copyW = g.copyH = 0;
+    g.copyTenBit = false;
+
     if (g_pyroSharedTex)
     {
         g_pyroSharedTex->Release();
@@ -3917,6 +3988,9 @@ extern "C" __declspec(dllexport) void ML_PyroDestroyPlanes(void)
     if (g.srvCb) { g.srvCb->Release(); g.srvCb = nullptr; }
     if (g.srvCr) { g.srvCr->Release(); g.srvCr = nullptr; }
     g.pyroSrv3Ready = false;
+
+    g.copyW = g.copyH = 0;   // 同 ML_PyroDestroyShared：SRV 没了就别再命中 copyTex 缓存
+    g.copyTenBit = false;
 
     if (g_pyroSharedTexY) { g_pyroSharedTexY->Release(); g_pyroSharedTexY = nullptr; }
     if (g_pyroSharedHandleY) { CloseHandle(g_pyroSharedHandleY); g_pyroSharedHandleY = nullptr; }

@@ -397,6 +397,8 @@ public sealed class VideoSurface : IDisposable
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern void ML_Close();
 
+    [DllImport(NativeDll)]
+    private static extern void ML_ClearToBlack();
     // ---- mlsession.cpp（真串流：/serverinfo + /launch + LiStartConnection）----
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
@@ -935,6 +937,8 @@ public sealed class VideoSurface : IDisposable
     {
         SetNativeRenderThread(false, 0);
         MS_Stop();
+        // 停止后立刻清黑：否则交换链停留在上一帧（重连第一次失败时那帧可能是绿的）
+        try { ML_ClearToBlack(); } catch { }
     }
 
     /// <summary>阶段文字 + 状态码（0 空闲 1 建立中 2 串流中 -1 失败）。</summary>

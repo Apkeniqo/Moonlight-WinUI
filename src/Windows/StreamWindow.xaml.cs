@@ -583,6 +583,7 @@ public sealed partial class StreamWindow : Window
     private int _reconnectAttempts;
     private bool _reconnecting;
     private bool _wasConnected;
+    private long _reconnectGraceUntil;   // StartStream 返回后的宽限期（native 建连要几秒，别被看门狗连环掐断）
     private bool _gaveUpReconnect;
     private const int MaxReconnectAttempts = 5;
 
@@ -1440,6 +1441,12 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
+        // StartStream 只是启动线程，native 侧服务器握手还要几秒：这段时间不算断线
+        if (Environment.TickCount64 < _reconnectGraceUntil)
+        {
+            return;
+        }
+
         bool connected;
         try
         {
@@ -1472,14 +1479,16 @@ public sealed partial class StreamWindow : Window
 
             _wasConnected = true;
             _reconnectAttempts = 0;
+            _reconnectGraceUntil = 0;
             return;
         }
 
-        if (!_wasConnected)
+        if (!_wasConnected && _reconnectAttempts == 0)
         {
             return;   // 还没连上过，不当作断线
         }
 
+        _wasConnected = false;   // 重连期间不接受"断线"判定，等宽限期过或真正连上
         _reconnecting = true;
         try
         {
@@ -1547,6 +1556,10 @@ public sealed partial class StreamWindow : Window
                 _appId, settings.Codec, settings.HdrMode, settings.HostPort, settings.HostCertSha256));
 
             ChildDiag($"reconnect: StartStream rc={rc}");
+            if (rc == 0)
+            {
+                _reconnectGraceUntil = Environment.TickCount64 + 8000;   // 给 native 建连留 8 秒
+            }
 
             // 重连后主机的光标模式会重置，重新申请本地光标
             _cursorModeApplied = false;
