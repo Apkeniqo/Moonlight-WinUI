@@ -1288,19 +1288,29 @@ void DrawFrame(AVFrame* frame)
         // 参考 moonlight-qt：Adjust AV1 surface alignment to match FFmpeg behavior
         const int texW = (int)desc.Width;
         const int texH = (int)desc.Height;
-        if (!EnsureCopyTexture(texW, texH, tenBit))
+        // copyTex 按**显示尺寸**建（viewport/鼠标映射都用它），复制时用 srcBox
+        // 限定到有效区域：源/目标尺寸一致才不会静默失败留全 0（绿），
+        // 也不会把 128 对齐的 padding 画进画面（底部绿条 + 鼠标错位）。
+        const int copyW = frame->width > 0 ? frame->width : texW;
+        const int copyH = frame->height > 0 ? frame->height : texH;
+        if (!EnsureCopyTexture(copyW, copyH, tenBit))
         {
             return;
         }
 
-        g.ctx->CopySubresourceRegion(g.copyTex, 0, 0, 0, 0, tex, (UINT)slice, nullptr);
+        D3D11_BOX srcBox = {};
+        srcBox.right = (UINT)copyW;
+        srcBox.bottom = (UINT)copyH;
+        srcBox.back = 1;
+        g.ctx->CopySubresourceRegion(g.copyTex, 0, 0, 0, 0, tex, (UINT)slice, &srcBox);
+
         static int lastCopySig = -1;
         const int copySig = (int)desc.Format * 1000 + texW + texH;
         if (lastCopySig != copySig)
         {
             lastCopySig = copySig;
-            Log("copy 纹理：src=%dx%d fmt=%d slice=%d → copy=%dx%d",
-                texW, texH, (int)desc.Format, slice, g.copyW, g.copyH);
+            Log("copy 纹理：src=%dx%d(对齐) 有效=%dx%d fmt=%d slice=%d → copy=%dx%d",
+                texW, texH, copyW, copyH, (int)desc.Format, slice, g.copyW, g.copyH);
         }
 
         PresentFrame();
