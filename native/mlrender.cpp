@@ -1180,6 +1180,23 @@ void PresentFrame()
     g_presentPending = false;
     g.lastPresentOk = true;
     g.decoded++;
+
+    // 呈现帧率统计（每 2 秒一条）：和 ML_Frame 的 frame= 日志配合，
+    // 就能区分"接收不够"还是"渲染泵不够"。
+    {
+        static std::atomic<long long> shown{ 0 };
+        static std::atomic<ULONGLONG> lastTick{ 0 };
+        const long long n = shown.fetch_add(1) + 1;
+        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG prev = lastTick.exchange(now);
+        if (prev != 0 && now - prev >= 2000)
+        {
+            shown.store(0);
+            Log("render-fps: %.1f fps（%lld 帧 / %llums）",
+                (double)n * 1000.0 / (double)(now - prev), n, (unsigned long long)(now - prev));
+        }
+    }
+
     if (g_firstFrameTick == 0)
     {
         g_firstFrameTick = GetTickCount64();
