@@ -441,6 +441,9 @@ struct Renderer
     std::atomic<int> queueDepth{0};
     // 重连/切解码器后必须先见到关键帧，否则 HEVC/H.264 会解出一片绿
     std::atomic<bool> sawKeyFrame{false};
+    // 是否已经把至少一帧真正画进 copyTex：重连后 copyTex 是重建的全 0 纹理，
+    // 全 0 的 NV12 在 shader 里就是「绿」，必须等真帧画进去才允许上屏
+    std::atomic<bool> hasFrame{false};
 };
 
 Renderer g;
@@ -496,6 +499,7 @@ extern "C" void LiRequestIdrFrame(void);
 extern "C" __declspec(dllexport) void ML_ResetKeyFrame(void)
 {
     g.sawKeyFrame.store(false);
+    g.hasFrame.store(false);
     // 日志由调用方（MS_Start）记录，这里在 Log 定义之前不能调用
 }
 
@@ -1042,13 +1046,13 @@ void PresentFrame()
     const double presentStart = NowSeconds();
 
     // 还没见到关键帧：解码输出是绿/灰块，别上屏；保持黑屏等 IDR
-    if (!g.sawKeyFrame.load() && g.pyrowaveActive.load() != 2)
+    if ((!g.sawKeyFrame.load() || !g.hasFrame.load()) && g.pyrowaveActive.load() != 2)
     {
         static bool loggedWait = false;
         if (!loggedWait)
         {
             loggedWait = true;
-            Log("尚未收到关键帧：保持黑屏");
+            Log("尚未收到可上屏的帧（key=%d hasFrame=%d）：保持黑屏", g.sawKeyFrame.load() ? 1 : 0, g.hasFrame.load() ? 1 : 0);
         }
 
         const float clearWait[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
@@ -1315,6 +1319,7 @@ void DrawFrame(AVFrame* frame)
             Log("未处理的解码帧格式：fmt=%d %dx%d", (int)frame->format, frame->width, frame->height);
         }
     }
+    g.hasFrame.store(true);
 }
 
 // 演示用"网络源"：按 fps 把访问单元推进队列
@@ -1592,7 +1597,8 @@ __declspec(dllexport) int ML_SetVideoFormat(int mlcFormat)
     }
 
     std::lock_guard<std::mutex> decodeLock(g.decodeLock);
-    g.sawKeyFrame.store(false);   // 换解码器后旧参考帧作废，重新等 IDR
+    g.sawKeyFrame.store(false);
+    g.hasFrame.store(false);   // 换解码器后旧参考帧作废，重新等 IDR
     bool ok = OpenDecoder(want, hardware);
 
     // 硬解失败：AV1 回退软解；其它编码器也尽量回退，别让整场会话直接黑屏
@@ -2355,7 +2361,8 @@ __declspec(dllexport) void ML_Close(void)
 {
     std::lock_guard<std::mutex> decodeLock(g.decodeLock);
 
-    g.sawKeyFrame.store(false);   // 下次会话必须重新等关键帧
+    g.sawKeyFrame.store(false);
+    g.hasFrame.store(false);   // 下次会话必须重新等关键帧
 
     g.running = false;
     if (g.feeder.joinable())
