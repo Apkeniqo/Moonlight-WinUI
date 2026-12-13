@@ -192,7 +192,10 @@ public sealed partial class StreamWindow : Window
         // 一旦 XAML 合成器停摆（窗口被遮挡/最小化/系统降频），CompositionTarget.Rendering
         // 就不再送帧，原生视频窗口会停在最后一帧 —— 表现就是"画面卡住"，而应用本身还活着。
         // 这里用定时器看着：Rendering 超过 40ms 没来就自己驱动一帧。
-        _renderWatchdog = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(15) };
+        //
+        // 间隔必须远小于目标帧时间：隐藏窗口下 Rendering 本来就不来，这里就是**主驱动**。
+        // 原来 15ms ≈ 66fps 上限，100fps 串流会被压到 60 多的观感 —— 改成 8ms（≈125fps）。
+        _renderWatchdog = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(8) };
         _renderWatchdog.Tick += (_, _) =>
         {
             if (_video is null)
