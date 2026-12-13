@@ -590,6 +590,7 @@ public sealed partial class StreamWindow : Window
     private long _lastPacketsTick;        // 包数最后一次变化的时刻
     private long _reconnectStartTick;     // 本轮重连开始时刻（判断恢复要看这之后有没有新包）
     private bool _packetsGrew;            // 本次采样包数是否真的增长（排除 StartStream 清零）
+    private bool _gotPacketsThisSession;  // 本轮会话是否收到过视频包（首帧前不能判停滞，否则会无限重连）
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _overlayHideTimer;   // 「已重新连接」提示的隐藏定时器（可取消）
     private const int StallMs = 1500;     // 多久没有新包就判定断线（不等 MLC 的 TCP 超时）
     private bool _gaveUpReconnect;
@@ -1472,10 +1473,17 @@ public sealed partial class StreamWindow : Window
                 _packetsGrew = packets > _lastPackets;
                 _lastPackets = packets;
                 _lastPacketsTick = nowTick;
+                if (packets > 0)
+                {
+                    _gotPacketsThisSession = true;
+                }
             }
 
             // 首帧还没来时不算停滞（启动阶段本来就没包）
-            stalled = _wasConnected && _lastPacketsTick > 0 && nowTick - _lastPacketsTick > StallMs;
+            // 本轮会话还没收到过任何包（刚重连、等首帧）时不能算停滞，
+            // 否则 1.5 秒就判一次断线 → StopStream 打断刚建立的会话（Control stream 10004）→ 无限重连循环。
+            stalled = _wasConnected && _gotPacketsThisSession && _lastPacketsTick > 0 &&
+                      nowTick - _lastPacketsTick > StallMs;
         }
         catch (Exception ex)
         {
@@ -1486,7 +1494,7 @@ public sealed partial class StreamWindow : Window
         // 「健康」= MLC 报已连接 **并且** 还在收包。
         // 断网后 MLC 的 connected 要等 TCP 超时（约 10 秒）才变 false，
         // 单看 connected 会把 stalled 忽略掉，遮罩只能等 10 秒才弹。
-        var healthy = connected && !stalled;
+        var healthy = connected && _gotPacketsThisSession && !stalled;
 
         // 恢复条件：健康，或者本轮重连之后确实有新包（排除包计数归零造成的假恢复）
         if (healthy || (_reconnectAttempts > 0 && _packetsGrew && _lastPackets > 0 &&
@@ -1543,6 +1551,8 @@ public sealed partial class StreamWindow : Window
 
         _wasConnected = false;   // 重连期间不接受"断线"判定，等宽限期过或真正连上
         _reconnectStartTick = Environment.TickCount64;
+        _gotPacketsThisSession = false;
+        _lastPacketsTick = 0;
         _reconnecting = true;
         try
         {
