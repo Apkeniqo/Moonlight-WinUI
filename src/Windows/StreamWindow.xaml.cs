@@ -1475,8 +1475,13 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
-        // 恢复条件：MLC 报已连接，或者本轮重连之后已经有新包（画面真的在动）
-        if (connected || (_reconnectAttempts > 0 && _lastPacketsTick > _reconnectStartTick))
+        // 「健康」= MLC 报已连接 **并且** 还在收包。
+        // 断网后 MLC 的 connected 要等 TCP 超时（约 10 秒）才变 false，
+        // 单看 connected 会把 stalled 忽略掉，遮罩只能等 10 秒才弹。
+        var healthy = connected && !stalled;
+
+        // 恢复条件：健康，或者本轮重连之后已经有新包（画面真的在动）
+        if (healthy || (_reconnectAttempts > 0 && _lastPacketsTick > _reconnectStartTick))
         {
             // 注意：不能用 _wasConnected 判断 —— 进入重连时它已被置 false，
             // 用它做条件会导致「已恢复连接」的隐藏逻辑永远不执行，遮罩卡住不消失。
