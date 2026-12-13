@@ -55,6 +55,7 @@
 
 // mlrender.cpp 里的入口：把一整个访问单元推进解码队列
 extern "C" void ML_PushPacket(const void* data, int len);
+extern "C" void ML_PushPacketEx(const void* data, int len, int isKey);
 
 // mlrender.cpp：按协商结果切 H.264 / HEVC 解码器（VIDEO_FORMAT_* 值）
 extern "C" int ML_SetVideoFormat(int mlcFormat);
@@ -147,6 +148,9 @@ extern "C" __declspec(dllexport) void ML_GetAdapterLuid(unsigned char* out8);
 // 输出 YUV420P 到内存平面；上屏另接（先验证解码链路）。
 static pyrowave_device g_pyroDev = nullptr;
 static pyrowave_decoder g_pyroDec = nullptr;
+
+// 本会话已提交的解码单元数：0 表示还没拿到关键帧（对齐 moonlight-qt 的 FFmpegVideoDecoder::m_FramesIn）
+static std::atomic<int> g_framesIn{0};
 static int g_pyroWidth = 0;
 static int g_pyroHeight = 0;
 static long long g_pyroFrames = 0;
@@ -1540,6 +1544,34 @@ int DrSubmitDecodeUnit(PDECODE_UNIT du)
         return DrSubmitPyrowave(du);
     }
 
+    // 对齐 moonlight-qt：本次会话还没拿到关键帧时，非 IDR 一律退回让 MLC 重新要 IDR。
+    // 把 P 帧喂给解码器会解出绿/灰块（重连后大面积绿幕的根因）。
+    if (g_framesIn.load() == 0 && du->frameType != FRAME_TYPE_IDR)
+    {
+        // 兜底：主机一直不发 IDR 时不能永远黑屏 —— 拒绝超过 3 秒就放宽一次
+        static std::atomic<long long> firstRejectTick{0};
+        if (firstRejectTick.load() == 0)
+        {
+            firstRejectTick.store((long long)GetTickCount64());
+        }
+        if ((long long)GetTickCount64() - firstRejectTick.load() > 3000)
+        {
+            SLog("等待 IDR 超时 3 秒，放宽接受非关键帧（frameType=%d）", (int)du->frameType);
+            g_framesIn.store(1);
+            firstRejectTick.store(0);
+        }
+        else
+        {
+        static std::atomic<long long> rejected{0};
+        const long long n = rejected.fetch_add(1) + 1;
+        if (n == 1 || n % 200 == 0)
+        {
+            SLog("等待 IDR：已退回 %lld 个非关键解码单元（frameType=%d）", (long long)n, (int)du->frameType);
+        }
+        return DR_NEED_IDR;
+        }
+    }
+
     thread_local std::vector<uint8_t> au; // 60fps 下别每帧分配
     au.clear();
     if (du->fullLength > 0)
@@ -1561,7 +1593,10 @@ int DrSubmitDecodeUnit(PDECODE_UNIT du)
         return DR_OK;
     }
 
-    ML_PushPacket(au.data(), (int)au.size());
+    // DECODE_UNIT.frameType: 1 = IDR（key），2 = I，3 = P，4 = B
+    const int isKey = (du->frameType == 1 || du->frameType == 2) ? 1 : 0;
+    ML_PushPacketEx(au.data(), (int)au.size(), isKey);
+    g_framesIn.fetch_add(1);
     g_bytes += (long long)au.size();
 
     // 主机在 DECODE_UNIT 里带出来的编码耗时（1/10 ms），有些帧是 0
@@ -2207,6 +2242,7 @@ __declspec(dllexport) int MS_Start(const char* host, int width, int height, int 
 
     // 每次会话（含重连）都要重新等关键帧：否则第一帧是 P 帧，HEVC/H.264 会解出一片绿
     ML_ResetKeyFrame();
+    g_framesIn.store(0);
 
     // 主机证书 pin（配对时记录）：必须非空并匹配，防止连到同域名下的另一台机器。
     // 老记录没有指纹时直接拒绝，提示重新配对（不再"静默不校验"）。

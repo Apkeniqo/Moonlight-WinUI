@@ -423,7 +423,7 @@ struct Renderer
     // --- 包队列（模拟网络回调）---
     std::mutex qmutex;
     std::mutex decodeLock;   // ML_Frame 与 ML_SetVideoFormat/ML_Close 互斥（不在解码中途换解码器）
-    std::deque<std::vector<uint8_t>> queue;
+    std::deque<std::pair<std::vector<uint8_t>, bool>> queue;   // 数据 + 是否关键帧
     std::thread feeder;
     std::atomic<bool> running{false};
     std::atomic<long long> pushed{0};
@@ -1339,7 +1339,7 @@ void FeedLoop(std::string path, double fps)
 
         {
             std::lock_guard<std::mutex> lock(g.qmutex);
-            g.queue.emplace_back(aus[i % aus.size()]);
+            g.queue.emplace_back(aus[i % aus.size()], false);   // 测试流：不标记关键帧
             g.pushed++;
             // 队列太深就丢最旧的，模拟实时流的背压
             while (g.queue.size() > 8)
@@ -1620,13 +1620,15 @@ bool DecodeQueuedPacketsLocked()
         }
 
         std::vector<uint8_t> au;
+        bool isKey = false;
         {
             std::lock_guard<std::mutex> lock(g.qmutex);
             if (g.queue.empty())
             {
                 break;
             }
-            au = std::move(g.queue.front());
+            au = std::move(g.queue.front().first);
+            isKey = g.queue.front().second;
             g.queue.pop_front();
             g.queueDepth = (int)g.queue.size();
         }
@@ -1637,6 +1639,7 @@ bool DecodeQueuedPacketsLocked()
             break;
         }
         memcpy(g.pkt->data, au.data(), au.size());
+        g.pkt->flags = isKey ? AV_PKT_FLAG_KEY : 0;
         // 没见过关键帧时，P/B 帧解出来就是绿/灰块：直接丢掉，等 IDR
         if (!g.sawKeyFrame.load() && (g.pkt->flags & AV_PKT_FLAG_KEY) == 0)
         {
@@ -1691,7 +1694,15 @@ bool DecodeQueuedPacketsLocked()
 
 // 真实串流时，这个函数就是 moonlight-common-c 的解码回调。
 // 在这里立刻解码（而不是排进队列等 UI 线程拍），和官方客户端结构一致。
+__declspec(dllexport) void ML_PushPacketEx(const void* data, int len, int isKey);   // 定义在下方
+
 __declspec(dllexport) void ML_PushPacket(const void* data, int len)
+{
+    ML_PushPacketEx(data, len, 0);
+}
+
+// isKey：由 session 侧根据 DECODE_UNIT.frameType 给出（1 = IDR）
+__declspec(dllexport) void ML_PushPacketEx(const void* data, int len, int isKey)
 {
     if (!data || len <= 0)
     {
@@ -1700,7 +1711,7 @@ __declspec(dllexport) void ML_PushPacket(const void* data, int len)
 
     {
         std::lock_guard<std::mutex> lock(g.qmutex);
-        g.queue.emplace_back((const uint8_t*)data, (const uint8_t*)data + len);
+        g.queue.emplace_back(std::vector<uint8_t>((const uint8_t*)data, (const uint8_t*)data + len), isKey != 0);
         g.pushed++;
         // 只有解码严重落后（>32 帧）才丢最旧的，正常情况都给解码器
         while (g.queue.size() > 32)
@@ -1818,13 +1829,15 @@ __declspec(dllexport) int ML_Frame(void)
         }
 
         std::vector<uint8_t> au;
+        bool isKey = false;
         {
             std::lock_guard<std::mutex> lock(g.qmutex);
             if (g.queue.empty())
             {
                 break;
             }
-            au = std::move(g.queue.front());
+            au = std::move(g.queue.front().first);
+            isKey = g.queue.front().second;
             g.queue.pop_front();
             g.queueDepth = (int)g.queue.size();
         }
