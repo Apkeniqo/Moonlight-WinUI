@@ -542,6 +542,7 @@ static int DrSubmitPyrowave(PDECODE_UNIT du)
         ML_PushYuvFrame(g_pyroPlane[0], g_pyroPlane[1], g_pyroPlane[2],
                         (int)g_pyroStride[0], (int)g_pyroStride[1], (int)g_pyroStride[2],
                         g_pyroWidth, g_pyroHeight);
+        ML_ReportDecodedFrame();   // CPU 回退路径也要计帧，否则降级后 fps 恒 0
         if (g_pyroFrames++ == 0)
         {
             SLog("PyroWave：首帧解码成功 %dx%d（Y=%u）", g_pyroWidth, g_pyroHeight,
