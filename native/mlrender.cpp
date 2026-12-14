@@ -2275,6 +2275,11 @@ static void RenderThreadProc()
         const auto step = std::chrono::microseconds(1000000 / fps);
 
 
+        // 渲染线程每拍必须驱动 ML_Frame：ApplyPendingResize（全屏缩放）与
+        // 非 PyroWave 的 DrawFrame/PresentFrame 都在里面。
+        // 1.1.79.43 误把这一整块删掉，导致全屏发糊、HEVC/H.264 不上屏。
+        ML_Frame();
+
         next += step;
         const auto now = clock::now();
         if (now < next)
