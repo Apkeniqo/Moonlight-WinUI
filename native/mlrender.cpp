@@ -2253,7 +2253,7 @@ static std::atomic<int> g_renderThreadFps{ 100 };
 // → 断线看门狗整条失效（表现：PyroWave 断连后无遮罩、不重连、干等）。
 extern "C" __declspec(dllexport) void ML_ReportDecodedFrame(void)
 {
-            if (g.pyrowaveActive.load() == 0) { g.decoded++; }   // PyroWave 由解码单元计数
+    g.decoded++;   // 无条件：调用方就是 PyroWave 路径（pyrowaveActive==2），加 ==0 判断会让 fps 恒 0
 }
 
 extern "C" __declspec(dllexport) void ML_SetRenderPaused(int paused)
