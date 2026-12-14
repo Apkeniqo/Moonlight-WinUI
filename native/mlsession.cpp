@@ -1105,6 +1105,9 @@ bool HttpsGet(const std::string& host, const std::string& target, int timeoutMs,
         std::string raw;
         std::vector<char> buf(16384);
 
+        // 非阻塞 socket 上 SSL_read 返回 WANT_READ / WSA_IO_PENDING(997) 完全正常
+        // （数据还没到）。以前把它当失败，导致网络刚恢复时一次重连白白失败。
+        const ULONGLONG readDeadline = GetTickCount64() + (ULONGLONG)timeoutMs;
         for (;;)
         {
             const int n = SSL_read(ssl, buf.data(), (int)buf.size());
@@ -1123,10 +1126,39 @@ bool HttpsGet(const std::string& host, const std::string& target, int timeoutMs,
             {
                 break; // 没发 close_notify 直接断，数据仍是完整的
             }
-            // 超时/被 MS_Stop shutdown：已经收到一部分就尽量解析
-            if (!raw.empty() && (err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ))
+
+            const int sockErr = WSAGetLastError();
+            const bool transient = (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE ||
+                                    sockErr == WSA_IO_PENDING || sockErr == WSAEWOULDBLOCK ||
+                                    sockErr == WSAEINTR);
+            if (transient)
             {
-                SLog("响应被截断（%zu 字节），继续尝试解析", raw.size());
+                if (GetTickCount64() >= readDeadline)
+                {
+                    if (!raw.empty())
+                    {
+                        SLog("响应超时（%zu 字节），按已有内容解析", raw.size());
+                        break;
+                    }
+
+                    out.error = "读响应超时";
+                    ok = false;
+                    break;
+                }
+
+                // 等可读，最多 100ms 一轮（便于 MS_Stop 打断）
+                fd_set rd;
+                FD_ZERO(&rd);
+                FD_SET(sock, &rd);
+                timeval tv = { 0, 100 * 1000 };
+                select(0, &rd, nullptr, nullptr, &tv);
+                continue;
+            }
+
+            if (!raw.empty())
+            {
+                SLog("响应读取中断（err=%d sockErr=%d，%zu 字节），按已有内容解析",
+                     err, sockErr, raw.size());
                 break;
             }
 

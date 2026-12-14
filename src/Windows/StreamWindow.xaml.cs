@@ -1554,9 +1554,18 @@ public sealed partial class StreamWindow : Window
             return;   // 还没连上过，不当作断线
         }
 
-        // 重连后正在等首帧：这段时间既不判「断线」（会循环），也不能一直干等。
-        // 给 15 秒；超时说明这次重连实质失败，继续下一轮重试。
-        if (_reconnectAttempts > 0 && !_gotPacketsThisSession &&
+        // 重连后正在等首帧：这段时间不判「断线」（会循环），但 native 已经明确失败
+        // （MS_Status == -1，例如 serverinfo 连不上）时不要干等，立刻进入下一轮重试。
+        int nativeState = 0;
+        try
+        {
+            nativeState = _video!.StreamStatus().State;
+        }
+        catch
+        {
+        }
+
+        if (_reconnectAttempts > 0 && !_gotPacketsThisSession && nativeState >= 0 &&
             Environment.TickCount64 - _reconnectStartTick < 15000)
         {
             return;
