@@ -1603,8 +1603,8 @@ public sealed partial class StreamWindow : Window
                 _firstFailTick = Environment.TickCount64;
             }
 
-            var giveUp = _consecutiveFailures > 30 ||
-                         Environment.TickCount64 - _firstFailTick > 90000;
+            // 用户要求：重连 5 次仍失败就结束串流（不再无限重试）
+            var giveUp = _consecutiveFailures >= MaxReconnectAttempts;
             if (giveUp)
             {
                 _gaveUpReconnect = true;
