@@ -594,6 +594,7 @@ public sealed partial class StreamWindow : Window
     private long _sessionStartTick;       // 本轮 StartStream 成功时刻（首帧宽限从这算）
     private int _healthyTicks;            // 连续健康采样数（恢复要稳定 2 拍）
     private int _consecutiveFailures;     // 连续失败次数（只增不减，保证最终能放弃）
+    private long _lastWatchDiagTick;      // 看门狗诊断日志节流
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _overlayHideTimer;   // 「已重新连接」提示的隐藏定时器（可取消）
     private const int StallMs = 1500;     // 多久没有新包就判定断线（不等 MLC 的 TCP 超时）
     private bool _gaveUpReconnect;
@@ -1494,15 +1495,16 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
-        // 「健康」= MLC 报已连接 **并且** 还在收包。
-        // 断网后 MLC 的 connected 要等 TCP 超时（约 10 秒）才变 false，
-        // 单看 connected 会把 stalled 忽略掉，遮罩只能等 10 秒才弹。
-        var healthy = connected && _gotPacketsThisSession && !stalled;
+        // 「健康」= 本轮会话收到过包、且不是停滞状态。
+        // 不再强依赖 connected：重连收尾/并发时 g_connected 会短暂为 false，
+        // 若拿它当必要条件，会出现「画面已经恢复、遮罩却不消失」。
+        // 断网时靠 stalled 判定，所以这里放宽是安全的。
+        var healthy = _gotPacketsThisSession && !stalled && (connected || _packetsGrew);
 
         // 恢复条件：健康，或者本轮重连之后确实有新包（排除包计数归零造成的假恢复）。
         // 第二支也必须要求 connected —— 否则 native 已断开、收尾期包计数还在涨时会假恢复。
-        if (healthy || (connected && _reconnectAttempts > 0 && _packetsGrew && _lastPackets > 0 &&
-                        _lastPacketsTick > _reconnectStartTick))
+        if (healthy || (_reconnectAttempts > 0 && _gotPacketsThisSession && !stalled &&
+                        _lastPackets > 0 && _lastPacketsTick > _reconnectStartTick))
         {
             // 注意：不能用 _wasConnected 判断 —— 进入重连时它已被置 false，
             // 用它做条件会导致「已恢复连接」的隐藏逻辑永远不执行，遮罩卡住不消失。
@@ -1529,6 +1531,17 @@ public sealed partial class StreamWindow : Window
             _wasConnected = true;
             _reconnectAttempts = 0;
             return;
+        }
+
+        // 诊断：画面没恢复时每 2 秒打一行状态（定位遮罩卡住）
+        if (_reconnectAttempts > 0 &&
+            Environment.TickCount64 - _lastWatchDiagTick > 2000)
+        {
+            _lastWatchDiagTick = Environment.TickCount64;
+            ChildDiag($"watch: connected={connected} stalled={stalled} " +
+                      $"gotPkt={_gotPacketsThisSession} pkt={_lastPackets} grew={_packetsGrew} " +
+                      $"静默={(Environment.TickCount64 - _lastPacketsTick)}ms attempts={_reconnectAttempts} " +
+                      $"healthy={healthy}");
         }
 
         if (inGrace)
