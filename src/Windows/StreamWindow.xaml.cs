@@ -2355,6 +2355,16 @@ public sealed partial class StreamWindow : Window
             try
             {
                 var (state, stage) = _video.StreamStatus();
+
+                // 已经串流中：阶段文字不该再挂（否则重连后画面出来了，遮罩还写着「RTSP 握手」）
+                if (state == 2)
+                {
+                    _stageTimer?.Stop();
+                    _stageTimer = null;
+                    _video.SetWindowStatus(string.Empty);
+                    return;
+                }
+
                 // 只显示"正在建立"阶段的真实进度；idle/stopped 之类的占位不要刷到遮罩上
                 if (state == 1 && !string.IsNullOrWhiteSpace(stage) && stage != "idle")
                 {
@@ -2971,6 +2981,9 @@ public sealed partial class StreamWindow : Window
     /// <summary>断线重连：整屏遮罩 + 中央显示进度。</summary>
     private void ShowReconnectOverlay(string text, string subText)
     {
+        // 重连期间由重连逻辑独占遮罩，阶段轮询先停（否则会把「RTSP 握手」盖回来）
+        _stageTimer?.Stop();
+        _stageTimer = null;
         _overlayVisible = true;
         ReconnectText.Text = text;
         ReconnectSubText.Text = subText;
