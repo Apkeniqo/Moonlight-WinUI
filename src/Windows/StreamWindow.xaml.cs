@@ -951,6 +951,7 @@ public sealed partial class StreamWindow : Window
                     UpdateTitle();
                     _video.SetVideoAspect(wantWidth, wantHeight);
                     ChildDiag($"resolution: pyrowave control-stream ok {wantWidth}x{wantHeight}");
+                        _resolutionSwitchUntil = Environment.TickCount64 + 12000;   // 切分辨率期间暂停 stall 判定
                     _ = VerifyResolutionAppliedAsync(wantWidth, wantHeight);
                 }
                 else
@@ -968,6 +969,7 @@ public sealed partial class StreamWindow : Window
                 UpdateTitle();
                 _video?.SetVideoAspect(wantWidth, wantHeight);
                 ChildDiag($"resolution: control-stream ok {wantWidth}x{wantHeight}");
+            _resolutionSwitchUntil = Environment.TickCount64 + 12000;   // 切分辨率期间暂停 stall 判定
                 _ = VerifyResolutionAppliedAsync(wantWidth, wantHeight);
             }
             else
@@ -985,6 +987,10 @@ public sealed partial class StreamWindow : Window
     }
 
     private int _resolutionVerifySeq;
+
+    // 分辨率热切换窗口：主机 teardown/重协商期间会短暂停流，
+    // 不能把它当成断线（否则会触发重连 → StopStream 与 native 撞车 → 卡死/闪退）
+    private long _resolutionSwitchUntil;
 
     /// <summary>
     /// 控制流请求返回 0 只代表包发出去了，不代表主机真的切了分辨率。
@@ -1501,6 +1507,12 @@ public sealed partial class StreamWindow : Window
         // 不再强依赖 connected：重连收尾/并发时 g_connected 会短暂为 false，
         // 若拿它当必要条件，会出现「画面已经恢复、遮罩却不消失」。
         // 断网时靠 stalled 判定，所以这里放宽是安全的。
+        // 分辨率切换中（主机重建编码器）→ 停流是预期行为，不判断线
+        if (Environment.TickCount64 < _resolutionSwitchUntil)
+        {
+            stalled = false;
+        }
+
         var healthy = _gotPacketsThisSession && !stalled && (connected || _packetsGrew);
 
         // 恢复条件：健康，或者本轮重连之后确实有新包（排除包计数归零造成的假恢复）。
