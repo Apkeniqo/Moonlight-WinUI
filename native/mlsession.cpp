@@ -498,6 +498,8 @@ static int DrSubmitPyrowave(PDECODE_UNIT du)
     };
             const double gpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             ML_ReportDecodeMs(gpuMs);
+            // PyroWave 的帧率按解码单元计（Present 成败无关）；mlrender 对 pyro 不再按 Present 计数
+            ML_ReportDecodedFrame();
             if (g_pyroTwoPlane)
             {
                 ML_PyroPresentShared3();

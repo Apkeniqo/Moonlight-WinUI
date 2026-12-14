@@ -1250,7 +1250,7 @@ void PresentFrame()
 
     g_presentPending = false;
     g.lastPresentOk = true;
-    g.decoded++;
+            if (g.pyrowaveActive.load() == 0) { g.decoded++; }   // PyroWave 由解码单元计数
 
     // 呈现帧率统计（每 2 秒一条）：和 ML_Frame 的 frame= 日志配合，
     // 就能区分"接收不够"还是"渲染泵不够"。
@@ -1886,7 +1886,9 @@ __declspec(dllexport) int ML_Frame(void)
 
     // 上一帧还没被 DWM 消费（窗口被遮挡/置顶弹窗盖住）：先重试 Present，
     // 成功之前不解码新帧 —— 否则每拍都丢帧，画面就一直定格。
-    if (g_presentPending && g.swap)
+    // 非 PyroWave 才由渲染线程补救 Present：PyroWave 的 Present 由解码线程发起，
+    // 在这里再补一次会重复计数（设定 100 显示 170）。
+    if (g_presentPending && g.swap && g.pyrowaveActive.load() == 0)
     {
         const HRESULT r = g.swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
         if (r == DXGI_ERROR_WAS_STILL_DRAWING)
@@ -1903,7 +1905,7 @@ __declspec(dllexport) int ML_Frame(void)
         {
             g_presentPending = false;
             g.lastPresentOk = true;
-            g.decoded++;
+            if (g.pyrowaveActive.load() == 0) { g.decoded++; }   // PyroWave 由解码单元计数
         }
         else
         {
@@ -2251,7 +2253,7 @@ static std::atomic<int> g_renderThreadFps{ 100 };
 // → 断线看门狗整条失效（表现：PyroWave 断连后无遮罩、不重连、干等）。
 extern "C" __declspec(dllexport) void ML_ReportDecodedFrame(void)
 {
-    g.decoded++;
+            if (g.pyrowaveActive.load() == 0) { g.decoded++; }   // PyroWave 由解码单元计数
 }
 
 extern "C" __declspec(dllexport) void ML_SetRenderPaused(int paused)
@@ -2272,12 +2274,6 @@ static void RenderThreadProc()
         if (fps > 500) { fps = 500; }
         const auto step = std::chrono::microseconds(1000000 / fps);
 
-        // PyroWave 模式下由解码线程的 ML_PyroPresentShared*/ 自己上屏；
-        // 渲染线程不再 Present，否则两路各 present 一次，帧率统计翻倍（设定 100 显示 170）。
-        if (g.pyrowaveActive.load() != 2)
-        {
-            ML_Frame();
-        }
 
         next += step;
         const auto now = clock::now();
