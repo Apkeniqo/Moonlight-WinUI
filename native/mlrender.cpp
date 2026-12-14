@@ -1069,6 +1069,13 @@ static std::atomic<bool> g_renderPaused{false};   // 停流时置位：渲染线
 
 void PresentFrame()
 {
+    // 交换链尺寸还是 0（窗口尚未完成布局）：不要 Present，
+    // 否则每帧都是 DXGI_ERROR_WAS_STILL_DRAWING（PyroWave 首进会刷满失败计数）
+    if (g.w < 2 || g.h < 2)
+    {
+        return;
+    }
+
     // 停流中：不碰交换链/共享纹理，让渲染线程尽快退出（否则 join 会卡几秒）
     if (g_renderPaused.load())
     {
