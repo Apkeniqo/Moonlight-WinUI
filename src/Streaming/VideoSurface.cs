@@ -935,8 +935,11 @@ public sealed class VideoSurface : IDisposable
 
     public void StopStream()
     {
-        SetNativeRenderThread(false, 0);
+        // 顺序很重要：MS_Stop 内部先 ML_SetRenderPaused(1) 让渲染线程空转，
+        // 之后 join 才会立刻返回。反过来先 join 会卡在 Present/共享纹理路径上
+        // （PyroWave 断连实测卡 7 秒）。
         MS_Stop();
+        SetNativeRenderThread(false, 0);
         // 停止后立刻清黑：否则交换链停留在上一帧（重连第一次失败时那帧可能是绿的）
         try { ML_ClearToBlack(); } catch { }
     }

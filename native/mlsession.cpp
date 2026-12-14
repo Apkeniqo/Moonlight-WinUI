@@ -60,6 +60,7 @@ extern "C" void ML_PushPacketEx(const void* data, int len, int isKey);
 // mlrender.cpp：按协商结果切 H.264 / HEVC 解码器（VIDEO_FORMAT_* 值）
 extern "C" int ML_SetVideoFormat(int mlcFormat);
 extern "C" void ML_ResetKeyFrame(void);   // mlrender.cpp：重置"等关键帧"标志
+extern "C" void ML_SetRenderPaused(int paused);   // mlrender.cpp：停流时让渲染线程空转
 extern "C" int ML_SetHdrContent(int mode);
 // mlrender.cpp：查询当前显示器（DXGI_OUTPUT_DESC1）的 HDR 亮度能力，供 launch 上报亮度校准
 extern "C" int ML_GetMonitorHdrNits(float* maxNits, float* minNits, float* maxFullNits);
@@ -1589,7 +1590,10 @@ int DrSubmitDecodeUnit(PDECODE_UNIT du)
 
     if (g_pyroDec)
     {
-        return DrSubmitPyrowave(du);
+        g_packets.fetch_add(1);   // PyroWave 也要计入，否则 UI 认为没收到包、断线检测失效
+        const int pr = DrSubmitPyrowave(du);
+        if (pr == DR_OK) { g_framesIn.fetch_add(1); }
+        return pr;
     }
 
     // 对齐 moonlight-qt：本次会话还没拿到关键帧时，非 IDR 一律退回让 MLC 重新要 IDR。
@@ -2329,6 +2333,7 @@ __declspec(dllexport) int MS_Start(const char* host, int width, int height, int 
     g_perfFps = 0;
     g_perfKbps = 0;
     g_busy = true;
+    ML_SetRenderPaused(0);
 
     g_worker = std::thread(SessionThread, std::string(host), width, height, fps, bitrateKbps,
                            appId > 0 ? appId : 1);
@@ -2337,6 +2342,8 @@ __declspec(dllexport) int MS_Start(const char* host, int width, int height, int 
 
 __declspec(dllexport) void MS_Stop(void)
 {
+    // 先让渲染线程空转：否则 join 会卡在 Present/共享纹理路径上（PyroWave 实测 7 秒）
+    ML_SetRenderPaused(1);
     g_stop = true;
 
     // 打断可能还卡在 HTTPS 上的工作线程

@@ -5,7 +5,7 @@
 **Windows 上的 Moonlight / Sunshine 串流客户端**
 WinUI 3 界面 + 原生 Win32 渲染窗口
 
-![version](https://img.shields.io/badge/version-1.1.78.1-blue)
+![version](https://img.shields.io/badge/version-1.1.79-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
@@ -74,7 +74,8 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 | 主机证书 pinning | 配对时记录主机证书 SHA-256，之后每个请求校验证书，未 pin 一律拒绝（仅配对阶段放行），防止连到同域名下未配对的另一台机器 |
 | 降级提示 | 硬件解码回退软解、PyroWave GPU 回退、HDR 降级等事件显示为画面中下方胶囊提示（淡入淡出、不压暗画面） |
 | 性能浮窗 | FPS / 码率 / 网络延迟 / 丢包 / 解码耗时，位置与透明度可调 |
-| 断线重连 | 主机退出或网络中断后自动重连（5 次），带遮罩进度提示 |
+| 帧率 | 设置值即向主机请求值（不再映射/留余量）；上限 500 fps，预设含 144/165/180/240/360；native 专用渲染线程按目标 fps 泵帧，不再受 UI 线程 60fps 限制 |
+| 断线重连 | 拔网线后 **1.5 秒**内判定断线并弹遮罩（不等 MLC 的 10 秒 TCP 超时）；网络恢复后画面一到即收遮罩；重连**不再定格绿帧**（关键帧门控 + 解码器 flush + SRV 重建）；主机侧建议配 `minimum_fps_target` 才跑满设定帧率 |
 
 ### 界面
 
@@ -109,10 +110,10 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 
 ```powershell
 # 静默安装到默认路径
-MoonlightForPC-Setup-1.1.78.1.exe /silent
+MoonlightForPC-Setup-1.1.79.exe /silent
 
 # 静默安装到指定路径
-MoonlightForPC-Setup-1.1.78.1.exe /silent /dir="D:\Apps\Moonlight For PC"
+MoonlightForPC-Setup-1.1.79.exe /silent /dir="D:\Apps\Moonlight For PC"
 
 # 卸载
 & "C:\Program Files\Moonlight For PC\Uninstall.exe" /uninstall

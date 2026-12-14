@@ -1065,8 +1065,16 @@ extern "C" __declspec(dllexport) int ML_PollNotice(char* buf, int cap)
     return 1;
 }
 
+static std::atomic<bool> g_renderPaused{false};   // 停流时置位：渲染线程立刻空转
+
 void PresentFrame()
 {
+    // 停流中：不碰交换链/共享纹理，让渲染线程尽快退出（否则 join 会卡几秒）
+    if (g_renderPaused.load())
+    {
+        return;
+    }
+
     const double presentStart = NowSeconds();
 
     // 还没见到关键帧：解码输出是绿/灰块，别上屏；保持黑屏等 IDR
@@ -2227,6 +2235,14 @@ extern "C" __declspec(dllexport) int ML_GetMonitorHdrNits(float* maxNits, float*
 static std::thread g_renderThread;
 static std::atomic<bool> g_renderThreadRun{ false };
 static std::atomic<int> g_renderThreadFps{ 100 };
+
+// 停流时置位：渲染线程立刻空转返回，避免 join 卡在 Present/共享纹理等贵路径上
+
+
+extern "C" __declspec(dllexport) void ML_SetRenderPaused(int paused)
+{
+    g_renderPaused.store(paused != 0);
+}
 
 static void RenderThreadProc()
 {
