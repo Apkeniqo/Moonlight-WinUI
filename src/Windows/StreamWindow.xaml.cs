@@ -595,6 +595,8 @@ public sealed partial class StreamWindow : Window
     private int _healthyTicks;            // 连续健康采样数（恢复要稳定 2 拍）
     private int _consecutiveFailures;     // 连续失败次数（只增不减，保证最终能放弃）
     private long _lastWatchDiagTick;      // 看门狗诊断日志节流
+    private bool _overlayVisible;         // 遮罩当前是否显示（单一真相源）
+    private long _firstFailTick;          // 本轮断线开始时刻（放弃判定改用时间预算）
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _overlayHideTimer;   // 「已重新连接」提示的隐藏定时器（可取消）
     private const int StallMs = 1500;     // 多久没有新包就判定断线（不等 MLC 的 TCP 超时）
     private bool _gaveUpReconnect;
@@ -1509,12 +1511,18 @@ public sealed partial class StreamWindow : Window
             // 注意：不能用 _wasConnected 判断 —— 进入重连时它已被置 false，
             // 用它做条件会导致「已恢复连接」的隐藏逻辑永远不执行，遮罩卡住不消失。
             _healthyTicks++;
-            if (_healthyTicks >= 2)
+            var stable = _healthyTicks >= 2;
+
+            // 关键：attempts 必须在「连续 2 拍健康」这一拍才清零。
+            // 原来在下面无条件清零，导致下一拍条件 _reconnectAttempts > 0 恒假，
+            // HideReconnectOverlay 永远不执行 → 画面出来了遮罩还在。
+            if (stable)
             {
-                _consecutiveFailures = 0;   // 稳定恢复才清零失败计数
+                _consecutiveFailures = 0;
+                _firstFailTick = 0;
             }
 
-            if (_reconnectAttempts > 0 && _healthyTicks >= 2)
+            if (stable && _overlayVisible)
             {
                 ChildDiag($"reconnect: 已恢复连接（连续 {_healthyTicks} 拍健康）");
 
@@ -1529,7 +1537,11 @@ public sealed partial class StreamWindow : Window
             }
 
             _wasConnected = true;
-            _reconnectAttempts = 0;
+            if (stable)
+            {
+                _reconnectAttempts = 0;
+            }
+
             return;
         }
 
@@ -1565,7 +1577,7 @@ public sealed partial class StreamWindow : Window
         {
         }
 
-        if (_reconnectAttempts > 0 && !_gotPacketsThisSession && nativeState >= 0 &&
+        if (_reconnectAttempts > 0 && !_gotPacketsThisSession && nativeState == 1 &&
             Environment.TickCount64 - _reconnectStartTick < 15000)
         {
             return;
@@ -1586,7 +1598,14 @@ public sealed partial class StreamWindow : Window
             ChildDiag($"reconnect: 第 {_reconnectAttempts} 次尝试");
 
             _consecutiveFailures++;
-            if (_consecutiveFailures > MaxReconnectAttempts)
+            if (_firstFailTick == 0)
+            {
+                _firstFailTick = Environment.TickCount64;
+            }
+
+            var giveUp = _consecutiveFailures > 30 ||
+                         Environment.TickCount64 - _firstFailTick > 90000;
+            if (giveUp)
             {
                 _gaveUpReconnect = true;
                 _connWatch?.Stop();
@@ -1632,7 +1651,8 @@ public sealed partial class StreamWindow : Window
                 }
             }
 
-            await System.Threading.Tasks.Task.Delay(1200);
+            // StopStream 内部已同步 join 完成，这里只需给主机侧一点收尾时间
+            await System.Threading.Tasks.Task.Delay(150);
 
             if (_closed || _video is null)
             {
@@ -2951,6 +2971,7 @@ public sealed partial class StreamWindow : Window
     /// <summary>断线重连：整屏遮罩 + 中央显示进度。</summary>
     private void ShowReconnectOverlay(string text, string subText)
     {
+        _overlayVisible = true;
         ReconnectText.Text = text;
         ReconnectSubText.Text = subText;
         ReconnectRing.IsActive = true;
@@ -2974,6 +2995,7 @@ public sealed partial class StreamWindow : Window
 
     private void HideReconnectOverlay()
     {
+        _overlayVisible = false;
         ReconnectOverlay.Visibility = Visibility.Collapsed;
         ReconnectRing.IsActive = false;
 

@@ -1046,7 +1046,10 @@ bool HttpsGet(const std::string& host, const std::string& target, int timeoutMs,
         return false;
     }
 
-    DWORD rcv = (DWORD)timeoutMs;
+    // 首字节超时用较短的 3s：主机不响应时不要卡满 timeoutMs（resume/launch 是 120s），
+    // 读到第一块数据后再放宽回 timeoutMs（大响应体仍能读完）。
+    const int firstByteTimeoutMs = timeoutMs < 3000 ? timeoutMs : 3000;
+    DWORD rcv = (DWORD)firstByteTimeoutMs;
     DWORD snd = 10000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcv, sizeof(rcv));
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&snd, sizeof(snd));
@@ -1113,6 +1116,13 @@ bool HttpsGet(const std::string& host, const std::string& target, int timeoutMs,
             const int n = SSL_read(ssl, buf.data(), (int)buf.size());
             if (n > 0)
             {
+                if (raw.empty() && timeoutMs > firstByteTimeoutMs)
+                {
+                    // 已经收到首块：后续按原超时读，避免大响应体被截断
+                    DWORD wide = (DWORD)timeoutMs;
+                    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&wide, sizeof(wide));
+                }
+
                 raw.append(buf.data(), (size_t)n);
                 continue;
             }
