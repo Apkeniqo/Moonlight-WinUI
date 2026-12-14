@@ -501,7 +501,6 @@ static int DrSubmitPyrowave(PDECODE_UNIT du)
             if (g_pyroTwoPlane)
             {
                 ML_PyroPresentShared3();
-        ML_ReportDecodedFrame();   // 三平面路径（Y / Cb / Cr 各一张）
             }
             else
             {
@@ -533,7 +532,6 @@ static int DrSubmitPyrowave(PDECODE_UNIT du)
 
     const auto decodeStart = std::chrono::steady_clock::now();
     const pyrowave_result result = pyrowave_decoder_decode_cpu_buffer_synchronous(g_pyroDec, &buf);
-    if (result == PYROWAVE_SUCCESS) { ML_ReportDecodedFrame(); }
     const double decodeMs = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - decodeStart).count();
     ML_ReportDecodeMs(decodeMs);
