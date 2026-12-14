@@ -61,6 +61,7 @@ extern "C" void ML_PushPacketEx(const void* data, int len, int isKey);
 extern "C" int ML_SetVideoFormat(int mlcFormat);
 extern "C" void ML_ResetKeyFrame(void);   // mlrender.cpp：重置"等关键帧"标志
 extern "C" void ML_SetRenderPaused(int paused);   // mlrender.cpp：停流时让渲染线程空转
+extern "C" void ML_ReportDecodedFrame(void);   // mlrender.cpp：PyroWave 路径也计入解码帧数
 extern "C" int ML_SetHdrContent(int mode);
 // mlrender.cpp：查询当前显示器（DXGI_OUTPUT_DESC1）的 HDR 亮度能力，供 launch 上报亮度校准
 extern "C" int ML_GetMonitorHdrNits(float* maxNits, float* minNits, float* maxFullNits);
@@ -484,12 +485,23 @@ static int DrSubmitPyrowave(PDECODE_UNIT du)
         const pyrowave_result gpuResult = pyrowave_decoder_decode_gpu_buffer(g_pyroDec, nullptr, &release, &gpuBuffers);
         if (gpuResult == PYROWAVE_SUCCESS)
         {
-            pyrowave_sync_object_cpu_wait(g_pyroSync, g_pyroSyncValue, UINT64_MAX);
+            // 最多等 200ms：GPU 挂死/设备丢失时不能让解码线程永久钉住（PltJoinThread 是 INFINITE 等）
+    const pyrowave_result waitRes = pyrowave_sync_object_cpu_wait(g_pyroSync, g_pyroSyncValue, 200ULL * 1000 * 1000);
+    if (waitRes != PYROWAVE_SUCCESS)
+    {
+        static int gpuTimeoutCount = 0;
+        if (++gpuTimeoutCount > 30)
+        {
+            g_pyroGpu = false;
+            SLog("PyroWave：GPU 连续超时，降级 CPU 路径");
+        }
+    };
             const double gpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             ML_ReportDecodeMs(gpuMs);
             if (g_pyroTwoPlane)
             {
-                ML_PyroPresentShared3();   // 三平面路径（Y / Cb / Cr 各一张）
+                ML_PyroPresentShared3();
+        ML_ReportDecodedFrame();   // 三平面路径（Y / Cb / Cr 各一张）
             }
             else
             {
@@ -521,6 +533,7 @@ static int DrSubmitPyrowave(PDECODE_UNIT du)
 
     const auto decodeStart = std::chrono::steady_clock::now();
     const pyrowave_result result = pyrowave_decoder_decode_cpu_buffer_synchronous(g_pyroDec, &buf);
+    if (result == PYROWAVE_SUCCESS) { ML_ReportDecodedFrame(); }
     const double decodeMs = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - decodeStart).count();
     ML_ReportDecodeMs(decodeMs);

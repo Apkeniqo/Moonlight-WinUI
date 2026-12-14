@@ -2239,6 +2239,14 @@ static std::atomic<int> g_renderThreadFps{ 100 };
 // 停流时置位：渲染线程立刻空转返回，避免 join 卡在 Present/共享纹理等贵路径上
 
 
+// PyroWave 的 GPU 路径不走 DrawFrame：这里补一个帧计数入口，
+// 否则 ML_Stats 的 decoded 不增长 → MS_Perf fps 恒 0 → UI 的 _firstFrameShown 永不置位
+// → 断线看门狗整条失效（表现：PyroWave 断连后无遮罩、不重连、干等）。
+extern "C" __declspec(dllexport) void ML_ReportDecodedFrame(void)
+{
+    g.decoded++;
+}
+
 extern "C" __declspec(dllexport) void ML_SetRenderPaused(int paused)
 {
     g_renderPaused.store(paused != 0);
@@ -2294,6 +2302,7 @@ extern "C" __declspec(dllexport) void ML_SetRenderThread(int enable, int fps)
         return;
     }
 
+    g_renderPaused.store(true);   // 先空转再 join，避免卡在 Present/共享纹理
     if (g_renderThreadRun.exchange(false))
     {
         if (g_renderThread.joinable())
