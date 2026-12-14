@@ -2272,7 +2272,12 @@ static void RenderThreadProc()
         if (fps > 500) { fps = 500; }
         const auto step = std::chrono::microseconds(1000000 / fps);
 
-        ML_Frame();
+        // PyroWave 模式下由解码线程的 ML_PyroPresentShared*/ 自己上屏；
+        // 渲染线程不再 Present，否则两路各 present 一次，帧率统计翻倍（设定 100 显示 170）。
+        if (g.pyrowaveActive.load() != 2)
+        {
+            ML_Frame();
+        }
 
         next += step;
         const auto now = clock::now();
