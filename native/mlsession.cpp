@@ -31,6 +31,7 @@
 #include <windows.h>
 
 #include "logpath.h"
+#include "frameclock.h"
 
 #include <openssl/err.h>
 #include <openssl/rand.h>
@@ -38,7 +39,9 @@
 
 #include "Limelight.h"
 #include "pyrowave.h"
+#include "pyrowave_bitstream_header.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstdarg>
@@ -162,10 +165,12 @@ static std::atomic<long long> g_firstRejectTick{0};
 static int g_pyroWidth = 0;
 static int g_pyroHeight = 0;
 static long long g_pyroFrames = 0;
+static int g_pyroFps = 0;
+static FrameCadence g_pyroClock;
 static uint8_t* g_pyroPlane[3] = {};
 static size_t g_pyroStride[3] = {};
-static std::atomic<int> g_pyroTargetW{0};   // 控制流切换分辨率的目标尺寸：非 0 时按它重建解码器
-static std::atomic<int> g_pyroTargetH{0};
+// 只在收到带目标尺寸的序列头后切换；同一个原子量发布宽高。
+static std::atomic<uint64_t> g_pyroTargetSize{0};
 
 // GPU 互操作（零拷贝）：D3D11 共享 NV12 纹理 <-> Vulkan 导入
 static pyrowave_image g_pyroImage = nullptr;
@@ -173,6 +178,11 @@ static pyrowave_image_view g_pyroViews[3] = {};
 static pyrowave_sync_object g_pyroSync = nullptr;
 static uint64_t g_pyroSyncValue = 0;
 static bool g_pyroGpu = false;
+static bool g_pyroGpuSyncPending = false;
+static int g_pyroGpuSyncFailures = 0;
+static bool g_pyroCpuFallback = false;
+constexpr int kPyroGpuSyncFailureLimit = 31;
+constexpr uint64_t kPyroGpuSyncTimeoutNs = 200ULL * 1000 * 1000;
 
 // 上次用过的 PyroWave 颜色契约（primaries / transfer）。跨会话必须能复位，
 // 否则第二次进串流时“元数据没变”会跳过 ML_SetHdrContent 更新，停在初值导致发灰。
@@ -195,6 +205,58 @@ extern "C" __declspec(dllexport) int ML_PyroPresentShared(void);
 
 static void DrCleanupPyrowave();   // 定义在后面（DrSubmitPyrowave 重建时会用到）
 
+static bool EnsurePyroCpuBuffers(int width, int height)
+{
+    if (g_pyroPlane[0])
+    {
+        return true;
+    }
+
+    g_pyroStride[0] = (size_t)((width + 31) & ~31);
+    g_pyroStride[1] = g_pyroStride[2] = (size_t)((((width + 1) / 2) + 31) & ~31);
+    g_pyroPlane[0] = (uint8_t*)malloc(g_pyroStride[0] * (size_t)height);
+    g_pyroPlane[1] = (uint8_t*)malloc(g_pyroStride[1] * (size_t)((height + 1) / 2));
+    g_pyroPlane[2] = (uint8_t*)malloc(g_pyroStride[2] * (size_t)((height + 1) / 2));
+    if (g_pyroPlane[0] && g_pyroPlane[1] && g_pyroPlane[2])
+    {
+        return true;
+    }
+
+    for (auto& plane : g_pyroPlane)
+    {
+        free(plane);
+        plane = nullptr;
+    }
+    SLog("PyroWave：分配解码缓冲失败（%dx%d）", width, height);
+    return false;
+}
+
+static bool WaitPyroGpuOutput()
+{
+    const pyrowave_result result =
+        pyrowave_sync_object_cpu_wait(g_pyroSync, g_pyroSyncValue, kPyroGpuSyncTimeoutNs);
+    if (result == PYROWAVE_SUCCESS)
+    {
+        g_pyroGpuSyncPending = false;
+        return true;
+    }
+
+    if (g_pyroGpuSyncFailures < kPyroGpuSyncFailureLimit)
+    {
+        ++g_pyroGpuSyncFailures;
+        if (g_pyroGpuSyncFailures == 1 || g_pyroGpuSyncFailures == kPyroGpuSyncFailureLimit)
+        {
+            SLog("PyroWave：GPU 同步失败 result=%d 连续=%d timeline=%llu",
+                 (int)result, g_pyroGpuSyncFailures, (unsigned long long)g_pyroSyncValue);
+        }
+        if (g_pyroGpuSyncFailures == kPyroGpuSyncFailureLimit)
+        {
+            SLog("PyroWave：GPU 连续同步失败，等待已提交工作完成后降级 CPU readback");
+        }
+    }
+    return false;
+}
+
 static int DrSetupPyrowave(int width, int height, int redrawRate)
 {
     SLog("PyroWave：协商尺寸 %dx%d @%d", width, height, redrawRate);
@@ -202,6 +264,8 @@ static int DrSetupPyrowave(int width, int height, int redrawRate)
     g_pyroWidth = width;
     g_pyroHeight = height;
     g_pyroFrames = 0;
+    g_pyroFps = redrawRate;
+    g_pyroClock = {};
 
     // 内容格式初值：解码出首帧后由 pyrowave_decoder_get_color_metadata 用主机
     // 真正的颜色契约纠正（见 DrSubmitPyrowave）。这里只是首帧之前的兜底。
@@ -255,7 +319,7 @@ static int DrSetupPyrowave(int width, int height, int redrawRate)
     g_pyroGpu = false;
     {
         const char* gpuEnv = getenv("ML_PYROWAVE_GPU");
-        const bool wantGpu = gpuEnv == nullptr || gpuEnv[0] != '0';
+        const bool wantGpu = !g_pyroCpuFallback && (gpuEnv == nullptr || gpuEnv[0] != '0');
         if (wantGpu && SetupPyroGpuTwoPlane(width, height))
         {
             g_pyroGpu = true;
@@ -263,6 +327,18 @@ static int DrSetupPyrowave(int width, int height, int redrawRate)
         }
         else if (wantGpu)
         {
+        // 三平面初始化可能只完成了一部分，导入 NV12 前先清理未提交的资源。
+        pyrowave_image* images[] = { &g_pyroImage, &g_pyroImageUV2, &g_pyroImageCr };
+        for (auto* image : images)
+        {
+            if (*image)
+            {
+                pyrowave_image_destroy(*image);
+                *image = nullptr;
+            }
+        }
+        memset(g_pyroViews, 0, sizeof(g_pyroViews));
+        ML_PyroDestroyPlanes();
         void* sharedHandle = ML_PyroCreateShared(width, height);
         if (sharedHandle)
         {
@@ -370,19 +446,9 @@ static int DrSetupPyrowave(int width, int height, int redrawRate)
 
     if (!g_pyroGpu)
     {
-        // CPU readback 路径：分配 YUV420P 平面
-        g_pyroStride[0] = (size_t)((width + 31) & ~31);
-        g_pyroStride[1] = g_pyroStride[2] = (size_t)((((width + 1) / 2) + 31) & ~31);
-        g_pyroPlane[0] = (uint8_t*)malloc(g_pyroStride[0] * (size_t)height);
-        g_pyroPlane[1] = (uint8_t*)malloc(g_pyroStride[1] * (size_t)((height + 1) / 2));
-        g_pyroPlane[2] = (uint8_t*)malloc(g_pyroStride[2] * (size_t)((height + 1) / 2));
-        if (!g_pyroPlane[0] || !g_pyroPlane[1] || !g_pyroPlane[2])
+        if (!EnsurePyroCpuBuffers(width, height))
         {
-            SLog("PyroWave：分配解码缓冲失败");
-            pyrowave_decoder_destroy(g_pyroDec);
-            pyrowave_device_destroy(g_pyroDev);
-            g_pyroDec = nullptr;
-            g_pyroDev = nullptr;
+            DrCleanupPyrowave();
             return -1;
         }
 
@@ -393,19 +459,83 @@ static int DrSetupPyrowave(int width, int height, int redrawRate)
     return 0;
 }
 
+static bool PyroUnitHasSize(PDECODE_UNIT du, uint32_t width, uint32_t height)
+{
+    using namespace PyroWave;
+    for (PLENTRY entry = du->bufferList; entry; entry = entry->next)
+    {
+        if (!entry->data || entry->length <= 0) { continue; }
+        auto* data = reinterpret_cast<const uint8_t*>(entry->data);
+        size_t remaining = static_cast<size_t>(entry->length);
+        while (remaining >= sizeof(BitstreamHeader))
+        {
+            BitstreamHeader header{};
+            memcpy(&header, data, sizeof(header));
+            if (header.extended)
+            {
+                BitstreamSequenceHeader sequence{};
+                memcpy(&sequence, data, sizeof(sequence));
+                if ((sequence.code == BITSTREAM_EXTENDED_CODE_START_OF_FRAME ||
+                     sequence.code == BITSTREAM_EXTENDED_CODE_COLOR_METADATA) &&
+                    sequence.width_minus_1 + 1 == width && sequence.height_minus_1 + 1 == height)
+                {
+                    return true;
+                }
+            }
+
+            const size_t bytes = sizeof(header) + (header.extended ? 0 : header.payload_words * sizeof(uint32_t));
+            if (bytes > remaining) { break; }
+            data += bytes;
+            remaining -= bytes;
+        }
+    }
+    return false;
+}
+
+// Only wait for an early frame after decoding, outside all D3D locks. Never
+// delay the receive thread, a queued frame, or a discontinuity after loss.
+static void PacePyrowave(uint32_t frame)
+{
+    thread_local FrameTimer timer;
+    const auto ready = FrameTimer::Clock::now();
+    const double us = std::chrono::duration<double, std::micro>(ready.time_since_epoch()).count();
+    const int delay = g_pyroClock.DelayUs(us, frame, g_pyroFps, LiGetPendingVideoFrames() > 0);
+    if (delay > 0 && !g_stop.load())
+    {
+        timer.SmoothUntil(ready + std::chrono::microseconds(delay));
+    }
+}
+
 static int DrSubmitPyrowave(PDECODE_UNIT du)
 {
-    // 控制流热切换：客户端发出请求时就知道目标宽高，先按目标尺寸重建解码器，
-    // 之后到达的新尺寸帧就能直接解码（PyroWave 帧本身不带宽高）。
-    const int targetW = g_pyroTargetW.load();
-    const int targetH = g_pyroTargetH.load();
-    if (targetW > 0 && targetH > 0 && (targetW != g_pyroWidth || targetH != g_pyroHeight))
+    // 超时的输出已丢弃。等同一笔提交结束后才能重用解码器或重建共享纹理。
+    if (g_pyroGpuSyncPending && !WaitPyroGpuOutput())
     {
-        SLog("PyroWave：按目标尺寸重建解码器 %dx%d → %dx%d", g_pyroWidth, g_pyroHeight, targetW, targetH);
+        return DR_OK;
+    }
+
+    if (g_pyroGpu && g_pyroGpuSyncFailures == kPyroGpuSyncFailureLimit)
+    {
+        if (!EnsurePyroCpuBuffers(g_pyroWidth, g_pyroHeight))
+        {
+            return DR_OK;
+        }
+        g_pyroGpu = false;
+        g_pyroCpuFallback = true;
+        ML_SetPyrowaveMode(1);
+        SLog("PyroWave：GPU 工作已完成，降级 CPU readback（%dx%d）", g_pyroWidth, g_pyroHeight);
+    }
+
+    // 请求发出后仍可能收到旧尺寸帧，主机也可能拒绝。不要提前销毁旧解码器。
+    uint64_t target = g_pyroTargetSize.load();
+    const int targetW = static_cast<int>(target >> 32);
+    const int targetH = static_cast<int>(static_cast<uint32_t>(target));
+    if (targetW > 0 && targetH > 0 && (targetW != g_pyroWidth || targetH != g_pyroHeight) &&
+        PyroUnitHasSize(du, targetW, targetH) && g_pyroTargetSize.compare_exchange_strong(target, 0))
+    {
+        SLog("PyroWave：收到目标序列头，重建解码器 %dx%d → %dx%d", g_pyroWidth, g_pyroHeight, targetW, targetH);
         DrCleanupPyrowave();
-        g_pyroTargetW = 0;
-        g_pyroTargetH = 0;
-        if (DrSetupPyrowave(targetW, targetH, 0) != 0)
+        if (DrSetupPyrowave(targetW, targetH, g_pyroFps) != 0)
         {
             SLog("PyroWave：按目标尺寸重建失败");
             return DR_OK;
@@ -485,19 +615,15 @@ static int DrSubmitPyrowave(PDECODE_UNIT du)
         const pyrowave_result gpuResult = pyrowave_decoder_decode_gpu_buffer(g_pyroDec, nullptr, &release, &gpuBuffers);
         if (gpuResult == PYROWAVE_SUCCESS)
         {
-            // 最多等 200ms：GPU 挂死/设备丢失时不能让解码线程永久钉住（PltJoinThread 是 INFINITE 等）
-    const pyrowave_result waitRes = pyrowave_sync_object_cpu_wait(g_pyroSync, g_pyroSyncValue, 200ULL * 1000 * 1000);
-    if (waitRes != PYROWAVE_SUCCESS)
-    {
-        static int gpuTimeoutCount = 0;
-        if (++gpuTimeoutCount > 30)
-        {
-            g_pyroGpu = false;
-            SLog("PyroWave：GPU 连续超时，降级 CPU 路径");
-        }
-    };
+            g_pyroGpuSyncPending = true;
+            if (!WaitPyroGpuOutput())
+            {
+                return DR_OK;
+            }
+            g_pyroGpuSyncFailures = 0;
             const double gpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             ML_ReportDecodeMs(gpuMs);
+            PacePyrowave(du->frameNumber);
             // PyroWave 的帧率按解码单元计（Present 成败无关）；mlrender 对 pyro 不再按 Present 计数
             ML_ReportDecodedFrame();
             if (g_pyroTwoPlane)
@@ -515,7 +641,8 @@ static int DrSubmitPyrowave(PDECODE_UNIT du)
             return DR_OK;
         }
 
-        SLog("PyroWave：GPU 解码失败 result=%d，本帧回退 CPU", (int)gpuResult);
+        SLog("PyroWave：GPU 解码提交失败 result=%d，丢弃本帧", (int)gpuResult);
+        return DR_OK;
     }
 
     pyrowave_cpu_buffer buf = {};
@@ -539,6 +666,7 @@ static int DrSubmitPyrowave(PDECODE_UNIT du)
     ML_ReportDecodeMs(decodeMs);
     if (result == PYROWAVE_SUCCESS)
     {
+        PacePyrowave(du->frameNumber);
         ML_PushYuvFrame(g_pyroPlane[0], g_pyroPlane[1], g_pyroPlane[2],
                         (int)g_pyroStride[0], (int)g_pyroStride[1], (int)g_pyroStride[2],
                         g_pyroWidth, g_pyroHeight);
@@ -560,8 +688,9 @@ static int DrSubmitPyrowave(PDECODE_UNIT du)
 // 控制流热切换分辨率：记下目标尺寸，下一个解码单元到达时按它重建 PyroWave 解码器。
 extern "C" __declspec(dllexport) void MS_SetPyrowaveTargetSize(int width, int height)
 {
-    g_pyroTargetW = width > 0 ? width : 0;
-    g_pyroTargetH = height > 0 ? height : 0;
+    const uint64_t size = width > 0 && height > 0
+        ? (static_cast<uint64_t>(width) << 32) | static_cast<uint32_t>(height) : 0;
+    g_pyroTargetSize.store(size);
     SLog("PyroWave：目标尺寸 %dx%d（待重建）", width, height);
 }
 
@@ -653,10 +782,9 @@ static bool SetupPyroGpuTwoPlane(int width, int height)
 
 static void DrCleanupPyrowave()
 {
-    ML_SetPyrowaveMode(0);
-
     if (g_pyroDec)
     {
+        // 由 libpyrowave 回收队列引用，D3D11 共享对象保留到 Vulkan 设备销毁后。
         pyrowave_decoder_destroy(g_pyroDec);
         g_pyroDec = nullptr;
     }
@@ -670,12 +798,6 @@ static void DrCleanupPyrowave()
         pyrowave_image_destroy(g_pyroImage);
         g_pyroImage = nullptr;
     }
-    ML_PyroDestroyShared();
-    ML_PyroDestroyPlanes();
-    g_pyroGpu = false;
-    g_pyroTwoPlane = false;
-    g_pyroSyncValue = 0;
-
     if (g_pyroImageUV2)
     {
         pyrowave_image_destroy(g_pyroImageUV2);
@@ -697,6 +819,14 @@ static void DrCleanupPyrowave()
         pyrowave_device_destroy(g_pyroDev);
         g_pyroDev = nullptr;
     }
+    ML_PyroDestroyShared();
+    ML_PyroDestroyPlanes();
+    memset(g_pyroViews, 0, sizeof(g_pyroViews));
+    g_pyroGpu = false;
+    g_pyroTwoPlane = false;
+    g_pyroGpuSyncPending = false;
+    g_pyroSyncValue = 0;
+    ML_SetPyrowaveMode(0);
 }
 
 DECODER_RENDERER_CALLBACKS g_videoCb;
@@ -1061,10 +1191,10 @@ bool HttpsGet(const std::string& host, const std::string& target, int timeoutMs,
         return false;
     }
 
-    // 首字节超时用较短的 3s：主机不响应时不要卡满 timeoutMs（resume/launch 是 120s），
-    // 读到第一块数据后再放宽回 timeoutMs（大响应体仍能读完）。
-    const int firstByteTimeoutMs = timeoutMs < 3000 ? timeoutMs : 3000;
-    DWORD rcv = (DWORD)firstByteTimeoutMs;
+    // TLS 握手仍快速失败；/resume 可能在响应前重建显示器、探测编码器。
+    const int handshakeMs = timeoutMs < 3000 ? timeoutMs : 3000;
+    const int firstByteTimeoutMs = timeoutMs == kLaunchTimeoutMs ? 12000 : handshakeMs;
+    DWORD rcv = (DWORD)handshakeMs;
     DWORD snd = 10000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcv, sizeof(rcv));
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&snd, sizeof(snd));
@@ -1122,6 +1252,11 @@ bool HttpsGet(const std::string& host, const std::string& target, int timeoutMs,
     {
         std::string raw;
         std::vector<char> buf(16384);
+        if (firstByteTimeoutMs != handshakeMs)
+        {
+            DWORD waitMs = (DWORD)firstByteTimeoutMs;
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&waitMs, sizeof(waitMs));
+        }
 
         // 非阻塞 socket 上 SSL_read 返回 WANT_READ / WSA_IO_PENDING(997) 完全正常
         // （数据还没到）。以前把它当失败，导致网络刚恢复时一次重连白白失败。
@@ -1268,16 +1403,18 @@ void ClStageFailed(int stage, int errorCode)
 
 void ClConnectionStarted(void)
 {
+    // MS_Start 已经清零。视频线程可能先于此回调收到首帧，不能再抹掉计数。
     g_connected = true;
-    g_packets = 0;
-    g_bytes = 0;
     SetStage(Phase::Streaming, "已连接，等待首帧");
+    // 控制流已就绪，避免在 /resume 等待期间访问上一轮已销毁的事件和队列。
+    if (!g_stop && g_packets.load() == 0) { LiRequestIdrFrame(); }
     SLog("主机能力位：0x%x（本地光标模式 %s）", LiGetHostFeatureFlags(), (LiGetHostFeatureFlags() & 0x40) ? "支持" : "不支持");
     SLog("触摸支持：%s（能力位 0x%x）", (LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS) ? "是" : "否", LiGetHostFeatureFlags());
 }
 
 void ClConnectionTerminated(int errorCode)
 {
+    SLog("connectionTerminated: error=%d stop=%d packets=%lld", errorCode, (int)g_stop.load(), g_packets.load());
     g_connected = false;
     if (errorCode == ML_ERROR_GRACEFUL_TERMINATION)
     {
@@ -1545,6 +1682,8 @@ int DrSetup(int videoFormat, int width, int height, int redrawRate, void* contex
 
     if (videoFormat == LI_PYROWAVE_VIDEO_FORMAT)
     {
+        g_pyroGpuSyncFailures = 0;
+        g_pyroCpuFallback = false;
         return DrSetupPyrowave(width, height, redrawRate);
     }
 
@@ -1605,9 +1744,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT du)
     if (g_pyroDec)
     {
         g_packets.fetch_add(1);   // PyroWave 也要计入，否则 UI 认为没收到包、断线检测失效
-        const int pr = DrSubmitPyrowave(du);
-        if (pr == DR_OK) { g_framesIn.fetch_add(1); }
-        return pr;
+        return DrSubmitPyrowave(du);
     }
 
     // 对齐 moonlight-qt：本次会话还没拿到关键帧时，非 IDR 一律退回让 MLC 重新要 IDR。
@@ -1983,6 +2120,30 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
 
     // 3) /launch（主机上已经有应用在跑时用 /resume 接管）
     const std::string riKeyHex = HexLower(sc.remoteInputAesKey, (int)sizeof(sc.remoteInputAesKey));
+    // 主机可能在正文、状态消息或会话地址里回显密钥。先脱敏再截断日志。
+    const auto redactLaunchDiagnostic = [&](std::string value)
+    {
+        constexpr char redacted[] = "[redacted]";
+        auto start = value.begin();
+        for (;;)
+        {
+            const auto match = std::search(start, value.end(), riKeyHex.begin(), riKeyHex.end(),
+                [](unsigned char a, unsigned char b) { return std::tolower(a) == b; });
+            if (match == value.end())
+            {
+                return value;
+            }
+            const size_t pos = (size_t)(match - value.begin());
+            value.replace(pos, riKeyHex.size(), redacted);
+            start = value.begin() + pos + sizeof(redacted) - 1;
+        }
+    };
+
+    auto logLaunchResponse = [&](const char* verb, int launchAppId, const HttpResponse& response)
+    {
+        SLog("%s（appid=%d）HTTP %d，正文 %zu 字节：%.600s", verb, launchAppId, response.status,
+             response.body.size(), redactLaunchDiagnostic(response.body).c_str());
+    };
 
     auto requestLaunch = [&](const char* verb, int launchAppId, HttpResponse& result) -> bool
     {
@@ -2024,8 +2185,16 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
                   g_hdrMode, hdrCaps,
                   LiGetLaunchUrlQueryParameters());
 
-        SLog("%s 请求：%.240s…", verb, query);
-        return HttpsGet(host, query, kLaunchTimeoutMs, result);
+        SLog("%s 请求 appid=%d mode=%dx%dx%d surroundAudioInfo=%d hdrMode=%d%s rikey=[redacted]",
+             verb, launchAppId, width, height, fps,
+             SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(sc.audioConfiguration), g_hdrMode, hdrCaps);
+        const bool ok = HttpsGet(host, query, kLaunchTimeoutMs, result);
+        if (!ok)
+        {
+            result.error = redactLaunchDiagnostic(result.error);
+            SLog("%s（appid=%d）请求失败：%s", verb, launchAppId, result.error.c_str());
+        }
+        return ok;
     };
 
     const char* verb = (currentGame != 0) ? "resume" : "launch";
@@ -2040,7 +2209,7 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
         return;
     }
 
-    SLog("%s HTTP %d，正文 %zu 字节：%.600s", verb, resp.status, resp.body.size(), resp.body.c_str());
+    logLaunchResponse(verb, appIdUsed, resp);
 
     std::string launchMessage;
     int launchStatus = ResponseStatus(resp, launchMessage);
@@ -2048,7 +2217,7 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     // appid 猜错了（Sunshine 的 Desktop 不一定是 1）：查一次 /applist 再试
     if (launchStatus == 404)
     {
-        SLog("%s 404（%s），改查 /applist", verb, launchMessage.c_str());
+        SLog("%s 404（%s），改查 /applist", verb, redactLaunchDiagnostic(launchMessage).c_str());
         SetStage(Phase::Starting, "%s：查应用列表…", verb);
 
         const int resolved = ResolveAppId(host);
@@ -2063,37 +2232,38 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
                 return;
             }
             launchStatus = ResponseStatus(resp, launchMessage);
-            SLog("%s（appid=%d）HTTP %d，正文 %.600s", verb, resolved, resp.status, resp.body.c_str());
+            logLaunchResponse(verb, resolved, resp);
         }
     }
 
     // 上一次会话没 /cancel，主机说"已有应用在跑"：改用 /resume 接管
     if (launchStatus == 400 && strcmp(verb, "launch") == 0 && !g_stop)
     {
-        SLog("launch 400（%s），改用 /resume", launchMessage.c_str());
+        SLog("launch 400（%s），改用 /resume", redactLaunchDiagnostic(launchMessage).c_str());
         SetStage(Phase::Starting, "resume：接管已运行的应用 %d…", appIdUsed);
 
         if (requestLaunch("resume", appIdUsed, resp))
         {
             launchStatus = ResponseStatus(resp, launchMessage);
-            SLog("resume HTTP %d，正文 %.600s", resp.status, resp.body.c_str());
+            logLaunchResponse("resume", appIdUsed, resp);
         }
     }
     // 反过来：resume 但主机上没应用了，退回 /launch
     else if (launchStatus == 400 && strcmp(verb, "resume") == 0 && !g_stop)
     {
-        SLog("resume 400（%s），改回 /launch", launchMessage.c_str());
+        SLog("resume 400（%s），改回 /launch", redactLaunchDiagnostic(launchMessage).c_str());
 
         if (requestLaunch("launch", appIdUsed, resp))
         {
             launchStatus = ResponseStatus(resp, launchMessage);
-            SLog("launch HTTP %d，正文 %.600s", resp.status, resp.body.c_str());
+            logLaunchResponse("launch", appIdUsed, resp);
         }
     }
 
     if (launchStatus != 200)
     {
-        const std::string detail = launchMessage.empty() ? resp.body.substr(0, 200) : launchMessage;
+        const std::string detail = launchMessage.empty()
+            ? redactLaunchDiagnostic(resp.body).substr(0, 200) : redactLaunchDiagnostic(launchMessage);
         Fail("启动失败（%d）：%s", launchStatus, detail.c_str());
         return;
     }
@@ -2101,11 +2271,11 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     const std::string rtspUrl = XmlTag(resp.body, "sessionUrl0");
     if (rtspUrl.empty())
     {
-        Fail("launch 响应里没有 sessionUrl0：%.200s", resp.body.c_str());
+        Fail("launch 响应里没有 sessionUrl0：%.200s", redactLaunchDiagnostic(resp.body).c_str());
         return;
     }
 
-    SLog("会话地址：%s", rtspUrl.c_str());
+    SLog("会话地址：%s", redactLaunchDiagnostic(rtspUrl).c_str());
 
     if (g_stop) { return; }
 
@@ -2130,15 +2300,7 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
         return;
     }
 
-    g_connected = true;
-    {
-        std::lock_guard<std::mutex> lock(g_stateLock);
-        if (g_phase != Phase::Streaming)
-        {
-            g_phase = Phase::Streaming;
-            g_stage = "已连接，等待视频包";
-        }
-    }
+    // ClConnectionStarted 已发布连接状态；不能覆盖握手返回前到达的终止回调。
 
     // 等停止指令（主机主动断开时由回调置位）
     while (!g_stop)
@@ -2308,14 +2470,15 @@ __declspec(dllexport) int MS_Start(const char* host, int width, int height, int 
     // 每次会话（含重连）都要重新等关键帧：否则第一帧是 P 帧，HEVC/H.264 会解出一片绿
     ML_ResetKeyFrame();
     g_framesIn.store(0);
+    g_pyroTargetSize.store(0);
     g_firstRejectTick.store(0);
 
     // 主机证书 pin（配对时记录）：必须非空并匹配，防止连到同域名下的另一台机器。
-    // 老记录没有指纹时直接拒绝，提示重新配对（不再"静默不校验"）。
+    // 老记录没有指纹时直接拒绝，并引导走「配对电脑」的显式 PIN 修复（不引导删除电脑；不再"静默不校验"）。
     g_pinnedCertSha256 = (serverCertSha256 && *serverCertSha256) ? serverCertSha256 : "";
     if (g_pinnedCertSha256.empty())
     {
-        Fail("这台电脑没有记录主机证书指纹，请删除后重新配对");
+        Fail("这台电脑没有记录主机证书指纹，无法确认对端身份，不会自动信任新指纹。请打开「配对电脑」输入同一地址（同一 HTTP 端口），按提示到主机网页输入弹出的 PIN 完成安全修复；成功后才会记录指纹，无需删除电脑");
         return -5;
     }
     SSL_CTX_set_verify(g_tls, SSL_VERIFY_PEER, VerifyPinnedCert);
@@ -2347,6 +2510,7 @@ __declspec(dllexport) int MS_Start(const char* host, int width, int height, int 
     g_perfFps = 0;
     g_perfKbps = 0;
     g_busy = true;
+    SetStage(Phase::Starting, "正在建立视频会话…");
     ML_SetRenderPaused(0);
 
     g_worker = std::thread(SessionThread, std::string(host), width, height, fps, bitrateKbps,
@@ -2356,6 +2520,8 @@ __declspec(dllexport) int MS_Start(const char* host, int width, int height, int 
 
 __declspec(dllexport) void MS_Stop(void)
 {
+    SLog("MS_Stop: busy=%d connected=%d stop=%d packets=%lld", (int)g_busy.load(),
+         (int)g_connected.load(), (int)g_stop.load(), g_packets.load());
     // 先让渲染线程空转：否则 join 会卡在 Present/共享纹理路径上（PyroWave 实测 7 秒）
     ML_SetRenderPaused(1);
     g_stop = true;

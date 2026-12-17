@@ -17,6 +17,7 @@
 #include <dbghelp.h>
 
 #include "logpath.h"
+#include "frameclock.h"
 
 #pragma comment(lib, "dbghelp.lib")
 
@@ -392,8 +393,7 @@ struct Renderer
     int h = 0;
 
     // 最近一帧的解码尺寸（= 流的分辨率，和 D3D 交换链尺寸无关）
-    std::atomic<int> streamW{0};
-    std::atomic<int> streamH{0};
+    std::atomic<uint64_t> streamSize{0};   // 高 32 位是宽，低 32 位是高
 
     // --- 解码 ---
     AVCodecContext* dec = nullptr;
@@ -497,6 +497,17 @@ extern "C" void LiRequestIdrFrame(void);
 
 void RequestIdrSoon();   // 定义在下方
 
+// Updated only under decodeLock, including resize redraws and Present retries.
+static struct PresentStats
+{
+    double start = 0, last = 0, longestMs = 0;
+    int frames = 0, late = 0, busy = 0;
+} g_presentStats;
+static std::atomic<int> g_renderThreadFps{ 100 };
+// DWM 忙时下轮先重试同一个后台缓冲；不能跨会话重试。
+static bool g_presentPending = false;
+static long long g_firstFrameTick = 0;
+
 // mlsession 在每次 MS_Start（含重连）时调用：清掉关键帧标志，避免把上一会话的参考帧当有效
 // 每次 MS_Start（含重连）调用：重连复用同一个 AVCodecContext，
 // 不 flush 的话上一会话的 DPB/SPS 会污染新流，FFmpeg 会静默输出全 0 帧（NV12 全 0 = 整屏绿）。
@@ -504,9 +515,15 @@ extern "C" __declspec(dllexport) void ML_ResetKeyFrame(void)
 {
     g.sawKeyFrame.store(false);
     g.hasFrame.store(false);
+    g.streamSize.store(0);
 
     {
         std::lock_guard<std::mutex> lock(g.decodeLock);
+        g_presentStats = {};
+        // ML_Stats 是进程级的。新窗口和原窗口重连都必须等本轮的新帧。
+        g.decoded.store(0);
+        g_firstFrameTick = 0;
+        g_presentPending = false;
         if (g.dec)
         {
             avcodec_flush_buffers(g.dec);   // 丢掉上一会话的参考帧与参数集缓存
@@ -520,7 +537,7 @@ extern "C" __declspec(dllexport) void ML_ResetKeyFrame(void)
         g.queueDepth = 0;
     }
 
-    RequestIdrSoon();   // 主动向主机要关键帧（重连后主机不一定会自己发）
+    // 此时还未初始化 MLC 控制队列；首帧请求由 ClConnectionStarted 发出。
     // 日志由调用方（MS_Start）记录，这里在 Log 定义之前不能调用
 }
 
@@ -985,15 +1002,14 @@ bool UploadSoftwareFrame(const AVFrame* frame)
     int dstStride[4] = { width, width, 0, 0 };
     sws_scale(g.sws, frame->data, frame->linesize, 0, height, dst, dstStride);
 
+    // NV12 的 Y 和 UV 一起上传到子资源 0。
     g.ctx->UpdateSubresource(g.copyTex, 0, nullptr, g.nv12.data(), width, 0);
-    g.ctx->UpdateSubresource(g.copyTex, 1, nullptr, g.nv12.data() + (size_t)width * height, width, 0);
     return true;
 }
 
 // 诊断：Present 失败节流日志（每秒最多一条），用来定位"首帧之后卡住"
 static ULONGLONG g_lastPresentLogTick = 0;
 static long long  g_presentFailCount = 0;
-static long long  g_firstFrameTick = 0;
 
 static void LogPresentFail(HRESULT hr, const char* where)
 {
@@ -1010,9 +1026,6 @@ static void LogPresentFail(HRESULT hr, const char* where)
         (int)g.w, (int)g.h, (int)g.swW, (int)g.swH);
 }
 
-// DWM 没消费上一帧时不要把帧丢掉（丢了画面就定格在旧帧，等 DWM 恢复才有新画面）。
-// 标志置位后，ML_Frame 下一拍先重试 Present 这个后台缓冲，成功后再继续解码新帧。
-static bool g_presentPending = false;
 
 // 待提示消息队列：native 各处的降级/回退事件推到这里，C# 轮询后复用 toast 显示
 static std::mutex g_noticeLock;
@@ -1066,6 +1079,31 @@ extern "C" __declspec(dllexport) int ML_PollNotice(char* buf, int cap)
 }
 
 static std::atomic<bool> g_renderPaused{false};   // 停流时置位：渲染线程立刻空转
+
+static void RecordPresent()
+{
+    const double now = NowSeconds();
+    auto& s = g_presentStats;
+    if (!s.last)
+    {
+        s.start = s.last = now;
+        return;
+    }
+    const double gapMs = (now - s.last) * 1000;
+    s.last = now;
+    ++s.frames;
+    if (gapMs > s.longestMs) { s.longestMs = gapMs; }
+    if (gapMs * g_renderThreadFps.load() > 1500) { ++s.late; }
+    const double elapsed = now - s.start;
+    if (elapsed >= 2.0)
+    {
+        Log("render-fps: %.1f fps（%d 帧 / %.0fms）gap avg=%.2fms max=%.2fms >1.5x=%d busy=%d",
+            s.frames / elapsed, s.frames, elapsed * 1000, elapsed * 1000 / s.frames,
+            s.longestMs, s.late, s.busy);
+        s = {};
+        s.start = s.last = now;
+    }
+}
 
 void PresentFrame()
 {
@@ -1213,7 +1251,8 @@ void PresentFrame()
     }
     if (phr == DXGI_ERROR_WAS_STILL_DRAWING)
     {
-        g_presentPending = true;   // GPU 还没画完，内容仍在，下个 tick 重试
+        ++g_presentStats.busy;
+        g_presentPending = g.pyrowaveActive.load() == 0;   // 仅 FFmpeg 路径由渲染线程重试
         LogPresentFail(phr, "present");
         static std::atomic<long long> skipped{ 0 };
         const long long n = skipped.fetch_add(1) + 1;
@@ -1250,38 +1289,20 @@ void PresentFrame()
 
     g_presentPending = false;
     g.lastPresentOk = true;
-            if (g.pyrowaveActive.load() == 0) { g.decoded++; }   // PyroWave 由解码单元计数
-
-    // 呈现帧率统计（每 2 秒一条）：和 ML_Frame 的 frame= 日志配合，
-    // 就能区分"接收不够"还是"渲染泵不够"。
-    // 注意：窗口起点只在"打印"时更新，否则每帧刷新起点会让间隔永远是单帧间隔 → 永不打印。
-    {
-        static std::atomic<long long> shown{ 0 };
-        static std::atomic<ULONGLONG> windowStart{ 0 };
-        static std::atomic<long long> windowBase{ 0 };
-
-        const long long n = shown.fetch_add(1) + 1;
-        const ULONGLONG now = GetTickCount64();
-        const ULONGLONG start = windowStart.load();
-        if (start == 0)
-        {
-            windowStart.store(now);
-            windowBase.store(n);
-        }
-        else if (now - start >= 2000)
-        {
-            const long long base = windowBase.exchange(n);
-            windowStart.store(now);
-            Log("render-fps: %.1f fps（%lld 帧 / %llums）",
-                (double)(n - base) * 1000.0 / (double)(now - start), n - base, (unsigned long long)(now - start));
-        }
-    }
+    if (g.pyrowaveActive.load() == 0) { g.decoded++; }   // PyroWave 由解码单元计数
+    RecordPresent();
 
     if (g_firstFrameTick == 0)
     {
         g_firstFrameTick = GetTickCount64();
-        Log("首帧上屏 t=%llu w=%dx%d stream=%dx%d", (unsigned long long)g_firstFrameTick, (int)g.w, (int)g.h, (int)g.swW, (int)g.swH);
+        const uint64_t size = g.streamSize.load();
+        Log("首帧上屏 t=%llu w=%dx%d stream=%dx%d", (unsigned long long)g_firstFrameTick, (int)g.w, (int)g.h, (int)(size >> 32), (int)size);
     }
+}
+
+static void PublishStreamSize(uint32_t width, uint32_t height)
+{
+    g.streamSize.store((uint64_t(width) << 32) | height);
 }
 
 void DrawFrame(AVFrame* frame)
@@ -1304,8 +1325,7 @@ void DrawFrame(AVFrame* frame)
     }
     if (frame->width > 0 && frame->height > 0)
     {
-        g.streamW = frame->width;
-        g.streamH = frame->height;
+        PublishStreamSize(frame->width, frame->height);
     }
 
     if (frame->format == AV_PIX_FMT_D3D11)
@@ -1363,6 +1383,12 @@ void DrawFrame(AVFrame* frame)
     {
         if (UploadSoftwareFrame(frame))
         {
+            if (g.pyrowaveActive.load() == 1)
+            {
+                // PyroWave 是帧内编码，成功上传即可显示，无需等待 FFmpeg 的 IDR 标志。
+                g.sawKeyFrame = true;
+                g.hasFrame = true;
+            }
             PresentFrame();
         }
         else
@@ -1879,7 +1905,10 @@ __declspec(dllexport) int ML_Frame(void)
         }
     }
     {
-        if (!g.dec || !g.pkt || !g.frame)
+    // PyroWave submits directly; still run ApplyPendingResize above on every tick.
+    if (g.pyrowaveActive.load() != 0 || g_renderPaused.load()) { return 0; }
+    std::lock_guard<std::mutex> decodeLock(g.decodeLock);
+    if (!g.dec || !g.pkt || !g.frame)
     {
         return 0;
     }
@@ -1893,6 +1922,7 @@ __declspec(dllexport) int ML_Frame(void)
         const HRESULT r = g.swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
         if (r == DXGI_ERROR_WAS_STILL_DRAWING)
         {
+            ++g_presentStats.busy;
             LogPresentFail(r, "retry");
             return 0;
         }
@@ -1905,6 +1935,7 @@ __declspec(dllexport) int ML_Frame(void)
         {
             g_presentPending = false;
             g.lastPresentOk = true;
+            RecordPresent();
             if (g.pyrowaveActive.load() == 0) { g.decoded++; }   // PyroWave 由解码单元计数
         }
         else
@@ -1912,9 +1943,6 @@ __declspec(dllexport) int ML_Frame(void)
             g_presentPending = false;
         }
     }
-
-    // 解码期间不允许换解码器（DrSetup 在会话线程里调 ML_SetVideoFormat）
-    std::lock_guard<std::mutex> decodeLock(g.decodeLock);
 
     const double t0 = NowSeconds();
     // 解码已经在网络回调线程（ML_PushPacket）里完成，这里只做兜底：
@@ -2125,6 +2153,7 @@ static void ApplyPendingResize()
 
     g_pendingResizeW = g_pendingResizeH = 0;
 
+    std::lock_guard<std::mutex> lock(g.decodeLock);
     // 必须用交换链**实际**格式去 resize：HDR 是 R10G10B10A2，
     // 之前硬编码 B8G8R8A8 会让 ResizeBuffers 直接失败（窗口↔全屏切换尺寸不跟、HDR 色彩空间失效发灰）。
     // 对齐 moonlight-qt：传 DXGI_FORMAT_UNKNOWN 表示“沿用现有格式”，
@@ -2150,16 +2179,20 @@ static void ApplyPendingResize()
         ApplyHostHdrColorSpace();
         // resize 之后立刻把**现有画面**重绘一帧：重排瞬间窗口已有有效内容，
         // 不会出现一帧空/白/黑（清黑只能把白闪换成黑闪，治标不治本）。
-        if (g.rtv && g.ctx && g.copyTex && g.srvY)
+        // GPU PyroWave 的纹理可能正在由 Vulkan 写入，等解码线程同步后上屏。
+        if (g.pyrowaveActive.load() != 2 && g.rtv && g.ctx)
         {
-            PresentFrame();
-        }
-        else if (g.rtv && g.ctx)
-        {
-            const float clear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-            g.ctx->OMSetRenderTargets(1, &g.rtv, nullptr);
-            g.ctx->ClearRenderTargetView(g.rtv, clear);
-            g.swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+            if (g.copyTex && g.srvY)
+            {
+                PresentFrame();
+            }
+            else
+            {
+                const float clear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                g.ctx->OMSetRenderTargets(1, &g.rtv, nullptr);
+                g.ctx->ClearRenderTargetView(g.rtv, clear);
+                g.swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+            }
         }
         Log("交换链 resize：%dx%d fmt=%d hdr=%d", w, h, (int)format, g.hdrOutput ? 1 : 0);
         return;
@@ -2243,7 +2276,6 @@ extern "C" __declspec(dllexport) int ML_GetMonitorHdrNits(float* maxNits, float*
 // 实测被拖到 ~11.8ms/帧（≈85fps），100fps 串流跑不满。
 static std::thread g_renderThread;
 static std::atomic<bool> g_renderThreadRun{ false };
-static std::atomic<int> g_renderThreadFps{ 100 };
 
 // 停流时置位：渲染线程立刻空转返回，避免 join 卡在 Present/共享纹理等贵路径上
 
@@ -2265,6 +2297,7 @@ static void RenderThreadProc()
 {
     timeBeginPeriod(1);
     using clock = std::chrono::steady_clock;
+    FrameTimer timer;
 
     auto next = clock::now();
     while (g_renderThreadRun.load(std::memory_order_relaxed))
@@ -2272,7 +2305,7 @@ static void RenderThreadProc()
         int fps = g_renderThreadFps.load(std::memory_order_relaxed);
         if (fps < 30) { fps = 30; }
         if (fps > 500) { fps = 500; }
-        const auto step = std::chrono::microseconds(1000000 / fps);
+        const auto step = std::chrono::nanoseconds(1000000000 / fps);
 
 
         // 渲染线程每拍必须驱动 ML_Frame：ApplyPendingResize（全屏缩放）与
@@ -2284,7 +2317,10 @@ static void RenderThreadProc()
         const auto now = clock::now();
         if (now < next)
         {
-            std::this_thread::sleep_until(next);
+            if (g.pyrowaveActive.load() || !timer.WaitUntil(next))
+            {
+                std::this_thread::sleep_until(next);
+            }
         }
         else
         {
@@ -2451,8 +2487,9 @@ __declspec(dllexport) void ML_Size(int* width, int* height)
 // 注意别和 ML_Size 混：那个是解码器/交换链的尺寸，不是流的分辨率。
 __declspec(dllexport) void ML_StreamSize(int* width, int* height)
 {
-    if (width) { *width = g.streamW.load(); }
-    if (height) { *height = g.streamH.load(); }
+    const uint64_t size = g.streamSize.load();
+    if (width) { *width = (int)(size >> 32); }
+    if (height) { *height = (int)(uint32_t)size; }
 }
 
 __declspec(dllexport) void ML_Stats(int* decodedFrames, double* lastDecodeMs, double* lastPresentMs)
@@ -3743,6 +3780,11 @@ extern "C" __declspec(dllexport) int ML_PushYuvFrame(const void* y, const void* 
     frame.linesize[1] = uStride;
     frame.linesize[2] = vStride;
 
+    std::lock_guard<std::mutex> lock(g.decodeLock);
+    if (!g.dev || !g.ctx)
+    {
+        return -1;
+    }
     DrawFrame(&frame);
     return 0;
 }
@@ -3752,9 +3794,11 @@ extern "C" __declspec(dllexport) int ML_PushYuvFrame(const void* y, const void* 
 // 解完再把它拷到上屏纹理（零拷贝，不需要 GPU→CPU 回读）。
 static ID3D11Texture2D* g_pyroSharedTex = nullptr;
 static HANDLE g_pyroSharedHandle = nullptr;
+static ID3D11Texture2D* g_pyroStagingTex = nullptr;
 
 extern "C" __declspec(dllexport) void ML_PyroDestroyShared(void)
 {
+    std::lock_guard<std::mutex> lock(g.decodeLock);
     // SRV 先释放（它们引用纹理）
     if (g.srvY) { g.srvY->Release(); g.srvY = nullptr; }
     if (g.srvUV) { g.srvUV->Release(); g.srvUV = nullptr; }
@@ -3767,6 +3811,11 @@ extern "C" __declspec(dllexport) void ML_PyroDestroyShared(void)
     g.copyW = g.copyH = 0;
     g.copyTenBit = false;
 
+    if (g_pyroStagingTex)
+    {
+        g_pyroStagingTex->Release();
+        g_pyroStagingTex = nullptr;
+    }
     if (g_pyroSharedTex)
     {
         g_pyroSharedTex->Release();
@@ -3813,6 +3862,7 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateShared(int width, int height
 
     ML_PyroDestroyShared();
 
+    std::lock_guard<std::mutex> lock(g.decodeLock);
     if (!EnsureCopyTexture(width, height))
     {
         Log("PyroWave: 上屏纹理准备失败");
@@ -3924,6 +3974,7 @@ static HANDLE CreateSharedPlane(int width, int height, DXGI_FORMAT format, ID3D1
 
 extern "C" __declspec(dllexport) void* ML_PyroCreateSharedY(int width, int height)
 {
+    std::lock_guard<std::mutex> lock(g.decodeLock);
     if (!g.dev || width <= 0 || height <= 0)
     {
         return nullptr;
@@ -3945,6 +3996,8 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateSharedY(int width, int heigh
 
 static ID3D11Texture2D* g_pyroTexCb = nullptr;
 static ID3D11Texture2D* g_pyroTexCr = nullptr;
+static HANDLE g_pyroSharedHandleCb = nullptr;
+static HANDLE g_pyroSharedHandleCr = nullptr;
 
 extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCb(int width, int height)
 {
@@ -3954,8 +4007,10 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCb(int width, int heig
     }
 
     if (g_pyroTexCb) { g_pyroTexCb->Release(); g_pyroTexCb = nullptr; }
+    if (g_pyroSharedHandleCb) { CloseHandle(g_pyroSharedHandleCb); }
     const DXGI_FORMAT chromaFormat = (g.hdrFormat != 0) ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
-    return CreateSharedPlane((width + 1) / 2, (height + 1) / 2, chromaFormat, &g_pyroTexCb);
+    g_pyroSharedHandleCb = CreateSharedPlane((width + 1) / 2, (height + 1) / 2, chromaFormat, &g_pyroTexCb);
+    return g_pyroSharedHandleCb;
 }
 
 extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCr(int width, int height)
@@ -3966,21 +4021,24 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCr(int width, int heig
     }
 
     if (g_pyroTexCr) { g_pyroTexCr->Release(); g_pyroTexCr = nullptr; }
+    if (g_pyroSharedHandleCr) { CloseHandle(g_pyroSharedHandleCr); }
     const DXGI_FORMAT chromaFormatCr = (g.hdrFormat != 0) ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
-    return CreateSharedPlane((width + 1) / 2, (height + 1) / 2, chromaFormatCr, &g_pyroTexCr);
+    g_pyroSharedHandleCr = CreateSharedPlane((width + 1) / 2, (height + 1) / 2, chromaFormatCr, &g_pyroTexCr);
+    return g_pyroSharedHandleCr;
 }
 
 extern "C" __declspec(dllexport) int ML_PyroPresentShared3(void)
 {
+    std::lock_guard<std::mutex> lock(g.decodeLock);
     if (!g.dev || !g.ctx || !g_pyroSharedTexY || !g_pyroTexCb || !g_pyroTexCr)
     {
         return -1;
     }
 
+    D3D11_TEXTURE2D_DESC planeDesc = {};
+    g_pyroSharedTexY->GetDesc(&planeDesc);
     if (!g.pyroSrv3Ready.load())
     {
-        g.pyroSrv3Ready = true;
-
         if (g.srvY) { g.srvY->Release(); g.srvY = nullptr; }
         if (g.srvUV) { g.srvUV->Release(); g.srvUV = nullptr; }
         if (g.srvCb) { g.srvCb->Release(); g.srvCb = nullptr; }
@@ -3992,8 +4050,6 @@ extern "C" __declspec(dllexport) int ML_PyroPresentShared3(void)
         sd.Texture2D.MipLevels = 1;
         // SRV 格式必须和纹理实际格式一致：HDR 是 R16_UNORM，
         // 写死 R8_UNORM 会让 CreateShaderResourceView 失败 → 采样全 0 → 绿屏。
-        D3D11_TEXTURE2D_DESC planeDesc = {};
-        g_pyroSharedTexY->GetDesc(&planeDesc);
         sd.Format = planeDesc.Format;
 
         HRESULT srvHr = g.dev->CreateShaderResourceView(g_pyroSharedTexY, &sd, &g.srvY);
@@ -4004,16 +4060,15 @@ extern "C" __declspec(dllexport) int ML_PyroPresentShared3(void)
         {
             Log("PyroWave: present3 SRV 创建失败 fmt=%d hr=0x%08X/0x%08X/0x%08X",
                 (int)planeDesc.Format, (unsigned)srvHr, (unsigned)srvHr2, (unsigned)srvHr3);
-            g.pyroSrv3Ready = false;
-            g.srvCb = nullptr;
-            g.srvCr = nullptr;
             return -2;
         }
 
+        g.pyroSrv3Ready = true;
         Log("PyroWave: present3 SRV 就绪 Y=%p Cb=%p Cr=%p fmt=%d",
             (void*)g.srvY, (void*)g.srvCb, (void*)g.srvCr, (int)planeDesc.Format);
     }
 
+    PublishStreamSize(planeDesc.Width, planeDesc.Height);
     PresentFrame();
     return 0;
 }
@@ -4021,6 +4076,7 @@ extern "C" __declspec(dllexport) int ML_PyroPresentShared3(void)
 // 释放三平面共享纹理（每次重建串流都要调用，否则第二次串流 SRV 指向已销毁纹理 → 绿屏）
 extern "C" __declspec(dllexport) void ML_PyroDestroyPlanes(void)
 {
+    std::lock_guard<std::mutex> lock(g.decodeLock);
     // SRV 必须一起释放并把 ready 标志清掉：否则新会话沿用旧 SRV（指向已销毁纹理）→ 绿屏
     if (g.srvY) { g.srvY->Release(); g.srvY = nullptr; }
     if (g.srvCb) { g.srvCb->Release(); g.srvCb = nullptr; }
@@ -4034,80 +4090,56 @@ extern "C" __declspec(dllexport) void ML_PyroDestroyPlanes(void)
     if (g_pyroSharedHandleY) { CloseHandle(g_pyroSharedHandleY); g_pyroSharedHandleY = nullptr; }
     if (g_pyroTexCb) { g_pyroTexCb->Release(); g_pyroTexCb = nullptr; }
     if (g_pyroTexCr) { g_pyroTexCr->Release(); g_pyroTexCr = nullptr; }
+    if (g_pyroSharedHandleCb) { CloseHandle(g_pyroSharedHandleCb); g_pyroSharedHandleCb = nullptr; }
+    if (g_pyroSharedHandleCr) { CloseHandle(g_pyroSharedHandleCr); g_pyroSharedHandleCr = nullptr; }
 }
 
 extern "C" __declspec(dllexport) int ML_PyroPresentShared(void)
 {
-    if (!g.dev || !g.ctx || !g_pyroSharedTex || !g.copyTex)
+    std::lock_guard<std::mutex> lock(g.decodeLock);
+    if (!g.dev || !g.ctx || !g_pyroSharedTex)
+    {
+        return -1;
+    }
+
+    D3D11_TEXTURE2D_DESC desc = {};
+    g_pyroSharedTex->GetDesc(&desc);
+    const int w = (int)desc.Width;
+    const int h = (int)desc.Height;
+    if (!EnsureCopyTexture(w, h))
     {
         return -1;
     }
 
     // 诊断路径：staging 读回共享纹理（Vulkan 解码结果）→ CPU 上传 → 上屏。
     // 用来区分"Vulkan 写入的平面布局问题"和"D3D11 GPU 拷贝的跨 API 同步问题"。
-    static ID3D11Texture2D* staging = nullptr;
-    if (!staging)
+    if (!g_pyroStagingTex)
     {
-        D3D11_TEXTURE2D_DESC desc = {};
-        g_pyroSharedTex->GetDesc(&desc);
         desc.Usage = D3D11_USAGE_STAGING;
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         desc.MiscFlags = 0;
-        if (FAILED(g.dev->CreateTexture2D(&desc, nullptr, &staging)) || !staging)
+        if (FAILED(g.dev->CreateTexture2D(&desc, nullptr, &g_pyroStagingTex)) || !g_pyroStagingTex)
         {
             Log("PyroWave: staging 纹理创建失败");
-            staging = nullptr;
             return -1;
         }
+        Log("PyroWave: staging 读回路径启用（%dx%d）", w, h);
     }
 
-    g.ctx->CopyResource(staging, g_pyroSharedTex);
-
-    static bool loggedStaging = false;
-    if (!loggedStaging)
+    g.ctx->CopyResource(g_pyroStagingTex, g_pyroSharedTex);
+    // D3D11 的 NV12 两个平面共用同一子资源，UV 紧接 RowPitch * Height 字节的 Y。
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    const HRESULT mapHr = g.ctx->Map(g_pyroStagingTex, 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(mapHr))
     {
-        loggedStaging = true;
-        Log("PyroWave: staging 读回路径启用（%dx%d）", (int)g.copyW, (int)g.copyH);
-    }
-
-    const int w = (int)g.copyW;
-    const int h = (int)g.copyH;
-    if (w <= 0 || h <= 0)
-    {
+        Log("PyroWave: staging Map(NV12) 失败 hr=0x%08X（%dx%d）", (unsigned)mapHr, w, h);
         return -1;
     }
-    g.nv12.resize((size_t)w * h * 3 / 2);
 
-    // Y 平面
-    D3D11_MAPPED_SUBRESOURCE ys = {};
-    if (FAILED(g.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &ys)))
-    {
-        Log("PyroWave: staging Map(plane0) 失败");
-        return -1;
-    }
-    for (int y = 0; y < h; y++)
-    {
-        memcpy(g.nv12.data() + (size_t)y * w, (const uint8_t*)ys.pData + (size_t)y * ys.RowPitch, (size_t)w);
-    }
-    g.ctx->Unmap(staging, 0);
-
-    // UV 平面（高度减半）
-    D3D11_MAPPED_SUBRESOURCE uvs = {};
-    if (FAILED(g.ctx->Map(staging, 1, D3D11_MAP_READ, 0, &uvs)))
-    {
-        Log("PyroWave: staging Map(plane1) 失败");
-        return -1;
-    }
-    for (int y = 0; y < h / 2; y++)
-    {
-        memcpy(g.nv12.data() + (size_t)w * h + (size_t)y * w,
-               (const uint8_t*)uvs.pData + (size_t)y * uvs.RowPitch, (size_t)w);
-    }
-    g.ctx->Unmap(staging, 1);
-
-    g.ctx->UpdateSubresource(g.copyTex, 0, nullptr, g.nv12.data(), (UINT)w, 0);
-    g.ctx->UpdateSubresource(g.copyTex, 1, nullptr, g.nv12.data() + (size_t)w * h, (UINT)w, 0);
+    g.ctx->UpdateSubresource(g.copyTex, 0, nullptr, mapped.pData, mapped.RowPitch, 0);
+    g.ctx->Unmap(g_pyroStagingTex, 0);
+    PublishStreamSize(desc.Width, desc.Height);
     PresentFrame();
     return 0;
 }

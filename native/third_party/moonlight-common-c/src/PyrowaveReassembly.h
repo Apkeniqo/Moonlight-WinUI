@@ -59,6 +59,9 @@ typedef struct _LI_PYROWAVE_REASSEMBLY_STATE {
     uint8_t** fecParityBlocks;
     uint16_t* fecParityLengths;
     uint8_t* fecParityReceived;
+    /* Data and parity slots share one reusable allocation, owned until Destroy. */
+    uint8_t* blockStorage;
+    size_t blockCapacity;
 } LI_PYROWAVE_REASSEMBLY_STATE;
 
 /* A zero maxFrameSize selects LI_PYROWAVE_DEFAULT_MAX_FRAME_SIZE. */

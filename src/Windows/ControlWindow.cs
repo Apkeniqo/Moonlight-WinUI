@@ -17,7 +17,7 @@ namespace MoonlightWinUI;
 internal sealed partial class ControlWindow : Window
 {
     private readonly StreamSettings _settings;
-    private readonly Action<int, int, int, bool> _apply;
+    private readonly Action<(int Width, int Height)?, int, bool?> _apply;
     private readonly string _host;
 
     // 主机显示缩放（Sunshine 扩展：/display-scale*）
@@ -26,10 +26,22 @@ internal sealed partial class ControlWindow : Window
     private TextBlock? _hostScaleHint;
     private DisplayScaleInfo? _scaleInfo;
     private bool _scaleApplying;
+    private int _scaleGeneration;
+    private Task _scaleWrite = Task.CompletedTask;
+    private (int Width, int Height)? _pendingResolution;
 
     private readonly ComboBox _resolution = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
-    private readonly Slider _bitrate = new() { Minimum = 5, Maximum = 1000, StepFrequency = 1 };
-    private readonly TextBlock _bitrateText = new() { FontSize = 12, Opacity = 0.7 };
+    private readonly Slider _bitrate = new() { Minimum = 1, Maximum = 1000, StepFrequency = 1 };
+    private readonly NumberBox _bitrateInput = new()
+    {
+        Minimum = 1, Maximum = 1000, SmallChange = 1, LargeChange = 10,
+        SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
+    };
+    private readonly TextBlock _bitrateText = Label(string.Empty);
+    private readonly TextBlock _resolutionText = Label(string.Empty);
+    private readonly Flyout _confirmExit = new();
+    private bool _shown;
+    private int _showGeneration;
     private readonly ToggleSwitch _fullScreen = new() { Header = "全屏", OnContent = "开", OffContent = "关" };
 
     private const int BorderNone = unchecked((int)0xFFFFFFFE);   // DWMWA_COLOR_NONE
@@ -55,7 +67,7 @@ internal sealed partial class ControlWindow : Window
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
-    private bool _initialized;
+    private ComboBoxItem? _appliedResolution;
     private bool _closing;
     private bool _closed;   // Closed 之后所有定时器回调必须立刻退出
     private Microsoft.UI.Xaml.Controls.Grid? _root;
@@ -82,7 +94,7 @@ internal sealed partial class ControlWindow : Window
     private long _shownAt;
     private bool _seenActivated;
 
-    public ControlWindow(StreamSettings settings, Action<int, int, int, bool> applyAction, string host = "")
+    public ControlWindow(StreamSettings settings, Action<(int Width, int Height)?, int, bool?> applyAction, string host = "")
     {
         _settings = settings;
         _apply = applyAction;
@@ -135,13 +147,23 @@ internal sealed partial class ControlWindow : Window
 
         left.Children.Add(Label("分辨率"));
         left.Children.Add(_resolution);
+        left.Children.Add(_resolutionText);
         left.Children.Add(Label("码率（Mbps）"));
-        _bitrate.ValueChanged += (_, e) => _bitrateText.Text = $"{e.NewValue:F0} Mbps";
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_bitrateInput, "码率（Mbps）");
+        _bitrate.ValueChanged += (_, e) => _bitrateInput.Value = e.NewValue;
+        _bitrateInput.ValueChanged += (_, e) =>
+        {
+            var value = double.IsNaN(e.NewValue) ? _bitrate.Value : Math.Round(e.NewValue);
+            _bitrate.Value = value;
+            if (_bitrateInput.Value != _bitrate.Value) { _bitrateInput.Value = _bitrate.Value; }
+        };
+        left.Children.Add(_bitrateInput);
         left.Children.Add(_bitrate);
         left.Children.Add(_bitrateText);
 
         // 右栏：全屏 + 说明
         var right = new StackPanel { Spacing = 8 };
+        _fullScreen.Toggled += (_, _) => Diag($"toggle 全屏={_fullScreen.IsOn} t={Environment.TickCount64}");
         right.Children.Add(_fullScreen);
 
         // 主机显示缩放（DPI）：主机支持时可直接改，立即生效、不需要重连
@@ -170,7 +192,7 @@ internal sealed partial class ControlWindow : Window
         right.Children.Add(_hostScaleHint);
         right.Children.Add(new TextBlock
         {
-            Text = "改分辨率会重连，码率即时生效。",
+            Text = "分辨率热切换，码率由主机确认后保存。",
             FontSize = 12,
             Opacity = 0.6,
             Foreground = new SolidColorBrush(Colors.White),
@@ -205,26 +227,49 @@ internal sealed partial class ControlWindow : Window
         apply.Click += (_, _) => ApplyAndKeepOpen();
 
         var close = new Button { Content = "关闭" };
-        close.Click += (_, _) => DispatcherQueue.TryEnqueue(() => SafeClose());
+        close.Click += (_, _) => QueueClose();
 
-        var quitStream = new Button { Content = "退出串流" };
-        quitStream.Click += (_, _) => DispatcherQueue.TryEnqueue(() =>
+        var quitStream = new Button { Content = "仅断开" };
+        quitStream.Click += (_, _) => QueueClose(QuitStream);
+
+        var quitApp = new Button { Content = "结束主机应用…", Flyout = _confirmExit };
+        var confirmation = new StackPanel { Spacing = 12, MaxWidth = 260 };
+        confirmation.Children.Add(new TextBlock
         {
-            SafeClose();
-            QuitStream?.Invoke();
+            Text = "将断开串流并关闭主机上正在运行的应用，未保存的进度可能丢失。",
+            TextWrapping = TextWrapping.Wrap,
         });
-
-        var quitApp = new Button { Content = "退出并结束串流" };
-        quitApp.Click += (_, _) => DispatcherQueue.TryEnqueue(() =>
+        var confirm = new Button { Content = "确认结束应用" };
+        confirmation.Children.Add(confirm);
+        _confirmExit.Content = confirmation;
+        confirm.Click += (_, _) =>
         {
+            if (!_shown || _closing || _closed) { return; }
+            _confirmExit.Hide();
             SafeClose();
             QuitStreamAndExit?.Invoke();
-        });
+        };
 
-        buttons.Children.Add(quitStream);
-        buttons.Children.Add(quitApp);
-        buttons.Children.Add(apply);
-        buttons.Children.Add(close);
+        var exitButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        exitButtons.Children.Add(quitStream);
+        exitButtons.Children.Add(quitApp);
+        var editButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
+        editButtons.Children.Add(apply);
+        editButtons.Children.Add(close);
+        buttons.Children.Add(exitButtons);
+        buttons.Children.Add(editButtons);
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.SizeChanged += (_, e) =>
+        {
+            var narrow = e.NewSize.Width < 510;
+            Grid.SetColumnSpan(left, narrow ? 2 : 1);
+            Grid.SetColumn(right, narrow ? 0 : 1);
+            Grid.SetColumnSpan(right, narrow ? 2 : 1);
+            Grid.SetRow(right, narrow ? 1 : 0);
+            buttons.Orientation = narrow ? Orientation.Vertical : Orientation.Horizontal;
+            exitButtons.Orientation = e.NewSize.Width < 290 ? Orientation.Vertical : Orientation.Horizontal;
+        };
         Grid.SetRow(buttons, 2);
         Grid.SetColumnSpan(buttons, 2);
         root.Children.Add(buttons);
@@ -234,7 +279,13 @@ internal sealed partial class ControlWindow : Window
         root.RenderTransform = _scale;
         root.RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5);
 
-        Content = root;
+        Content = new ScrollViewer
+        {
+            Content = root,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        };
 
         // 材质跟主窗口/串流窗口一致（设置里选的那种）
         ApplyBackdrop(_settings.BackdropKind);
@@ -299,7 +350,7 @@ internal sealed partial class ControlWindow : Window
             GetWindowThreadProcessId(fgNow, out var fgPid);
             if (_seenActivated && Environment.TickCount64 - _shownAt > 1200 && fgPid != (uint)Environment.ProcessId)
             {
-                DispatcherQueue.TryEnqueue(() => SafeClose());
+                QueueClose();
             }
         };
 
@@ -317,44 +368,63 @@ internal sealed partial class ControlWindow : Window
     private static TextBlock Label(string text) => new()
     {
         Text = text,
+        TextWrapping = TextWrapping.Wrap,
         FontSize = 12,
         Opacity = 0.8,
         Foreground = new SolidColorBrush(Colors.White),
     };
 
-    private void SyncFromSettings()
+    internal static void SelectResolution(ComboBox box, int width, int height)
     {
-        var index = Array.FindIndex(StreamSettings.Resolutions,
-            r => r.Width == _settings.Width && r.Height == _settings.Height);
-
-        if (index >= 0)
+        foreach (var entry in box.Items)
         {
-            _resolution.SelectedIndex = index + 1;   // +1：第一项是「本机分辨率」
-        }
-        else
-        {
-            // 自定义分辨率 / 本机分辨率：按 Tag 精确匹配，找不到就落到 1080p
-            var found = -1;
-            for (var i = 0; i < _resolution.Items.Count; i++)
+            if (entry is ComboBoxItem item && item.Tag is ValueTuple<int, int> size && size == (width, height))
             {
-                if (_resolution.Items[i] is ComboBoxItem ci && ci.Tag is ValueTuple<int, int> t &&
-                    ((t.Item1 == _settings.Width && t.Item2 == _settings.Height) ||
-                     (t.Item1 == 0 && t.Item2 == 0)))
-                {
-                    found = i;
-                    break;
-                }
+                box.SelectedItem = item;
+                return;
             }
-
-            _resolution.SelectedIndex = found >= 0 ? found : 1 + (index >= 0 ? index : 2);
         }
+
+        var current = new ComboBoxItem { Content = $"{width} × {height}", Tag = (width, height) };
+        box.Items.Add(current);
+        box.SelectedItem = current;
+    }
+
+    internal void ShowBitrateStatus(string message)
+    {
+        if (!_closed && _shown) { _bitrateText.Text = message; }
+    }
+
+    internal void ShowResolutionStatus(string message)
+    {
+        if (!_closed && _shown) { _resolutionText.Text = message; }
+    }
+
+    internal void SetPendingResolution((int Width, int Height)? target)
+    {
+        _pendingResolution = target;
+        if (_closed) { return; }
+        ShowResolutionStatus(target is { } size ? $"正在切换至 {size.Width} × {size.Height}…" : string.Empty);
+        if (target.HasValue) { return; }
+
+        // 更新已确认的基线，不覆盖用户在等待期间改选的下一档。
+        _appliedResolution = _resolution.Items.OfType<ComboBoxItem>().FirstOrDefault(item =>
+            item.Tag is ValueTuple<int, int> size && size == (_settings.Width, _settings.Height));
+    }
+
+    private void SyncFromSettings(int? pendingBitrate)
+    {
+        SelectResolution(_resolution, _settings.Width, _settings.Height);
+        _appliedResolution = _resolution.SelectedItem as ComboBoxItem;
+        if (_pendingResolution is { } pending) { SelectResolution(_resolution, pending.Width, pending.Height); }
 
         // 上限必须和设置页一致（1000 Mbps）：以前这里是 200，从控制面板应用任何参数
         // 都会把码率 clamp 成 200 并写回设置，看起来就是"码率老自己变回 200"。
-        _bitrate.Value = Math.Clamp(_settings.BitrateKbps / 1000.0, 5, 1000);
-        _bitrateText.Text = $"{_bitrate.Value:F0} Mbps";
+        _bitrate.Value = Math.Clamp((pendingBitrate ?? _settings.BitrateKbps) / 1000.0, 1, 1000);
+        _bitrateInput.Value = _bitrate.Value;
+        _bitrateText.Text = pendingBitrate.HasValue ? $"正在请求 {_bitrate.Value:F0} Mbps…" : string.Empty;
+        _resolutionText.Text = _pendingResolution.HasValue ? "正在切换分辨率…" : string.Empty;
         _fullScreen.IsOn = _settings.FullScreen;
-        _fullScreen.Toggled += (_, _) => Diag($"toggle 全屏={_fullScreen.IsOn} t={Environment.TickCount64}");
     }
 
     // 弹窗生命周期诊断：写 popup-diag.log。崩溃时至少能看出最后一步走到哪。
@@ -366,14 +436,23 @@ internal sealed partial class ControlWindow : Window
             return;
         }
 
+        var generation = ++_scaleGeneration;
+        var port = _settings.HostPort - 5;
+        _hostScale.IsEnabled = false;
+        _scaleInfo = null;
+        _hostScale.Items.Clear();
         if (_hostScaleRing is not null) { _hostScaleRing.IsActive = true; }
         _hostScaleHint.Text = "正在读取主机缩放…";
 
-        var info = await Task.Run(() => HostApi.GetDisplayScale(_host));
-
+        // 重开时先等上次写入结束，避免读到写入前的旧值。
+        await _scaleWrite;
+        if (_closed || generation != _scaleGeneration) { return; }
+        DisplayScaleInfo? info = null;
+        try { info = await Task.Run(() => HostApi.GetDisplayScale(_host, httpsPort: port)); }
+        catch (Exception ex) { Diag($"读取主机缩放失败：{ex.Message}"); }
+        if (_closed || generation != _scaleGeneration) { return; }
         if (_hostScaleRing is not null) { _hostScaleRing.IsActive = false; }
         _scaleInfo = info;
-        _hostScale.Items.Clear();
 
         if (info is null)
         {
@@ -394,24 +473,23 @@ internal sealed partial class ControlWindow : Window
             _hostScale.Items.Add(new ComboBoxItem { Content = $"{percent}%", Tag = percent });
         }
 
-        for (var i = 0; i < _hostScale.Items.Count; i++)
-        {
-            if (_hostScale.Items[i] is ComboBoxItem item && item.Tag is int percent &&
-                percent == info.CurrentScalePercent)
-            {
-                _hostScale.SelectedIndex = i;
-                break;
-            }
-        }
+        SelectHostScale(info.CurrentScalePercent);
         _scaleApplying = false;
 
         _hostScale.IsEnabled = true;
         _hostScaleHint.Text = $"当前 {info.CurrentScalePercent ?? 0}% · {info.FriendlyName}";
     }
 
-    private async void HostScale_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void SelectHostScale(int? value)
     {
-        if (_scaleApplying || _scaleInfo is null || _hostScale is null || _hostScaleHint is null)
+        if (_hostScale is null) { return; }
+        _hostScale.SelectedItem = _hostScale.Items.OfType<ComboBoxItem>()
+            .FirstOrDefault(item => item.Tag is int percent && percent == value);
+    }
+
+    private void HostScale_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_closed || _closing || _scaleApplying || _scaleInfo is null || _hostScale is null || _hostScaleHint is null)
         {
             return;
         }
@@ -419,17 +497,27 @@ internal sealed partial class ControlWindow : Window
         if ((_hostScale.SelectedItem as ComboBoxItem)?.Tag is not int percent) { return; }
         if (percent == _scaleInfo.CurrentScalePercent) { return; }
 
-        var displayName = _scaleInfo.DisplayName;
-        var deviceId = _scaleInfo.DeviceId;
+        _scaleWrite = ApplyHostScaleAsync(_scaleInfo, percent, _scaleGeneration);
+    }
 
+    private async Task ApplyHostScaleAsync(DisplayScaleInfo info, int percent, int generation)
+    {
+        if (_hostScale is null || _hostScaleHint is null) { return; }
+        var port = _settings.HostPort - 5;
         _scaleApplying = true;
+        _hostScale.IsEnabled = false;
         if (_hostScaleRing is not null) { _hostScaleRing.IsActive = true; }
         _hostScaleHint.Text = $"正在设置为 {percent}%…";
 
-        var result = await Task.Run(() => HostApi.SetDisplayScale(_host, percent, displayName, deviceId));
+        DisplayScaleResult? result = null;
+        try { result = await Task.Run(() => HostApi.SetDisplayScale(_host, percent, info.DisplayName, info.DeviceId, port)); }
+        catch (Exception ex) { Diag($"设置主机缩放失败：{ex.Message}"); }
+        if (_closed || generation != _scaleGeneration) { return; }
 
         if (_hostScaleRing is not null) { _hostScaleRing.IsActive = false; }
+        SelectHostScale(result is { Success: true } ? result.CurrentScalePercent ?? percent : info.CurrentScalePercent);
         _scaleApplying = false;
+        _hostScale.IsEnabled = true;
 
         if (result is null || !result.Success)
         {
@@ -444,7 +532,7 @@ internal sealed partial class ControlWindow : Window
                 ? $"已设置为 {now}%"
                 : $"已接受 {percent}%，稍后生效";
 
-        _scaleInfo = _scaleInfo with { CurrentScalePercent = now };
+        _scaleInfo = info with { CurrentScalePercent = now };
     }
 
     private static void Diag(string line)
@@ -452,20 +540,13 @@ internal sealed partial class ControlWindow : Window
         DiagLog.Write("popup-diag.log", line);
     }
 
-    public void ShowAt(int x, int y, double scale, int width = 520, int height = 360)
+    public bool ShowAt(int x, int y, int width, int height, int? pendingBitrate)
     {
-        if (_closed)
-        {
-            return;
-        }
+        if (_closed) { return false; }
+        if (_shown) { Activate(); return true; }
 
         Diag($"ShowAt enter hwnd={PanelHwnd} at={x},{y} {width}x{height}");
-
-        if (!_initialized)
-        {
-            _initialized = true;
-            SyncFromSettings();
-        }
+        SyncFromSettings(pendingBitrate);
 
         // 上一次的关闭动画可能还没跑完：先停掉。否则它跑完时会把刚打开的窗口再隐藏一遍，
         // 留下"WinUI 认为可见、HWND 实际隐藏"的不一致状态。
@@ -483,9 +564,14 @@ internal sealed partial class ControlWindow : Window
         }
         catch
         {
-            return;   // 窗口状态异常时直接放弃这次打开，避免 stowed exception 崩进程
+            try { AppWindow.Hide(); } catch { }
+            return false;
         }
+        _shown = true;
+        _showGeneration++;
+        _seenActivated = false;
         Activate();
+        if (Content is ScrollViewer scroll) { scroll.ChangeView(null, 0, null, true); }
         SetForegroundWindow(PanelHwnd);   // 确保面板真正成为前台，点别处才能触发关闭
 
         // 全屏串流窗口是整屏 WS_POPUP，普通 z-order 会被它盖住（表现为"闪一下就消失"）。
@@ -539,7 +625,7 @@ internal sealed partial class ControlWindow : Window
                     }
 
                     _focusWatch?.Stop();
-                    DispatcherQueue.TryEnqueue(() => SafeClose());
+                    QueueClose();
                 }
                 catch
                 {
@@ -551,14 +637,15 @@ internal sealed partial class ControlWindow : Window
         _focusWatch.Start();
         AnimateOpen();
         Diag("ShowAt done");
+        return true;
     }
 
     private const int kAnimOpenMs = 160;    // 打开：0.16s
     private const int kAnimCloseMs = 130;   // 关闭：0.13s
     private const int kAnimStepMs = 16;
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _anim;
-    private int _animFrame;
-    private int _animFrames;
+    private long _animStarted;
+    private double _animStartOpacity;
     private bool _animIsOpen;
     private Action? _animDone;
 
@@ -571,8 +658,8 @@ internal sealed partial class ControlWindow : Window
 
         _animIsOpen = open;
         _animDone = done;
-        _animFrame = 0;
-        _animFrames = Math.Max(1, (open ? kAnimOpenMs : kAnimCloseMs) / kAnimStepMs);
+        _animStarted = Environment.TickCount64;
+        _animStartOpacity = _root.Opacity;
 
         if (_anim is null)
         {
@@ -595,14 +682,14 @@ internal sealed partial class ControlWindow : Window
 
         try
         {
-            _animFrame++;
-            double k = (double)_animFrame / _animFrames;
-            if (k > 1) { k = 1; }
+            if (_anim?.IsRunning != true) { return; }
+            var duration = _animIsOpen ? kAnimOpenMs : kAnimCloseMs;
+            var k = Math.Min(1.0, (Environment.TickCount64 - _animStarted) / (double)duration);
             double e = EaseOut(k);
 
             if (_root is not null)
             {
-                _root.Opacity = _animIsOpen ? e : 1 - e;
+                _root.Opacity = _animIsOpen ? e : _animStartOpacity * (1 - e);
             }
 
             if (_scale is not null && _animIsOpen)
@@ -633,8 +720,19 @@ internal sealed partial class ControlWindow : Window
         {
             // 定时器回调不能抛：抛出去就是 UI 线程未处理异常 → 闪退
             try { _anim?.Stop(); } catch { }
+            var finish = _animDone;
             _animDone = null;
             _closing = false;
+            try
+            {
+                if (_animIsOpen && _root is not null && _scale is not null)
+                {
+                    _root.Opacity = 1;
+                    _scale.ScaleX = _scale.ScaleY = 1;
+                }
+                else { finish?.Invoke(); }
+            }
+            catch { }
         }
     }
 
@@ -649,35 +747,9 @@ internal sealed partial class ControlWindow : Window
         _scale.ScaleX = 0.94;
         _scale.ScaleY = 0.94;
 
-        var sb = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
-
-        var fade = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
-        {
-            To = 1,
-            Duration = TimeSpan.FromMilliseconds(160),
-            EnableDependentAnimation = true,
-        };
-        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(fade, _root);
-        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(fade, "Opacity");
-        sb.Children.Add(fade);
-
-        foreach (var property in new[] { "ScaleX", "ScaleY" })
-        {
-            var scale = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
-            {
-                From = 0.94,
-                To = 1,
-                Duration = TimeSpan.FromMilliseconds(160),
-                EnableDependentAnimation = true,
-            };
-            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(scale, _scale);
-            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(scale, property);
-            sb.Children.Add(scale);
-        }
-
         try
         {
-            sb.Begin();
+            StartAnim(true, null);
         }
         catch
         {
@@ -736,15 +808,25 @@ internal sealed partial class ControlWindow : Window
         ApplyBackdrop(saved.BackdropKind);
     }
 
+    private void QueueClose(Action? afterClose = null)
+    {
+        var generation = _showGeneration;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_closed || !_shown || generation != _showGeneration) { return; }
+            SafeClose();
+            afterClose?.Invoke();
+        });
+    }
+
     private void SafeClose()
     {
-        try { SetWindowPos(PanelHwnd, HwndNoTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate); } catch { }
-        if (_closing)
-        {
-            return;
-        }
-
+        if (_closed || !_shown || _closing) { return; }
+        _shown = false;
         _closing = true;
+        try { _confirmExit.Hide(); } catch { }
+        try { SetWindowPos(PanelHwnd, HwndNoTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate); } catch { }
+        _scaleGeneration++;
         Diag("SafeClose");
         try { _focusWatch?.Stop(); } catch { }
         try { BeforeClose?.Invoke(); } catch { }
@@ -773,22 +855,16 @@ internal sealed partial class ControlWindow : Window
 
     private void ApplyAndKeepOpen()
     {
-        var width = _settings.Width;
-        var height = _settings.Height;
-        if (_resolution.SelectedItem is ComboBoxItem item && item.Tag is ValueTuple<int, int> res)
+        var selectedResolution = _resolution.SelectedItem as ComboBoxItem;
+        (int Width, int Height)? resolution = null;
+        if ((_pendingResolution.HasValue || selectedResolution != _appliedResolution) &&
+            selectedResolution?.Tag is ValueTuple<int, int> size)
         {
-            width = res.Item1;
-            height = res.Item2;
-        }
-
-        // Tag=(0,0) 是「本机分辨率」：这里必须解析成主屏真实分辨率，
-        // 否则会把 0x0 传给 ApplyStreamSettings → RequestResolution 直接失败 → 回退重连并卡住。
-        if (width <= 0 || height <= 0)
-        {
-            (width, height) = ScreenInfo.PrimaryPixels();
+            // Tag=(0,0) 表示「本机分辨率」，应用时取主屏物理像素。
+            resolution = size == (0, 0) ? ScreenInfo.PrimaryPixels() : size;
         }
 
         var bitrate = (int)Math.Round(_bitrate.Value) * 1000;
-        _apply(width, height, bitrate, _fullScreen.IsOn);
+        _apply(resolution, bitrate, _fullScreen.IsOn);
     }
 }

@@ -21,6 +21,7 @@ int  ML_HostChildWin32(void* parent, int w, int h);
 void ML_Resize(int w, int h);
 void ML_SetFixedSwapSize(int w, int h);
 void ML_SetGearEnabled(int enabled);
+void ML_ClearToBlack(void);
 void PNL_RequestOpen(void);
 void HudMoveNow(void);
 }
@@ -1540,13 +1541,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 // 窗口材质：跟主窗口用同一个选项（0=Mica 1=Mica Alt 2=Acrylic 3=无）。
 // 主窗口走 WinUI 的 MicaBackdrop/DesktopAcrylicBackdrop，串流窗口是原生窗口，
 // 用 DWMWA_SYSTEMBACKDROP_TYPE 设同一种材质，标题栏观感才一致。
-extern "C" __declspec(dllexport) void SUI_SetBackdrop(int kind)
+static void ApplyBackdropMaterial(HWND hwnd, int kind)
 {
-    if (!g_win)
-    {
-        return;
-    }
-
     int type = 2;   // DWMSBT_MAINWINDOW = Mica
     switch (kind)
     {
@@ -1556,7 +1552,7 @@ extern "C" __declspec(dllexport) void SUI_SetBackdrop(int kind)
     default: type = 1; break;  // DWMSBT_NONE
     }
 
-    DwmSetWindowAttribute(g_win, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &type, sizeof(type));
+    DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &type, sizeof(type));
 
     g_backdropKind = (kind >= 0 && kind <= 3) ? kind : 0;
 
@@ -1570,10 +1566,21 @@ extern "C" __declspec(dllexport) void SUI_SetBackdrop(int kind)
         margins.cyBottomHeight = -1;
     }
 
-    DwmExtendFrameIntoClientArea(g_win, &margins);
+    DwmExtendFrameIntoClientArea(hwnd, &margins);
 
     // 让客户区立刻重绘一次（背景的取/不取会变）
-    InvalidateRect(g_win, nullptr, TRUE);
+    InvalidateRect(hwnd, nullptr, TRUE);
+}
+
+extern "C" __declspec(dllexport) void SUI_SetBackdrop(int kind)
+{
+    // 调用方会在建窗前下发材质。先记住设置，SUI_Create 在显示窗口之前应用，
+    // 不能在客户区尚未有 DWM 材质时就 ShowWindow（会露出默认白色表面）。
+    g_backdropKind = (kind >= 0 && kind <= 3) ? kind : 0;
+    if (g_win)
+    {
+        ApplyBackdropMaterial(g_win, g_backdropKind);
+    }
 }
 
 extern "C" __declspec(dllexport) int SUI_Create(const wchar_t* title, int w, int h)
@@ -1644,7 +1651,9 @@ extern "C" __declspec(dllexport) int SUI_Create(const wchar_t* title, int w, int
 
     ML_SetGearEnabled(0);   // 原生窗口模式不再使用 HUD 圆形齿轮
     ApplyBackdrop(g_win);
-    ShowWindow(g_win, SW_SHOW);
+    // 先配置材质并把客户区扩展进 DWM 材质，同时保持窗口隐藏：
+    // CreateWindow 的白色初始表面不能出现在起流的第一帧。
+    ApplyBackdropMaterial(g_win, g_backdropKind);
 
     // 实验性：强制 DWM 合成（见 EnsureComposedLock 的注释），默认靠标记文件开启
     EnsureComposedLock();
@@ -1675,6 +1684,13 @@ extern "C" __declspec(dllexport) int SUI_Create(const wchar_t* title, int w, int
 
     ResizeVideo();
     PositionMenuButton();
+    // 视频子窗口、交换链和 DWM 材质均已就绪，此时再让窗口第一次可见。
+    // 首次显示前交换链还没有提交过画面，先提交一张黑帧，避免 DWM 取到未初始化的白色表面。
+    ML_ClearToBlack();
+    ShowWindow(g_win, SW_SHOW);
+    // 隐藏状态下 Present 可能被系统标记为 occluded；显示后再同步提交一次黑帧。
+    ML_ClearToBlack();
+    Diag("SUI_Create: surface ready, ShowWindow");
     return 0;
 }
 
@@ -1821,4 +1837,3 @@ extern "C" __declspec(dllexport) void SUI_SetMoveCallback(void* callback)
 {
     g_moveCallback = (MoveCallback)callback;
 }
-

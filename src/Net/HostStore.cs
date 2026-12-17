@@ -178,42 +178,24 @@ public static class HostStore
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // 文件坏了就当没有，下面写一份新的
+            // 并发保存期间可能暂时读不到。读取指纹失败时不能反过来清空所有已保存的主机。
+            AppDataStore.Append("app.log", $"{DateTime.Now:HH:mm:ss.fff} hosts: 读取失败，保留原文件 {ex.Message}{Environment.NewLine}");
         }
 
-        var defaults = Defaults();
-        TrySave(defaults);
-        return defaults;
+        return Defaults();
     }
 
-    public static void Save(IReadOnlyList<HostEntry> hosts) => TrySave(hosts);
-
-    private static void TrySave(IReadOnlyList<HostEntry> hosts)
+    public static bool Save(IReadOnlyList<HostEntry> hosts)
     {
         var json = JsonSerializer.Serialize(hosts, JsonOptions);
         if (!AppDataStore.TryWrite("hosts.json", json))
         {
-            try
-            {
-                // 兜底不能写程序目录（安装版在 Program Files，普通权限写不进去）
-                File.AppendAllText(
-                    Path.Combine(Path.GetTempPath(), "MoonlightForPC-hoststore-error.log"),
-                    $"{DateTime.Now:HH:mm:ss.fff} 所有候选目录都写不进去（count={hosts.Count}）{Environment.NewLine}");
-            }
-            catch { }
+            AppDataStore.Append("app.log", $"{DateTime.Now:HH:mm:ss.fff} 所有候选目录都写不进去（count={hosts.Count}）{Environment.NewLine}");
+            return false;
         }
-    }
-
-    /// <summary>记录某台主机的服务器证书指纹（hex 小写）。地址可以是主地址，也可以是备选地址。</summary>
-    public static void SetServerCertFingerprint(List<HostEntry> hosts, string address, int port, string fingerprint)
-    {
-        var entry = FindByAddress(hosts, address, port);
-        if (entry is not null)
-        {
-            entry.ServerCertSha256 = fingerprint ?? string.Empty;
-        }
+        return true;
     }
 
     /// <summary>
@@ -237,51 +219,11 @@ public static class HostStore
     /// <summary>按 地址（主地址或别名）+ 端口 查已记录的证书指纹；没有则返回空串。</summary>
     public static string GetServerCertFingerprint(IEnumerable<HostEntry> hosts, string address, int port)
     {
-        var overridden = GetPinOverride(address, port);
-        if (overridden.Length > 0)
-        {
-            return overridden;
-        }
-
         return FindByAddress(hosts, address, port)?.ServerCertSha256 ?? string.Empty;
     }
 
-    // ---- 换 IP 用的临时指纹覆盖 ----
-    // 同一台电脑换了 IP 后，新地址在 hosts.json 里没有指纹；而 NativeTls 是"未 pin 一律拒绝"，
-    // 探配对状态会被直接挡掉 → 误判成没配对、要求重新配对。
-    // 配对对话框在探测前会用 hostname 找到旧条目，把旧指纹临时挂在这里，
-    // 让 NativeTls（读的是磁盘 hosts.json）也能校验通过。配对结束后清除。
-    private static readonly Dictionary<string, string> PinOverrides = new(StringComparer.OrdinalIgnoreCase);
-
-    private static string PinKey(string address, int port) => $"{address.Trim()}:{port}";
-
-    public static void SetPinOverride(string address, int port, string fingerprint)
-    {
-        if (string.IsNullOrWhiteSpace(address) || string.IsNullOrWhiteSpace(fingerprint))
-        {
-            return;
-        }
-
-        PinOverrides[PinKey(address, port)] = fingerprint.Trim();
-    }
-
-    public static void ClearPinOverride(string address, int port)
-    {
-        if (string.IsNullOrWhiteSpace(address))
-        {
-            return;
-        }
-
-        PinOverrides.Remove(PinKey(address, port));
-    }
-
-    public static string GetPinOverride(string address, int port)
-        => !string.IsNullOrWhiteSpace(address) && PinOverrides.TryGetValue(PinKey(address, port), out var fp)
-            ? fp
-            : string.Empty;
-
-    /// <summary>加一台电脑（按地址去重）；返回 true 表示是新加的。</summary>
-    public static bool AddOrUpdate(List<HostEntry> hosts, string address, string? name, int port = 47989)
+    /// <summary>只有经 TLS 或 PIN 验证的指纹可以作为合并别名的依据；主机自报的名称仅供显示。</summary>
+    public static bool AddOrUpdate(List<HostEntry> hosts, string address, string? name, int port = 47989, string? verifiedPin = null)
     {
         address = address.Trim();
         if (address.Length == 0)
@@ -300,21 +242,32 @@ public static class HostStore
         // 这个地址可能已经是某台电脑的备选地址（之前就加过）：直接当同一台处理
         existing ??= FindByAddress(hosts, address, port);
 
-        // 同一台电脑换了 IP / 又加了域名：hostname 相同且端口相同 → **保留原地址**，
-        // 新地址追加到 AltAddresses（不替换；连接时任一地址可用都能连）。
-        // 端口不同说明是另一台机器（同 IP 不同端口是 FRP 映射的常见形态），不能互相当成"换 IP"。
-        if (existing is null && !string.IsNullOrWhiteSpace(name))
+        var pin = verifiedPin?.Trim().ToLowerInvariant() ?? string.Empty;
+        if (pin.Length != 0)
         {
-            var trimmedName = name.Trim();
-            existing = hosts.FirstOrDefault(h =>
-                h.Port == port &&
-                !string.IsNullOrWhiteSpace(h.Name) &&
-                string.Equals(h.Name, trimmedName, StringComparison.OrdinalIgnoreCase));
-
-            if (existing is not null)
+            if (pin.Length != 64 || !pin.All(Uri.IsHexDigit))
             {
-                AddAlternateAddress(existing, address);
-                return false;
+                throw new ArgumentException("主机证书指纹无效。", nameof(verifiedPin));
+            }
+
+            if (existing is null)
+            {
+                var sameHost = hosts.FirstOrDefault(h => h.Port == port &&
+                    string.Equals(h.ServerCertSha256, pin, StringComparison.OrdinalIgnoreCase));
+                if (sameHost is not null)
+                {
+                    AddAlternateAddress(sameHost, address);
+                    return false;
+                }
+            }
+            else if (string.IsNullOrWhiteSpace(existing.ServerCertSha256) ||
+                     string.Equals(existing.ServerCertSha256, pin, StringComparison.OrdinalIgnoreCase))
+            {
+                existing.ServerCertSha256 = pin;
+            }
+            else
+            {
+                throw new InvalidOperationException("主机证书与已保存的指纹不一致，未更新电脑记录。");
             }
         }
 
@@ -325,6 +278,7 @@ public static class HostStore
                 Address = address,
                 Name = string.IsNullOrWhiteSpace(name) ? address : name.Trim(),
                 Port = port,
+                ServerCertSha256 = pin,
             });
             return true;
         }

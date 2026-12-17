@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
-using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Text.Json;
@@ -122,12 +121,49 @@ public sealed class AppEntry : INotifyPropertyChanged
 }
 
 /// <summary>
+/// /applist 探测结果的分类。调用方据此决定下一步：
+/// 只有主机明确回 401 才允许走重新配对；网络/TLS 异常、pin 缺失、指纹不匹配都不能被当成"未配对"去自动配对。
+/// </summary>
+public enum AppListStatus
+{
+    /// <summary>拿到了应用列表（主机接受这个客户端证书，指纹校验也通过）。</summary>
+    Ok,
+
+    /// <summary>主机明确回 401（HTTP 401，或 HTTP 200 + XML status_code="401"）：主机不认这个客户端证书。</summary>
+    Unpaired401,
+
+    /// <summary>没有这台主机的证书指纹可校验（新主机，或升级前没有 pin 的老记录）。</summary>
+    PinMissing,
+
+    /// <summary>主机出示的证书与记录的指纹不一致（可能连到了另一台机器或主机重装了）。</summary>
+    PinMismatch,
+
+    /// <summary>连不上 / 超时 / 非指纹原因的 TLS 失败等网络层异常。</summary>
+    NetworkError,
+
+    /// <summary>主机返回了 401 之外的 HTTP/XML 错误。</summary>
+    HostError,
+
+    /// <summary>响应为空、不是可解析的 XML，或缺少 status_code。</summary>
+    InvalidResponse,
+
+    /// <summary>本机客户端证书/私钥不可用（不是网络问题，也不是主机未配对）。</summary>
+    ClientIdentityError,
+}
+
+/// <summary>
 /// 主机的 HTTP 接口（HTTPS 47984，带客户端证书）：目前只读应用列表。
 /// 纯同步实现，调用方用 Task.Run 包一下，别卡 UI 线程。
 /// </summary>
 internal static class HostApi
 {
-    public sealed record AppListResult(bool Success, string Message, IReadOnlyList<AppEntry> Apps, int CurrentGame = 0);
+    public sealed record AppListResult(
+        bool Success,
+        string Message,
+        IReadOnlyList<AppEntry> Apps,
+        int CurrentGame = 0,
+        AppListStatus Status = AppListStatus.Ok,
+        string Detail = "");
 
     /// <summary>
     /// 明文 HTTP 的 /serverinfo 里取主机名（不需要客户端证书），
@@ -289,16 +325,12 @@ internal static class HostApi
     {
         try
         {
-            var baseDir = AppContext.BaseDirectory;
-            var certPath = CredStore.CrtPath;
-            var keyPath = CredStore.KeyPath;
-            var uidPath = CredStore.UidPath;
-
-            var uniqueId = File.Exists(uidPath) ? File.ReadAllText(uidPath).Trim() : "5325b8a3fdd68731";
+            // 共享身份的唯一来源：不再有硬编码 uid 回退（换设备/换构建会变成另一台"未配对"客户端）。
+            var uniqueId = CredStore.GetOrCreateUid();
             var query = $"uniqueid={Uri.EscapeDataString(uniqueId)}&uuid={Uri.EscapeDataString(uniqueId)}";
 
             return NativeTls.TryGet(host, httpsPort, "/cancel?" + query + "&clientname=" + Uri.EscapeDataString(Environment.MachineName),
-                certPath, keyPath, out _, out _);
+                CredStore.CrtPath, CredStore.KeyPath, out _, out _);
         }
         catch
         {
@@ -309,20 +341,19 @@ internal static class HostApi
     /// 主机当前运行的应用 ID（HTTPS /serverinfo 的 currentgame）；空闲返回 0。
     /// 应用卡片用它显示"运行中"。
     /// </summary>
-    public static int GetCurrentGame(string host, int httpsPort = 47984)
+    public static int GetCurrentGame(string host, int httpsPort = 47984, string? expectedPin = null)
     {
         try
         {
-            var baseDir = AppContext.BaseDirectory;
-            var certPath = CredStore.CrtPath;
-            var keyPath = CredStore.KeyPath;
-            var uidPath = CredStore.UidPath;
+            // 空串/空白绝不传给原生层（空 pin 一律失败关闭）；没有已验证的非空指纹就传 null 走持久指纹。
+            expectedPin = string.IsNullOrWhiteSpace(expectedPin) ? null : expectedPin.Trim().ToLowerInvariant();
 
-            var uniqueId = File.Exists(uidPath) ? File.ReadAllText(uidPath).Trim() : "5325b8a3fdd68731";
+            // 共享身份的唯一来源：不再有硬编码 uid 回退（换设备/换构建会变成另一台"未配对"客户端）。
+            var uniqueId = CredStore.GetOrCreateUid();
             var query = $"uniqueid={Uri.EscapeDataString(uniqueId)}&uuid={Uri.EscapeDataString(uniqueId)}";
 
-            if (!NativeTls.TryGet(host, httpsPort, "/serverinfo?" + query, certPath, keyPath,
-                    out var body, out _))
+            if (!NativeTls.TryGet(host, httpsPort, "/serverinfo?" + query, CredStore.CrtPath, CredStore.KeyPath,
+                    out var body, out _, expectedPin: expectedPin))
             {
                 return 0;
             }
@@ -336,39 +367,103 @@ internal static class HostApi
             return 0;
         }
     }
-    public static AppListResult GetAppList(string host, int httpsPort = 47984)
+    /// <summary>
+    /// 读取应用列表并给结果分类（见 <see cref="AppListStatus"/>）。
+    /// <paramref name="expectedPin"/> 非空时只用于这一次探测的临时旧指纹（换 IP 的旧主机），
+    /// 由 NativeTls.TryGet 逐请求校验，不写 hosts.json、不写全局覆盖；
+    /// null 表示按 hosts.json 里该主机（host + HTTP 端口）的持久指纹严格校验。
+    /// </summary>
+    public static AppListResult GetAppList(string host, int httpsPort = 47984, string? expectedPin = null)
     {
-        var baseDir = AppContext.BaseDirectory;
-        var certPath = CredStore.CrtPath;
-        var keyPath = CredStore.KeyPath;
-        var uidPath = CredStore.UidPath;
+        // 空串/空白绝不当作"临时指纹"传给原生层（空 pin 一律失败关闭，没有"未 pin 放行"）；
+        // 只有调用方拿到了已验证的非空指纹才用 expectedPin，否则传 null 让 NativeTls 按
+        // host + HTTP 端口查 hosts.json 的持久指纹（查不到就是缺 pin，失败关闭）。
+        expectedPin = string.IsNullOrWhiteSpace(expectedPin) ? null : expectedPin.Trim().ToLowerInvariant();
 
-        var uniqueId = File.Exists(uidPath) ? File.ReadAllText(uidPath).Trim() : "5325b8a3fdd68731";
+        // 共享身份的唯一来源：不再有硬编码 uid 回退（换设备/换构建会变成另一台"未配对"客户端）。
+        // 身份目录/uid 读取失败属于本机客户端身份问题，不能当成主机未配对或网络错误去触发配对。
+        string uniqueId;
+        string certPath;
+        string keyPath;
+        try
+        {
+            uniqueId = CredStore.GetOrCreateUid();
+            certPath = CredStore.CrtPath;
+            keyPath = CredStore.KeyPath;
+        }
+        catch (Exception ex)
+        {
+            return new AppListResult(
+                false,
+                "读取本机客户端配对身份失败：" + ex.Message,
+                Array.Empty<AppEntry>(),
+                0,
+                AppListStatus.ClientIdentityError,
+                ex.GetType().Name + ": " + ex.Message);
+        }
+
         var query = $"uniqueid={Uri.EscapeDataString(uniqueId)}&uuid={Uri.EscapeDataString(uniqueId)}";
 
         if (!NativeTls.TryGet(host, httpsPort, "/applist?" + query, certPath, keyPath,
-                out var body, out var error))
+                out var body, out var error, expectedPin: expectedPin))
         {
-            return new AppListResult(false, $"连不上 {host}：{error}", Array.Empty<AppEntry>());
+            return ClassifyRequestFailure(host, error);
+        }
+
+        XDocument doc;
+        try
+        {
+            // HTTP 2xx 但正文不是 XML（例如代理/门户页）：既不是未配对也不是应用列表。
+            doc = XDocument.Parse(body);
+        }
+        catch (Exception ex)
+        {
+            return new AppListResult(
+                false,
+                "解析应用列表失败：" + ex.Message,
+                Array.Empty<AppEntry>(),
+                0,
+                AppListStatus.InvalidResponse,
+                Truncate(body, 300));
         }
 
         try
         {
-            var root = XDocument.Parse(body).Root;
-            var status = root?.Attribute("status_code")?.Value ?? "?";
-
-            if (status == "401")
+            var root = doc.Root;
+            var status = root?.Attribute("status_code")?.Value;
+            if (string.IsNullOrWhiteSpace(status))
             {
                 return new AppListResult(
                     false,
+                    "主机的响应里没有 status_code，无法确认配对状态。",
+                    Array.Empty<AppEntry>(),
+                    0,
+                    AppListStatus.InvalidResponse,
+                    Truncate(body, 300));
+            }
+
+            if (status == "401")
+            {
+                // XML 里明确回 401（Sunshine 未配对/证书不被接受时的正常形态）→ 真未配对。
+                return new AppListResult(
+                    false,
                     "这台主机还没配对这个客户端：先在「配对」里走一次，再回来刷新。",
-                    Array.Empty<AppEntry>());
+                    Array.Empty<AppEntry>(),
+                    0,
+                    AppListStatus.Unpaired401,
+                    root?.Attribute("status_message")?.Value ?? string.Empty);
             }
 
             if (status != "200")
             {
                 var message = root?.Attribute("status_message")?.Value ?? string.Empty;
-                return new AppListResult(false, $"主机返回 {status} {message}".Trim(), Array.Empty<AppEntry>());
+                return new AppListResult(
+                    false,
+                    $"主机返回 {status} {message}".Trim(),
+                    Array.Empty<AppEntry>(),
+                    0,
+                    AppListStatus.HostError,
+                    Truncate(body, 300));
             }
 
             var apps = root!
@@ -384,7 +479,8 @@ internal static class HostApi
 
             // 主机当前在跑哪个应用：/serverinfo 里的 currentgame（空闲时是 0）。
             // 用它给对应卡片打"运行中"标记（压暗 + 三角角标）。
-            var currentGame = GetCurrentGame(host, httpsPort);
+            // 探测阶段临时借用的旧指纹只属于这次探测：查 currentgame 时一并带上，不去碰 hosts.json。
+            var currentGame = GetCurrentGame(host, httpsPort, expectedPin);
 
             foreach (var app in apps)
             {
@@ -398,12 +494,114 @@ internal static class HostApi
                     ? $"{apps.Count} 个应用 · 运行中：{runningTitle ?? currentGame.ToString()}"
                     : $"{apps.Count} 个应用";
 
-            return new AppListResult(true, summary, apps, currentGame);
+            return new AppListResult(true, summary, apps, currentGame, AppListStatus.Ok);
         }
         catch (Exception ex)
         {
-            return new AppListResult(false, "解析应用列表失败：" + ex.Message, Array.Empty<AppEntry>());
+            return new AppListResult(
+                false,
+                "解析应用列表失败：" + ex.Message,
+                Array.Empty<AppEntry>(),
+                0,
+                AppListStatus.InvalidResponse,
+                Truncate(body, 300));
         }
+    }
+
+    /// <summary>
+    /// 把 NativeTls.TryGet 的失败原因归类成可区分的状态。
+    /// 关键约定：
+    ///   - 只有 HTTP 401（"http status 401"）或下面 XML status_code=401 才算"未配对"；
+    ///   - 缺 pin（"no pinned certificate for host (pair it first)"）与指纹不匹配（"certificate pin mismatch"）
+    ///     属于指纹异常，绝不能被当成未配对；
+    ///   - 其余（connect failed / TLS handshake / 读响应失败 / 其它 HTTP 状态 / 本机证书）各自归类、绝不触发配对。
+    /// </summary>
+    private static AppListResult ClassifyRequestFailure(string host, string error)
+    {
+        var raw = (error ?? string.Empty).Trim();
+        var lower = raw.ToLowerInvariant();
+        var apps = Array.Empty<AppEntry>();
+
+        // 必须整串相等：只有原生层明确返回 "http status 401" 才算 HTTP 401，
+        // 不能在 "http status 4010" 或其它含 401 的错误文本里误判。
+        if (string.Equals(raw, "http status 401", StringComparison.OrdinalIgnoreCase))
+        {
+            // pairtls 检查了 HTTP 状态行：401 是主机明确拒绝这个客户端证书（主机在线且指纹校验已通过）。
+            return new AppListResult(
+                false,
+                "这台主机还没配对这个客户端：先在「配对」里走一次，再回来刷新。",
+                apps,
+                0,
+                AppListStatus.Unpaired401,
+                raw);
+        }
+
+        if (lower.Contains("certificate pin mismatch", StringComparison.Ordinal))
+        {
+            return new AppListResult(
+                false,
+                $"{host} 出示的主机证书与记录的指纹不一致（可能连到了另一台机器，或主机重装了），出于安全不会自动配对。",
+                apps,
+                0,
+                AppListStatus.PinMismatch,
+                raw);
+        }
+
+        if (lower.Contains("no pinned certificate", StringComparison.Ordinal))
+        {
+            return new AppListResult(
+                false,
+                $"{host} 还没有记录主机证书指纹，无法确认它的身份，不会自动信任新指纹。",
+                apps,
+                0,
+                AppListStatus.PinMissing,
+                raw);
+        }
+
+        // 其它 HTTP 非 2xx（原生错误整串以 "http status <code>" 开头）：如实报主机错误，不算未配对。
+        const string httpPrefix = "http status ";
+        if (lower.StartsWith(httpPrefix, StringComparison.Ordinal))
+        {
+            var tail = raw[httpPrefix.Length..].Trim();
+            var digits = new string(tail.TakeWhile(char.IsDigit).ToArray());
+            if (digits.Length == 3 && digits.Length == tail.Length)
+            {
+                return new AppListResult(
+                    false,
+                    $"主机返回 HTTP {digits}：{raw}",
+                    apps,
+                    0,
+                    AppListStatus.HostError,
+                    raw);
+            }
+        }
+
+        // 本机客户端证书/私钥的问题（缺失、损坏、不匹配）：不是网络问题，也不是未配对。
+        if (lower.Contains("load client certificate", StringComparison.Ordinal) ||
+            lower.Contains("load client key", StringComparison.Ordinal) ||
+            lower.Contains("load client cert", StringComparison.Ordinal))
+        {
+            return new AppListResult(
+                false,
+                $"本机的客户端证书/私钥不可用：{raw}",
+                apps,
+                0,
+                AppListStatus.ClientIdentityError,
+                raw);
+        }
+
+        // 其余一律算网络/传输/TLS 异常（connect failed、TLS handshake、read response、DLL 缺失等）。
+        return new AppListResult(false, $"连不上 {host}：{raw}", apps, 0, AppListStatus.NetworkError, raw);
+    }
+
+    private static string Truncate(string? text, int max)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return string.Empty;
+        }
+
+        return text.Length <= max ? text : text[..max];
     }
 
     // ---------------- 主机显示缩放（Sunshine 扩展：/display-scale*，47984 + 客户端证书） ----------------

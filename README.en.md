@@ -5,7 +5,7 @@
 **A Moonlight / Sunshine streaming client for Windows**
 WinUI 3 shell + native Win32 render window
 
-![version](https://img.shields.io/badge/version-1.1.66-blue)
+![version](https://img.shields.io/badge/version-1.1.79.57-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
@@ -21,6 +21,7 @@ WinUI 3 shell + native Win32 render window
 ## Contents
 
 - [Overview](#overview)
+- [What's New](#whats-new)
 - [Features](#features)
 - [Download & Install](#download--install)
 - [Quick Start](#quick-start)
@@ -51,6 +52,17 @@ Moonlight For PC is a Windows Moonlight client for low-latency streaming from
 - **Session layer**: built on [`moonlight-common-c`](https://github.com/moonlight-stream/moonlight-common-c), with extensions for dynamic resolution, clipboard sync and more;
 - **Distribution**: self-contained executable with the Windows App SDK runtime bundled — no extra dependencies after installation.
 
+## What's New
+
+Current version: **1.1.79.57**. Compared with the previous stable release **1.1.78.1** (including fixes after the last push, **1.1.79.10**):
+
+- **LAN discovery**: the Computers page sends mDNS queries (`_nvstream._tcp` / `_moonlight._tcp`), excludes local addresses, and lists devices awaiting pairing. Selecting a device fills its address and port and continues through explicit PIN pairing.
+- **Shared pairing identity protection**: removing a PC or cancelling pairing no longer deletes the shared certificate, private key, or device ID. Credentials live in one authoritative directory; legacy credentials are validated and migrated as a complete set, and certificate/key/ID generations are never mixed.
+- **Certificate validation and error classification**: TLS host pinning is isolated per request and thread and resolves the exact target port. Network/TLS failures, missing pins, pin mismatches, and real host `401` responses are distinguished instead of treating network faults as "not paired". Fixed concurrent hosts sharing the wrong pin, wrong port selection for autostart/aliases, hard-coded device IDs, and plaintext PINs in logs.
+- **Streaming and reconnect stability**: a dedicated native render thread removes the UI pump limit for high frame rates, with the frame-rate cap raised to 500 fps. Keyframe gating, decoder flushing, swap-chain and PyroWave shared-texture lifetimes were hardened to reduce post-reconnect green frames, green strips, blurry fullscreen output, zero FPS readings, and shutdown hangs. Disconnect, recovery, and overlay state are separated; recovery requires sustained healthy frames, and streaming ends after the fifth failed retry.
+- **Runtime resolution and bitrate changes**: resolution changes use the control stream only and are saved after a valid frame at the requested size is observed; failures keep the current stream instead of reconnecting. Stall detection is paused during the switch to avoid false reconnects and shutdown deadlocks. Bitrate changes are serialized/coalesced, and success/failure is shown according to the host response rather than saving unconfirmed requests as successful.
+- **Window and interaction fixes**: the native stream window first appears only after its material and black frame are ready, avoiding a white startup flash. Fixed device-card hover clipping in the scrolling area and kept pending/failed control-panel states consistent.
+
 ## Features
 
 ### Streaming
@@ -58,16 +70,24 @@ Moonlight For PC is a Windows Moonlight client for low-latency streaming from
 | Capability | Details |
 |---|---|
 | Video decoding | H.264 / HEVC / AV1 with D3D11VA hardware decoding and software fallback |
-| PyroWave (experimental) | Intra-only experimental path, **requires Foundation Sunshine**. Decoder output is presented directly; GPU zero-copy (three shared textures for Y/Cb/Cr, Vulkan → D3D11) is off by default — set `ML_PYROWAVE_GPU=1` to enable, otherwise CPU readback is used |
+| HDR | HDR10 (PQ) and HLG: 10-bit swap chain and BT.2020/PQ output; SDR content is converted to PQ (203-nit reference white), HLG is decoded and converted to PQ, and HDR10 is passed through. The performance overlay shows the active HDR format; fullscreen/window/maximize transitions avoid white flashes |
+| PyroWave (experimental) | Intra-only experimental path, **requires Foundation Sunshine**. Decoder output is presented directly; GPU zero-copy (three shared textures for Y/Cb/Cr, Vulkan → D3D11) is **enabled by default** — set `ML_PYROWAVE_GPU=0` to force CPU readback. Automatic SDR fallback and an on-screen notice apply when the host's colour contract does not satisfy HDR output |
 | Audio | Opus decoding → WASAPI shared-mode output |
 | Resolution | Runtime dynamic switching (`0x5506`); bitrate can be changed without reconnecting |
 | Display | Aspect-ratio preservation, letterbox filled with the window material, windowed / fullscreen switching |
 | Input | Keyboard and mouse (absolute / relative modes, automatic pointer lock, wheel, sensitivity, button swap) |
 | Cursor | Local cursor mode (host-pushed shape) or in-video composition |
-| Clipboard | Two-way text and image sync (`0x5508`) |
+| Clipboard | Two-way text, image, and **file** sync (`0x5508`): files use delayed virtual-clipboard transfer, starting only on paste, preserve folder structure, and default to a 1 GB batch limit (configurable) |
+| File transfer | Bidirectional host ⇄ client transfer: paste host-copied files on the client, or paste client-copied files on the host; requires Foundation Sunshine and the Panel agent |
 | Touch | Multi-touch: `WM_TOUCH` + `WM_POINTER*` dual reporting (coordinates normalized to the video area) |
+| Non-standard ports | RTSP/video/control/audio ports follow the host response; HTTPS is derived as HTTP − 5; multiple hosts sharing an IP with different ports are supported |
+| Multiple addresses | Each PC can keep several addresses (old IPs and added hostnames are preserved); probes and connections try them in parallel, and streaming does not require re-pairing |
+| Host certificate pinning | SHA-256 pinning keyed by address and HTTP port, checked strictly per HTTPS request; missing or mismatched pins fail closed. PIN pairing only completes against the certificate validated by the challenge |
+| Pairing identity protection | Certificate, private key, and device ID form one shared identity. Legacy credentials are verified and migrated as a set with atomic writes and protection for existing credentials. Removing a PC, cancelling pairing, or a network failure never rotates the shared identity; HTTP and streaming use the same stable device ID |
+| Fallback notices | Hardware→software decode fallback, PyroWave GPU fallback, and HDR downgrade appear as transient capsules near the bottom centre without dimming the picture |
 | Performance overlay | FPS / bitrate / network latency / packet loss / decode time, with adjustable position and opacity |
-| Reconnect | Automatic reconnection (5 attempts) after host exit or network loss, with an overlay progress indicator |
+| Frame rate | The configured target is sent directly to the host; up to 500 fps with 144/165/180/240/360 presets; a dedicated native render thread is no longer bounded by the UI thread's 60 Hz tick |
+| Reconnect | Stall-based disconnect detection at 1.5 s, overlay progress, recovery after sustained decoded frames, and at most 5 retries. Keyframe gating, decoder flushing, and swap-chain/PyroWave resource rebuilds reduce green frames, green strips, and shutdown hangs; host `minimum_fps_target` should be configured to sustain the target rate |
 
 ### UI
 
@@ -100,10 +120,10 @@ Silent install and uninstall:
 
 ```powershell
 # Silent install to the default path
-MoonlightForPC-Setup-1.1.66.exe /silent
+MoonlightForPC-Setup-1.1.79.57.exe /silent
 
 # Silent install to a custom path
-MoonlightForPC-Setup-1.1.66.exe /silent /dir="D:\Apps\Moonlight For PC"
+MoonlightForPC-Setup-1.1.79.57.exe /silent /dir="D:\Apps\Moonlight For PC"
 
 # Uninstall
 & "C:\Program Files\Moonlight For PC\Uninstall.exe" /uninstall
@@ -114,7 +134,7 @@ MoonlightForPC-Setup-1.1.66.exe /silent /dir="D:\Apps\Moonlight For PC"
 > [Foundation Sunshine](https://github.com/AlkaidLab/foundation-sunshine) is recommended on the host side (see the comparison table above).
 
 1. Install and start Sunshine on the **host** and add the apps you want to stream;
-2. Open Moonlight For PC → click "Pair PC" → enter the host IP;
+2. Open Moonlight For PC → select a device under "LAN devices" on the Computers page, or click "Pair PC" to enter its address manually;
 3. The Sunshine web UI shows a 4-digit PIN — enter it in the client to finish pairing;
 4. Confirm the host is online on the hosts page → open the host page → pick an app to start streaming;
 5. While streaming, move the mouse to the top-right corner to reveal the gear menu, or watch the performance overlay.
@@ -240,10 +260,12 @@ HTTP endpoints:
 
 - **Windows x64 only**;
 - **No gamepad input** (XInput / DInput not implemented yet);
-- **No mDNS discovery** — hosts must be added manually;
-- **HDR and microphone** are not supported yet;
-- **PyroWave GPU zero-copy is off by default**: set `ML_PYROWAVE_GPU=1` to enable it; CPU readback is the default for reliability;
+- **LAN discovery is IPv4-only** (excluding `169.254/16` link-local networks): if mDNS is filtered by the router or UDP 5353 is blocked by a firewall, add the host manually;
+- **Microphone input is not supported yet** (speaker output is supported);
+- **PyroWave GPU zero-copy is enabled by default**: set `ML_PYROWAVE_GPU=0` to force CPU readback;
 - **The installer is not code-signed**: SmartScreen will warn about an unknown publisher — choose "Run anyway" (SignPath / Azure Trusted Signing applications are in progress);
+- **Logs** live under `%LOCALAPPDATA%\MoonlightForPC`; the program directory is not used for logs;
+- **Host file transfer** requires Foundation Sunshine with `file_transfer`, `clipboard_sync`, and the Panel agent; the default batch limit is 1 GB (0 = unlimited);
 - **Settings may live in three candidate locations**: `%LOCALAPPDATA%\MoonlightForPC` → `%TEMP%\MoonlightForPC` → the program directory, using the first one that is writable.
 
 ## Roadmap
@@ -252,7 +274,10 @@ HTTP endpoints:
 |---|---|
 | Code signing (SignPath / Azure Trusted Signing) | In preparation |
 | Gamepad support (XInput / DInput) | Planned |
-| HDR support | Planned |
+| HDR support (HDR10 / HLG) | Completed (1.1.72.1); white-flash fix in 1.1.73 |
+| Multiple host addresses | Completed (1.1.74) |
+| Host certificate pinning | Completed (1.1.72.1); strict per-request isolation and identity protections in 1.1.79.57 |
+| mDNS LAN discovery | Completed: actively queries `_nvstream._tcp` / `_moonlight._tcp`, excludes local machine addresses, and lists other devices on the Computers page |
 | Microphone support | Planned |
 
 ## License

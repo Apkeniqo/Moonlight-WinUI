@@ -12,22 +12,11 @@ static bool isBefore32(uint32_t value, uint32_t reference) {
 }
 
 static void clearFrameStorage(LI_PYROWAVE_REASSEMBLY_STATE* state) {
-    uint32_t index;
-
     if (state == NULL) {
         return;
     }
 
-    if (state->blocks != NULL) {
-        for (index = 0; index < state->blockCount; ++index) {
-            free(state->blocks[index]);
-        }
-    }
-    if (state->fecParityBlocks != NULL) {
-        for (index = 0; index < state->fecGroupCount; ++index) {
-            free(state->fecParityBlocks[index]);
-        }
-    }
+    /* Only the pointer tables and receipt flags are frame-local. */
     free(state->blocks);
     free(state->blockLengths);
     free(state->received);
@@ -79,6 +68,18 @@ static LI_PYROWAVE_REASSEMBLY_RESULT beginFrame(
         ? (uint16_t)((dataBlockCount + LI_PYROWAVE_FEC_DATA_PER_GROUP - 1u) /
                      LI_PYROWAVE_FEC_DATA_PER_GROUP)
         : 0;
+
+    /* The validated header bounds data slots by maxFrameSize + one padded
+       block, plus at most one parity slot per group. Grow only between frames. */
+    const size_t required = (size_t)header->blockCount * header->fecBlockPayloadSize;
+    if (required > state->blockCapacity) {
+        uint8_t* storage = realloc(state->blockStorage, required);
+        if (storage == NULL) {
+            return LI_PYROWAVE_REASSEMBLY_OUT_OF_MEMORY;
+        }
+        state->blockStorage = storage;
+        state->blockCapacity = required;
+    }
 
     state->blocks = calloc(dataBlockCount, sizeof(*state->blocks));
     state->blockLengths = calloc(dataBlockCount, sizeof(*state->blockLengths));
@@ -142,6 +143,7 @@ void LiPyrowaveReassemblyDestroy(LI_PYROWAVE_REASSEMBLY_STATE* state) {
     }
 
     clearStorage(state);
+    free(state->blockStorage);
     memset(state, 0, sizeof(*state));
 }
 
@@ -184,10 +186,7 @@ static void tryRecoverGroup(
         return;
     }
 
-    recovered = malloc(recoveredLength);
-    if (recovered == NULL) {
-        return;
-    }
+    recovered = state->blockStorage + (size_t)missing * state->fecBlockPayloadSize;
     memcpy(recovered, state->fecParityBlocks[groupIndex], recoveredLength);
     for (index = 0; index < groupCount; ++index) {
         const uint16_t dataIndex = (uint16_t)(groupStart + index);
@@ -282,11 +281,7 @@ LI_PYROWAVE_REASSEMBLY_RESULT LiPyrowaveReassemblyPush(
         if (state->fecParityReceived[header->fecGroupIndex] != 0) {
             return LI_PYROWAVE_REASSEMBLY_DUPLICATE;
         }
-        block = malloc(header->payloadLength);
-        if (block == NULL) {
-            LiPyrowaveReassemblyReset(state);
-            return LI_PYROWAVE_REASSEMBLY_OUT_OF_MEMORY;
-        }
+        block = state->blockStorage + (size_t)header->blockIndex * state->fecBlockPayloadSize;
         memcpy(block, payload, header->payloadLength);
         state->fecParityBlocks[header->fecGroupIndex] = block;
         state->fecParityLengths[header->fecGroupIndex] = header->payloadLength;
@@ -305,11 +300,7 @@ LI_PYROWAVE_REASSEMBLY_RESULT LiPyrowaveReassemblyPush(
             return LI_PYROWAVE_REASSEMBLY_OVERSIZE;
         }
 
-        block = malloc(header->payloadLength);
-        if (block == NULL) {
-            LiPyrowaveReassemblyReset(state);
-            return LI_PYROWAVE_REASSEMBLY_OUT_OF_MEMORY;
-        }
+        block = state->blockStorage + (size_t)header->blockIndex * state->fecBlockPayloadSize;
         memcpy(block, payload, header->payloadLength);
         state->blocks[header->blockIndex] = block;
         state->blockLengths[header->blockIndex] = header->payloadLength;
@@ -370,6 +361,16 @@ LI_PYROWAVE_REASSEMBLY_RESULT LiPyrowaveReassemblyPushBytes(
     if (dataLength > LI_PYROWAVE_MAX_PACKET_SIZE - state->wireLength) {
         LiPyrowaveReassemblyReset(state);
         return LI_PYROWAVE_REASSEMBLY_OVERSIZE;
+    }
+    /* The common case is one complete PYRF packet per RTP payload. Parse
+       in place; split or coalesced packets still use the stream parser. */
+    if (state->wireLength == 0 && dataLength >= LI_PYROWAVE_WIRE_HEADER_SIZE &&
+            dataLength == LI_PYROWAVE_WIRE_HEADER_SIZE + (((size_t)data[50] << 8) | data[51])) {
+        lastResult = LiPyrowaveReassemblyPushPacket(state, data, dataLength, nowUs, deadlineUs);
+        if (lastResult < LI_PYROWAVE_REASSEMBLY_ACCEPTED) {
+            LiPyrowaveReassemblyReset(state);
+        }
+        return lastResult;
     }
     if (dataLength != 0) {
         if (state->wireCapacity < state->wireLength + dataLength) {
@@ -481,9 +482,6 @@ LI_PYROWAVE_REASSEMBLY_RESULT LiPyrowaveReassemblyCopyFrame(
         size_t outputCapacity,
         size_t* outputLength,
         uint32_t* frameId) {
-    uint32_t index;
-    size_t output_offset = 0;
-
     if (state == NULL || output == NULL || outputLength == NULL) {
         return LI_PYROWAVE_REASSEMBLY_INVALID_ARGUMENT;
     }
@@ -496,24 +494,24 @@ LI_PYROWAVE_REASSEMBLY_RESULT LiPyrowaveReassemblyCopyFrame(
         return LI_PYROWAVE_REASSEMBLY_OUTPUT_TOO_SMALL;
     }
 
-    for (index = 0; index < state->blockCount; ++index) {
-        const size_t protected_offset = state->metadataLength;
-        const size_t block_begin = (size_t)index * state->fecBlockPayloadSize;
-        const size_t block_end = block_begin + state->blockLengths[index];
-        const size_t copy_begin = protected_offset > block_begin ? protected_offset : block_begin;
-        const size_t copy_end = block_end < protected_offset + frameLength
-            ? block_end : protected_offset + frameLength;
-        const size_t copyLength = copy_end > copy_begin ? copy_end - copy_begin : 0;
-        if (copyLength != 0) {
-            memcpy(output + output_offset, state->blocks[index] + (copy_begin - block_begin), copyLength);
-            output_offset += copyLength;
+    /* All but the last slot must be full (LiPyrowaveValidatePacketHeader).
+       Never include the padding of the final block or the parity slots. */
+    size_t validBytes = 0;
+    for (uint32_t i = 0; i < state->blockCount; ++i) {
+        if (!state->received[i] || state->blockLengths[i] > state->fecBlockPayloadSize ||
+                (i + 1u < state->blockCount && state->blockLengths[i] != state->fecBlockPayloadSize)) {
+            clearFrameStorage(state);
+            return LI_PYROWAVE_REASSEMBLY_INVALID_PACKET;
         }
+        validBytes += state->blockLengths[i];
     }
-    if (output_offset != frameLength) {
+    if (validBytes != state->totalPayloadLength || validBytes > state->blockCapacity ||
+            (uint64_t)state->metadataLength + frameLength > validBytes) {
         clearFrameStorage(state);
         return LI_PYROWAVE_REASSEMBLY_INVALID_PACKET;
     }
-    *outputLength = output_offset;
+    memcpy(output, state->blockStorage + state->metadataLength, frameLength);
+    *outputLength = frameLength;
     if (frameId != NULL) {
         *frameId = state->frameId;
     }

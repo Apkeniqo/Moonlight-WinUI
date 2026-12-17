@@ -66,10 +66,16 @@
                             <TextBlock Text="选择一台已配对的电脑开始串流" FontSize="12" Opacity="0.6" />
                         </StackPanel>
                     </Grid>
-                    <!-- 电脑卡片：左侧偏上，横向排列 -->
-                    <ItemsControl x:Name="DeviceList" Grid.Row="1" HorizontalContentAlignment="Stretch"
-                                  HorizontalAlignment="Stretch" VerticalAlignment="Top"
-                                  Margin="0,20,0,0">
+                    <!-- 卡片宽度为 NaN 时悬浮会按 1.05 倍向 slot 外左右各溢出 7.5 DIP：
+                         内容内侧左留 12、右留 24（含约 16 DIP 滚动条覆盖区），负外边距抵消缓冲并保持原对齐。 -->
+                    <ScrollViewer x:Name="ComputersContentScroll" Grid.Row="1" Margin="-12,16,-24,0"
+                                  HorizontalContentAlignment="Stretch"
+                                  HorizontalScrollBarVisibility="Disabled" HorizontalScrollMode="Disabled"
+                                  VerticalScrollBarVisibility="Auto" VerticalScrollMode="Auto">
+                        <StackPanel Spacing="20" Padding="12,4,24,20">
+                    <!-- 电脑卡片：保持原容器结构，不把 DeviceList 夹进额外的 Grid/StackPanel -->
+                    <ItemsControl x:Name="DeviceList" HorizontalContentAlignment="Stretch"
+                                  HorizontalAlignment="Stretch" VerticalAlignment="Top">
                         <!-- 重排动画：位置变化时由系统补间（拖动窗口换行也走这个） -->
                         <ItemsControl.ItemContainerTransitions>
                             <TransitionCollection>
@@ -88,6 +94,56 @@
                             </ItemsPanelTemplate>
                         </ItemsControl.ItemsPanel>
                     </ItemsControl>
+
+                    <!-- 主动 mDNS 发现：只展示，不自动信任/写入已配对列表，点卡片再走现有配对流程 -->
+                    <StackPanel x:Name="LanDiscoverySection" Spacing="8" VerticalAlignment="Top">
+                        <Grid ColumnSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="局域网设备" FontSize="16" FontWeight="SemiBold"
+                                       VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8"
+                                        VerticalAlignment="Center">
+                                <ProgressRing x:Name="LanDiscoveryRing" Width="16" Height="16"
+                                              IsActive="False" VerticalAlignment="Center" />
+                                <TextBlock x:Name="LanDiscoveryStatus" Text="正在搜索局域网设备…"
+                                           FontSize="12" Opacity="0.65" VerticalAlignment="Center"
+                                           TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                            <Button x:Name="LanDiscoveryRetryButton" Grid.Column="2"
+                                    Click="LanDiscoveryRetryButton_Click" FontSize="12"
+                                    Padding="10,4,10,4" VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" Spacing="5">
+                                    <FontIcon Glyph="&#xE721;" FontSize="12" />
+                                    <TextBlock Text="重新发现" />
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+                        <ItemsControl x:Name="DiscoveredList" HorizontalContentAlignment="Stretch"
+                                      HorizontalAlignment="Stretch">
+                            <ItemsControl.ItemContainerTransitions>
+                                <TransitionCollection>
+                                    <RepositionThemeTransition />
+                                </TransitionCollection>
+                            </ItemsControl.ItemContainerTransitions>
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <local:AdaptiveWrapPanel ItemWidth="300" MaxPanelWidth="0" Spacing="10">
+                                        <local:AdaptiveWrapPanel.ChildrenTransitions>
+                                            <TransitionCollection>
+                                                <RepositionThemeTransition />
+                                            </TransitionCollection>
+                                        </local:AdaptiveWrapPanel.ChildrenTransitions>
+                                    </local:AdaptiveWrapPanel>
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                        </ItemsControl>
+                    </StackPanel>
+                        </StackPanel>
+                    </ScrollViewer>
                 </Grid>
 
                 <!-- ================= 主机详情页（点设备卡片进来） ================= -->

@@ -35,12 +35,20 @@ public sealed partial class MainWindow : Window
     private long _splashShownMs;
     private RectInt32 _openTargetRect;
     private bool _openAnimating;
-    private (string Host, bool Demo, int AppId, string? AppTitle)? _pendingOpen;
+    private (string Host, bool Demo, int AppId, string? AppTitle, int HttpPortHint)? _pendingOpen;
     private string? _currentHost;
     private int _currentHostPort = 47984;
     private string? _lastNavTag;
     private List<HostEntry> _hosts = new();
     private readonly Dictionary<string, TextBlock> _statusLabels = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _discoveryGate = new();
+    private CancellationTokenSource? _discoveryCts;
+    private long _discoveryGeneration;
+    private volatile bool _discoveryStopped;
+    private bool _lanDiscoveryApplied;
+    private int _lanDiscoveryInterfaces;
+    private string _lanDiscoveryError = string.Empty;
+    private List<LanDiscoveredHost> _discoveredLanHosts = new();
     private readonly StreamSettings _settings = StreamSettings.Load();
 
     /// <summary>主窗口实例（串流窗口要在这里弹错误提示）。</summary>
@@ -157,6 +165,7 @@ public sealed partial class MainWindow : Window
                 {
                     BuildDeviceCards();
                     InitSettingsControls();
+                    StartLanDiscovery();
                     InitSettingsSmoothScroll();
                     // NumberBox 只在 Enter/失焦提交，补一个文本变化即落盘的兜底
                     BitrateBox.RegisterPropertyChangedCallback(NumberBox.TextProperty, BitrateBox_TextPropertyChanged);
@@ -205,6 +214,8 @@ public sealed partial class MainWindow : Window
         };
         Closed += (_, _) =>
         {
+            _discoveryStopped = true;
+            CancelLanDiscovery();
             var stream = _streamWindow;
             _streamWindow = null;
 
@@ -413,6 +424,7 @@ public sealed partial class MainWindow : Window
         }
 
         _ = RefreshHostStatusAsync();
+        RefreshDiscoveredHostCards();
     }
 
     /// <summary>在线状态的键：同 IP 不同端口是不同机器，不能用地址单独当键。</summary>
@@ -483,6 +495,302 @@ public sealed partial class MainWindow : Window
         slot.RightTapped += DeviceCard_RightTapped;
         return slot;
     }
+
+    // ---------------- 主动局域网发现（mDNS） ----------------
+
+    /// <summary>进入电脑页时自动查询，手动「重新发现」也走这里；新查询会取消旧查询，旧结果不覆盖界面。</summary>
+    private void StartLanDiscovery()
+    {
+        if (_discoveryStopped || ComputersPage.Visibility != Visibility.Visible)
+        {
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        CancellationTokenSource? previous;
+        long generation;
+        lock (_discoveryGate)
+        {
+            previous = _discoveryCts;
+            _discoveryCts = cts;
+            generation = ++_discoveryGeneration;
+        }
+        if (previous is not null)
+        {
+            // 引用已被替换：由启动新扫描的一方取消并释放旧 CTS，旧任务 finally 不再碰它。
+            previous.Cancel();
+            previous.Dispose();
+        }
+        LanDiscoveryRing.IsActive = true;
+        LanDiscoveryRetryButton.IsEnabled = false;
+        LanDiscoveryStatus.Text = "正在搜索局域网设备…";
+        LogDiag("lan-discovery: start active query (_nvstream/_moonlight)");
+        _ = RunLanDiscoveryAsync(cts, generation, DispatcherQueue);
+    }
+
+    private async Task RunLanDiscoveryAsync(
+        CancellationTokenSource cts,
+        long generation,
+        Microsoft.UI.Dispatching.DispatcherQueue dispatcher)
+    {
+        LanDiscoveryResult? result = null;
+        var canceled = false;
+        try
+        {
+            result = await LanDiscovery.DiscoverAsync(
+                TimeSpan.FromMilliseconds(2500),
+                message => LogDiag("lan-discovery: " + message),
+                cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            canceled = true;
+        }
+        catch (Exception ex)
+        {
+            result = new LanDiscoveryResult(Array.Empty<LanDiscoveredHost>(), 0, 0, 0,
+                $"{ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            // CTS 在这里同步收尾，不依赖 UI 队列还能接收回调；generation 负责拒绝迟到结果。
+            lock (_discoveryGate)
+            {
+                if (ReferenceEquals(_discoveryCts, cts))
+                {
+                    _discoveryCts = null;
+                    cts.Dispose();   // 仍持有引用才由本任务释放；已被替换的旧 CTS 由取消方释放。
+                }
+            }
+        }
+
+        if (canceled || result is null || _discoveryStopped)
+        {
+            return;
+        }
+
+        // 队列对象在 UI 线程捕获后传入；窗口退出导致 TryEnqueue 失败也不影响上方 finally 已完成的释放。
+        dispatcher.TryEnqueue(() => ApplyLanDiscoveryResult(generation, result));
+    }
+
+    private void ApplyLanDiscoveryResult(long generation, LanDiscoveryResult result)
+    {
+        if (_discoveryStopped || generation != _discoveryGeneration)
+        {
+            return;
+        }
+
+        LanDiscoveryRing.IsActive = false;
+        LanDiscoveryRetryButton.IsEnabled = true;
+        _lanDiscoveryApplied = true;
+        _lanDiscoveryInterfaces = result.InterfaceCount;
+        _lanDiscoveryError = result.Error;
+        _discoveredLanHosts = result.Hosts.ToList();
+        var (newCount, movedCount, hiddenKnownCount) = RefreshDiscoveredHostCards();
+
+        LogDiag($"lan-discovery: done interfaces={result.InterfaceCount} packets={result.PacketsReceived} " +
+                $"queriesSent={result.QueriesSent} hosts={result.Hosts.Count} new={newCount} moved={movedCount} " +
+                $"alreadyAtAddress={hiddenKnownCount} error={result.Error}");
+    }
+
+    private void CancelLanDiscovery()
+    {
+        CancellationTokenSource? cts;
+        lock (_discoveryGate)
+        {
+            _discoveryGeneration++;
+            cts = _discoveryCts;
+            _discoveryCts = null;
+        }
+        cts?.Cancel();
+        cts?.Dispose();
+        LanDiscoveryRing.IsActive = false;
+        LanDiscoveryRetryButton.IsEnabled = true;
+    }
+
+    /// <summary>按当前已配对列表重新过滤已经拿到的发现快照（配对成功/删除电脑后不需要重新发网络请求）。</summary>
+    private (int NewCount, int MovedCount, int HiddenKnownCount) RefreshDiscoveredHostCards()
+    {
+        var newCount = 0;
+        var movedCount = 0;
+        var hiddenKnownCount = 0;
+        if (!_lanDiscoveryApplied)
+        {
+            return (0, 0, 0);
+        }
+
+        DiscoveredList.Items.Clear();
+        foreach (var host in _discoveredLanHosts)
+        {
+            var endpoint = host.HttpPort == 47989 ? host.Address : $"{host.Address}:{host.HttpPort}";
+            if (_hosts.Any(h => h.Port == host.HttpPort &&
+                                h.AllAddresses.Any(a => string.Equals(a, host.Address, StringComparison.OrdinalIgnoreCase))))
+            {
+                hiddenKnownCount++;
+                continue;
+            }
+
+            var knownName = IsKnownLanName(host);
+            var status = knownName
+                ? $"已配对 · 新地址 {endpoint} · 点击更新"
+                : $"未配对 · {endpoint} · 点击配对";
+            if (knownName)
+            {
+                movedCount++;
+            }
+            else
+            {
+                newCount++;
+            }
+
+            DiscoveredList.Items.Add(BuildDiscoveredCard(host, status, DiscoveredList.Items.Count));
+            LogDiag($"lan-discovery: host {host.DisplayName} {endpoint} hostname={host.HostName} " +
+                    $"instance={host.InstanceName} knownName={knownName}");
+        }
+
+        if (_lanDiscoveryError.Length > 0 && _discoveredLanHosts.Count == 0)
+        {
+            LanDiscoveryStatus.Text = _lanDiscoveryError;
+        }
+        else if (newCount == 0 && movedCount == 0)
+        {
+            LanDiscoveryStatus.Text = hiddenKnownCount > 0
+                ? $"已发现 {hiddenKnownCount} 台已配对设备"
+                : $"未发现待配对设备 · {_lanDiscoveryInterfaces} 个接口";
+        }
+        else if (newCount == 0)
+        {
+            LanDiscoveryStatus.Text = $"发现 {movedCount} 台地址已变化";
+        }
+        else
+        {
+            LanDiscoveryStatus.Text = $"发现 {newCount} 台待配对设备" +
+                                      (movedCount > 0 ? $" · {movedCount} 台地址已变化" : string.Empty);
+        }
+
+        return (newCount, movedCount, hiddenKnownCount);
+    }
+
+    private bool IsKnownLanName(LanDiscoveredHost host)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void AddName(string? value)
+        {
+            var name = (value ?? string.Empty).Trim().TrimEnd('.');
+            if (name.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
+            {
+                name = name[..^6];
+            }
+
+            if (name.Length > 0)
+            {
+                names.Add(name);
+            }
+        }
+
+        AddName(host.DisplayName);
+        AddName(host.HostName);
+        return _hosts.Any(h => h.Port == host.HttpPort &&
+                               (names.Contains(NormalizeLanMachineName(h.Name)) ||
+                                names.Contains(NormalizeLanMachineName(h.DisplayName))));
+    }
+
+    private static string NormalizeLanMachineName(string? value)
+    {
+        var name = (value ?? string.Empty).Trim().TrimEnd('.');
+        return name.EndsWith(".local", StringComparison.OrdinalIgnoreCase) ? name[..^6] : name;
+    }
+
+    private FrameworkElement BuildDiscoveredCard(LanDiscoveredHost host, string status, int index)
+    {
+        var icon = new Border
+        {
+            Width = 56,
+            Height = 56,
+            CornerRadius = new CornerRadius(12),
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 58, 58, 58)),
+            Child = new FontIcon
+            {
+                Glyph = "\uE7F4",
+                FontSize = 26,
+                Foreground = new SolidColorBrush(Colors.White),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+
+        var texts = new StackPanel
+        {
+            Spacing = 4,
+            Margin = new Thickness(16, 0, 8, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        texts.Children.Add(new TextBlock
+        {
+            Text = host.DisplayName,
+            FontSize = 15,
+            FontWeight = FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        });
+        texts.Children.Add(new TextBlock
+        {
+            Text = status,
+            FontSize = 12,
+            Opacity = 0.65,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        });
+
+        var addIcon = new FontIcon
+        {
+            Glyph = "\uE710",
+            FontSize = 18,
+            Opacity = 0.7,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var row = new Grid();
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.Children.Add(icon);
+        Grid.SetColumn(texts, 1);
+        row.Children.Add(texts);
+        Grid.SetColumn(addIcon, 2);
+        row.Children.Add(addIcon);
+
+        var card = new Border
+        {
+            Height = 96,
+            Padding = new Thickness(16),
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Child = row,
+            Background = (Brush)Application.Current.Resources["CardBackgroundFillColorDefaultBrush"],
+            BorderBrush = (Brush)Application.Current.Resources["CardStrokeColorDefaultBrush"],
+        };
+
+        var slot = FluentCard.CreateSlot(card, index);
+        slot.Tag = host;
+        slot.Tapped += DiscoveredCard_Tapped;
+        ToolTipService.SetToolTip(slot, $"点击配对 {host.DisplayName}（{host.Address}:{host.HttpPort}）");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(slot,
+            $"配对 {host.DisplayName}，{host.Address}，端口 {host.HttpPort}");
+        return slot;
+    }
+
+    private void DiscoveredCard_Tapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: LanDiscoveredHost host })
+        {
+            _ = StartPairingAsync(host.Address, host.HttpPort);
+        }
+    }
+
+    private void LanDiscoveryRetryButton_Click(object sender, RoutedEventArgs e)
+    {
+        StartLanDiscovery();
+    }
+
     /// <summary>电脑页的「刷新」按钮：重新探测所有主机的在线状态（探测期间转圈并禁用按钮）。</summary>
     private async void RefreshHostsButton_Click(object sender, RoutedEventArgs e)
     {
@@ -708,6 +1016,7 @@ public sealed partial class MainWindow : Window
                     }
 
                     RebuildAddressRows();
+                    RefreshDiscoveredHostCards();
                 };
 
                 Grid.SetColumn(remove, 1);
@@ -843,7 +1152,7 @@ public sealed partial class MainWindow : Window
         var dialog = new ContentDialog
         {
             Title = "删除电脑",
-            Content = new TextBlock { Text = $"确定删除「{host.DisplayName}」吗？只删除本地记录，不影响主机。", TextWrapping = TextWrapping.Wrap },
+            Content = new TextBlock { Text = $"确定删除「{host.DisplayName}」吗？只删除本地这台电脑的记录，不影响主机；本机共享的配对证书和其他已配对电脑都不受影响。", TextWrapping = TextWrapping.Wrap },
             PrimaryButtonText = "删除",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Close,
@@ -859,57 +1168,9 @@ public sealed partial class MainWindow : Window
         HostStore.Save(_hosts);
         BuildDeviceCards();
 
-        // 让「重新配对」重新要 PIN：主机端记的是客户端证书，只删本地记录的话
-        // 主机会认为还是同一台已配对客户端、直接放行。
-        // 注意：证书是所有主机共用的，删掉后其他已配对主机也需要重新配对。
-        ClearClientCertificate();
-    }
-
-    /// <summary>
-    /// 删除客户端的配对身份（creds/client.crt、client.key、uniqueid.txt）。
-    /// 主机端是按 uniqueid 认设备的：只删证书不够，uid 不变时主机仍回 paired=1、跳过 PIN。
-    /// 下次配对会自动生成新证书和新 uid，主机就当成全新设备。
-    /// </summary>
-    private static void ClearClientCertificate()
-    {
-        var credsDir = CredStore.Dir;
-        foreach (var name in new[] { "client.crt", "client.key", "uniqueid.txt" })
-        {
-            var path = System.IO.Path.Combine(credsDir, name);
-            try
-            {
-                if (System.IO.File.Exists(path))
-                {
-                    System.IO.File.Delete(path);
-                    DiagLog.Write("pairing.log", $"删除配对身份：{name}");
-                }
-            }
-            catch (Exception ex)
-            {
-                // 安装目录不可写时删不掉；不影响本地删除
-                DiagLog.Write("pairing.log", $"删除配对身份失败 {name}: {ex.GetType().Name} {ex.Message}");
-            }
-        }
-    }
-    /// <summary>
-    /// 只作废 uniqueid（保留证书）。用于**取消配对**：主机端按 uid 挂"等待 PIN"的会话，
-    /// 换个 uid 就能绕开 409/403，而不影响已经配对好的其他主机（证书是共用的）。
-    /// </summary>
-    private static void ClearPairingUid()
-    {
-        var path = CredStore.UidPath;
-        try
-        {
-            if (System.IO.File.Exists(path))
-            {
-                System.IO.File.Delete(path);
-                DiagLog.Write("pairing.log", "作废配对 uid（证书保留）");
-            }
-        }
-        catch (Exception ex)
-        {
-            DiagLog.Write("pairing.log", $"作废 uid 失败: {ex.GetType().Name} {ex.Message}");
-        }
+        // 只删本地这台电脑的记录。客户端证书、私钥、uniqueid 是所有主机共用的配对身份，
+        // 这里绝不能删：删掉会让其他已配对主机全部变成"未配对"，也逼着每台主机重新走 PIN。
+        PairingLog($"删除电脑记录：{host.Address}:{host.Port}（{host.DisplayName}），共享配对身份保留");
     }
 
     private void DeviceCard_Tapped(object sender, TappedRoutedEventArgs e)
@@ -1291,31 +1552,48 @@ public sealed partial class MainWindow : Window
 
     // ---------------- 串流窗口（画面独立） ----------------
 
-    private void OpenStreamWindow(string host, bool demo, int appId = 1, string? appTitle = null)
+    private void OpenStreamWindow(string host, bool demo, int appId = 1, string? appTitle = null, int httpPortHint = 0)
     {
         try
         {
             LogDiag($"OpenStreamWindow: host={host} demo={demo} appId={appId} title={appTitle} existing={_streamWindow?.Host ?? "null"}");
 
+            if (httpPortHint <= 0 && !demo)
+            {
+                // 在"发起这次串流"的时刻记下目标主机的 HTTP 端口（之后切页、换流重开都不能改掉它）：
+                // 当前页正在看的就是这个目标 host 时，用它的 HTTP 端口帮助区分同地址多台主机（FRP 端口映射）。
+                httpPortHint = CurrentTargetHttpPortHint(host);
+                if (httpPortHint == 0)
+                {
+                    httpPortHint = FindHostForTarget(host)?.Port ?? 47989;
+                }
+            }
+
             if (_streamWindow is { } existing)
             {
+                if (existing.IsClosing)
+                {
+                    _pendingOpen = (host, demo, appId, appTitle, httpPortHint);
+                    return;
+                }
+
                 // 已经在放同一个流：直接把窗口提到前面
                 if (existing.IsDemo == demo &&
                     string.Equals(existing.Host, host, StringComparison.OrdinalIgnoreCase) &&
-                    (demo || existing.AppId == appId))
+                    (demo || (existing.AppId == appId && existing.HostPort == httpPortHint)))
                 {
                     existing.Activate();
                     return;
                 }
 
-                // 换流：先关旧窗口（它会 MS_Stop + ML_Close），关完再开新的
-                _pendingOpen = (host, demo, appId, appTitle);
-                existing.Closed += OnStreamWindowClosedThenReopen;
+                // 换流：先关旧窗口（它会 MS_Stop + ML_Close），关完再开新的（连同这次目标的端口提示一起记住）
+                _pendingOpen = (host, demo, appId, appTitle, httpPortHint);
                 existing.Close();
                 return;
             }
 
-            var window = new StreamWindow(host, demo, MakeStreamSettings(), appId, appTitle);
+            // 按这次实际要连的目标 host + HTTP 端口取端口/证书指纹（不是当前页面残留的 _currentHost/_currentHostPort）
+            var window = new StreamWindow(host, demo, MakeStreamSettings(host, httpPortHint), appId, appTitle);
             window.Closed += OnStreamWindowClosed;
             _streamWindow = window;
             window.Activate();
@@ -1333,26 +1611,131 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    /// <summary>复制一份设置并带上当前主机端口/证书指纹（非 47989 的主机要按它的端口算 HTTPS/RTSP）。</summary>
-    private StreamSettings MakeStreamSettings()
+    /// <summary>
+    /// 发起串流时，若当前页正在查看的恰好就是目标 host，返回它的 HTTP 端口作为消歧提示；
+    /// 否则返回 0（由 MakeStreamSettings 按目标 host 自己在电脑列表里找）。
+    /// </summary>
+    private int CurrentTargetHttpPortHint(string host)
+    {
+        if (!string.IsNullOrEmpty(_currentHost) &&
+            string.Equals(_currentHost, host, StringComparison.OrdinalIgnoreCase) &&
+            _currentHostPort > 5)
+        {
+            return _currentHostPort + 5;   // _currentHostPort 是 HTTPS（HTTP - 5）
+        }
+
+        return 0;
+    }
+
+    /// <summary>
+    /// 复制一份设置并带上**这次实际串流目标**的 HTTP 端口和主机证书指纹
+    /// （非 47989 的主机要按它的端口算 HTTPS/RTSP；native 串流也要用对这台主机的 pin）。
+    /// </summary>
+    private StreamSettings MakeStreamSettings(string host, int httpPortHint = 0)
     {
         var copy = _settings.Clone();
-        copy.HostPort = _currentHostPort + 5;   // _currentHostPort 是 HTTPS（HTTP - 5）
-        copy.HostCertSha256 = HostStore.GetServerCertFingerprint(
-            _hosts, _currentHost ?? string.Empty, copy.HostPort);
+
+        // 不能用当前页面残留的 _currentHost/_currentHostPort：ML_AUTOSTART 自动启动串流时
+        // 根本没进过主机页（_currentHost 为 null、_currentHostPort 是默认值），旧代码按空地址查 pin
+        // 永远查不到 → 串流被 native 的 pin 校验直接挡掉（还会误提示"删除后重新配对"）。
+        // 这里按实际目标 host 在电脑列表里找条目，用条目的 HTTP 端口 + 实际目标 host 查 pin。
+        var entry = FindHostForTarget(host, httpPortHint);
+        if (entry is not null)
+        {
+            copy.HostPort = entry.Port;
+            // hosts.json 的指纹按 HTTP 端口存：必须用 HTTP 端口查，而不是 HTTPS 端口
+            copy.HostCertSha256 = HostStore.GetServerCertFingerprint(_hosts, host, entry.Port);
+            if (copy.HostCertSha256.Length == 0)
+            {
+                // 按主机名命中的条目（如 ML_AUTOSTART=<hostname>）：pin 记录在条目自身上
+                copy.HostCertSha256 = entry.ServerCertSha256;
+            }
+
+            LogDiag($"MakeStreamSettings: target={host} entry={entry.Address}:{entry.Port} httpPort={copy.HostPort} " +
+                    $"pin={(copy.HostCertSha256.Length == 0 ? "none" : copy.HostCertSha256[..Math.Min(12, copy.HostCertSha256.Length)] + "…")}");
+            return copy;
+        }
+
+        // 没登记的地址（未保存的临时目标 / demo）：沿用发起时的端口提示或当前页面的端口，
+        // 仍按实际目标 host + HTTP 端口查 pin（可能为空）。
+        var fallbackHttpPort = httpPortHint > 0
+            ? httpPortHint
+            : (_currentHostPort > 5 ? _currentHostPort + 5 : 47989);
+        copy.HostPort = fallbackHttpPort;
+        copy.HostCertSha256 = HostStore.GetServerCertFingerprint(_hosts, host, fallbackHttpPort);
+        LogDiag($"MakeStreamSettings: target={host} 未登记，回退 httpPort={copy.HostPort} " +
+                $"pin={(copy.HostCertSha256.Length == 0 ? "none" : "set")}");
         return copy;
     }
 
-    private void OnStreamWindowClosed(object? sender, WindowEventArgs args)
+    /// <summary>
+    /// 找实际串流目标对应的已记录主机：按 Address / AltAddresses 精确匹配（同 IP 不同端口是不同机器）。
+    /// 同一地址配了多台（FRP 端口映射）时只认端口提示命中的那台；地址没命中再按主机名（Name）唯一匹配。
+    /// </summary>
+    private HostEntry? FindHostForTarget(string host, int httpPortHint = 0)
     {
-        var quitAfter = sender is StreamWindow w && w.QuitAfterStream;
-
-        if (sender is StreamWindow window)
+        if (string.IsNullOrWhiteSpace(host))
         {
-            window.Closed -= OnStreamWindowClosed;
+            return null;
         }
 
+        var trimmed = host.Trim();
+        bool AddressMatches(HostEntry h) =>
+            string.Equals(h.Address, trimmed, StringComparison.OrdinalIgnoreCase) ||
+            (h.AltAddresses is not null &&
+             h.AltAddresses.Any(a => string.Equals(a, trimmed, StringComparison.OrdinalIgnoreCase)));
+
+        var byAddress = _hosts.Where(AddressMatches).ToList();
+        if (byAddress.Count > 0)
+        {
+            if (httpPortHint > 0)
+            {
+                return byAddress.FirstOrDefault(h => h.Port == httpPortHint);
+            }
+
+            return byAddress.Count == 1 ? byAddress[0] : null;
+        }
+
+        // 地址没命中：ML_AUTOSTART 之类可能给的是主机名（与记录里的 Name 一致）
+        var byName = _hosts.Where(h =>
+            !string.IsNullOrWhiteSpace(h.Name) &&
+            string.Equals(h.Name.Trim(), trimmed, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (byName.Count == 0)
+        {
+            return null;
+        }
+
+        if (httpPortHint > 0)
+        {
+            byName.RemoveAll(h => h.Port != httpPortHint);
+        }
+
+        return byName.Count == 1 ? byName[0] : null;
+    }
+
+    private async void OnStreamWindowClosed(object? sender, WindowEventArgs args)
+    {
+        if (sender is not StreamWindow window)
+        {
+            return;
+        }
+
+        window.Closed -= OnStreamWindowClosed;
+        var quitAfter = window.QuitAfterStream;
+
+        // Keep the closing window registered until its native session and HWNDs are gone.
+        await window.NativeCleanup;
+        if (!ReferenceEquals(_streamWindow, window))
+        {
+            return;
+        }
         _streamWindow = null;
+        if (_pendingOpen is { } pending)
+        {
+            _pendingOpen = null;
+            OpenStreamWindow(pending.Host, pending.Demo, pending.AppId, pending.AppTitle, pending.HttpPortHint);
+            return;
+        }
 
         LogDiag($"OnStreamWindowClosed: quitAfter={quitAfter} pending={_pendingOpen is not null} " +
                 $"computers.vis={ComputersPage.Visibility} settings.vis={SettingsHost.Visibility} " +
@@ -1389,22 +1772,6 @@ public sealed partial class MainWindow : Window
                 $"computers.vis={ComputersPage.Visibility} host.vis={HostPage.Visibility} " +
                 $"settings.vis={SettingsHost.Visibility} about.vis={AboutHost.Visibility}");
         NormalizeActivePageOpacity();
-    }
-
-    private void OnStreamWindowClosedThenReopen(object? sender, WindowEventArgs args)
-    {
-        if (sender is StreamWindow window)
-        {
-            window.Closed -= OnStreamWindowClosedThenReopen;
-        }
-
-        OnStreamWindowClosed(sender, args);
-
-        if (_pendingOpen is { } pending)
-        {
-            _pendingOpen = null;
-            OpenStreamWindow(pending.Host, pending.Demo, pending.AppId, pending.AppTitle);
-        }
     }
 
     // ---------------- 设置页 ----------------
@@ -1860,12 +2227,15 @@ public sealed partial class MainWindow : Window
         if (!_settings.CustomResolutions.Contains(key))
         {
             _settings.CustomResolutions.Add(key);
-            ResolutionBox.Items.Add(new ComboBoxItem { Content = $"{w} × {h}", Tag = (w, h) });
+            var item = new ComboBoxItem { Content = $"{w} × {h}", Tag = (w, h) };
+            ResolutionBox.Items.Add(item);
+            ResolutionBox.SelectedItem = item;
+        }
+        else
+        {
+            ControlWindow.SelectResolution(ResolutionBox, w, h);
         }
 
-        _settings.Width = w;
-        _settings.Height = h;
-        ResolutionBox.SelectedIndex = ResolutionBox.Items.Count - 1;
         PersistSettings($"已添加分辨率：{w} × {h}");
     }
 
@@ -1902,47 +2272,7 @@ public sealed partial class MainWindow : Window
         }
 
         _settingsReady = false;
-
-        // 下拉框第 0 项是「本机分辨率」，常用分辨率从索引 1 开始 → 数组索引要 +1，
-        // 直接拿数组索引当 SelectedIndex 会错位一格（保存 1920x1080 却显示 1600x900）。
-        var resolutionIndex = Array.FindIndex(
-            StreamSettings.Resolutions,
-            r => r.Width == _settings.Width && r.Height == _settings.Height);
-        if (resolutionIndex >= 0)
-        {
-            ResolutionBox.SelectedIndex = resolutionIndex + 1;
-        }
-        else
-        {
-            // 自定义分辨率 / 本机分辨率（已解析成实际像素）：按 Tag 在已有项里找
-            var matchIndex = -1;
-            for (var i = 0; i < ResolutionBox.Items.Count; i++)
-            {
-                if (ResolutionBox.Items[i] is ComboBoxItem candidate &&
-                    candidate.Tag is ValueTuple<int, int> tag &&
-                    tag.Item1 == _settings.Width && tag.Item2 == _settings.Height)
-                {
-                    matchIndex = i;
-                    break;
-                }
-            }
-
-            ResolutionBox.SelectedIndex = matchIndex >= 0 ? matchIndex : 3;   // 默认 1920×1080
-        }
-
-        // 当前值既不在常用分辨率、也不在自定义列表里（如 2560×1600 这类本机分辨率）：
-        // 临时补一项并选中，保证下拉显示 = settings.json 里的真实值，不误导成默认值。
-        if (ResolutionBox.SelectedItem is ComboBoxItem selectedItem &&
-            selectedItem.Tag is ValueTuple<int, int> selectedTag &&
-            (selectedTag.Item1 != _settings.Width || selectedTag.Item2 != _settings.Height))
-        {
-            ResolutionBox.Items.Add(new ComboBoxItem
-            {
-                Content = $"{_settings.Width} × {_settings.Height}",
-                Tag = (_settings.Width, _settings.Height),
-            });
-            ResolutionBox.SelectedIndex = ResolutionBox.Items.Count - 1;
-        }
+        ControlWindow.SelectResolution(ResolutionBox, _settings.Width, _settings.Height);
 
         // 刷新率同样要按 Tag 找：自定义刷新率（如 165 Hz）不在内置数组里，
         // 直接用 Array.IndexOf 会返回 -1 而回退到 60，看起来像"设置被还原"。
@@ -2115,10 +2445,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        _settings.BitrateKbps = (int)Math.Round(e.NewValue) * 1000;
-        UpdateBitrateText();
-        PersistSettings($"{_settings.BitrateKbps / 1000.0:F0} Mbps");
-        _streamWindow?.ApplyStreamSettings(_settings.Width, _settings.Height, _settings.BitrateKbps, _settings.FullScreen);
+        ApplyBitrate((int)Math.Round(e.NewValue) * 1000);
     }
 
     /// <summary>
@@ -2145,16 +2472,21 @@ public sealed partial class MainWindow : Window
 
         var kbps = (int)Math.Round(Math.Clamp(mbps, 1, 1000)) * 1000;
         LogDiag($"码率提交：text={BitrateBox.Text} parsedMbps={mbps} kbps={kbps} current={_settings.BitrateKbps}");
-        if (kbps == _settings.BitrateKbps)
-        {
-            return;
-        }
+        ApplyBitrate(kbps);
+    }
 
+    private void ApplyBitrate(int kbps)
+    {
+        var changed = kbps != _settings.BitrateKbps;
         _settings.BitrateKbps = kbps;
         UpdateBitrateText();
-        PersistSettings($"{kbps / 1000.0:F0} Mbps");
-        _streamWindow?.ApplyStreamSettings(_settings.Width, _settings.Height, _settings.BitrateKbps, _settings.FullScreen);
+        if (changed)
+        {
+            _streamWindow?.ApplyStreamSettings(resolution: null, bitrate: kbps);
+            PersistSettings($"{kbps / 1000.0:F0} Mbps");
+        }
     }
+
     private void CodecBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!_settingsReady || CodecBox.SelectedIndex < 0)
@@ -2425,7 +2757,7 @@ public sealed partial class MainWindow : Window
         var defaults = new StreamSettings();
 
         _settingsReady = false;
-        ResolutionBox.SelectedIndex = 2;    // 1920×1080
+        ControlWindow.SelectResolution(ResolutionBox, defaults.Width, defaults.Height);
         FpsBox.SelectedIndex = 1;           // 60
         BitrateBox.Value = defaults.BitrateKbps / 1000.0;
         CodecBox.SelectedIndex = 0;         // 自动
@@ -2466,7 +2798,7 @@ public sealed partial class MainWindow : Window
         _settings.Save();
 
         UpdateBitrateText();
-        SettingsStatusText.Text = "已恢复默认：1920×1080@60 · 20 Mbps";
+        SettingsStatusText.Text = $"已恢复默认：{defaults}";
     }
 
     /// <summary>保存后如果正开着串流，关掉它并用新参数重开（参数只在建连时读取）。</summary>
@@ -2488,18 +2820,20 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async System.Threading.Tasks.Task StartPairingAsync()
+    private async System.Threading.Tasks.Task StartPairingAsync(string initialHost = "", int initialPort = 47989)
     {
+        initialHost = initialHost.Trim();
+        initialPort = initialPort is > 6 and <= 65535 ? initialPort : 47989;
         var ipBox = new TextBox
         {
             Header = "IP / 主机名",
-            Text = string.Empty,
+            Text = initialHost,
             PlaceholderText = "例如 192.168.1.100 或 mycomputer.top",
         };
         var portBox = new TextBox
         {
             Header = "端口",
-            Text = "47989",
+            Text = initialPort.ToString(),
             PlaceholderText = "HTTP 端口，HTTPS 会自动取 -5",
         };
         var status = new TextBlock
@@ -2507,7 +2841,9 @@ public sealed partial class MainWindow : Window
             FontSize = 12,
             Opacity = 0.8,
             TextWrapping = TextWrapping.Wrap,
-            Text = "点「连接」后，请在主机的网页（https://<IP>:47990）输入弹出的 PIN。",
+            Text = initialHost.Length > 0
+                ? "已填入局域网发现的设备。点「连接」后，请在主机的网页输入弹出的 PIN。"
+                : "点「连接」后，请在主机的网页（https://<IP>:47990）输入弹出的 PIN。",
         };
 
         // 两个区域放在同一个 Content 里切换（复用界面，不换 Content）
@@ -2601,14 +2937,33 @@ public sealed partial class MainWindow : Window
         var pairingInProgress = false;
         var currentPairingPin = string.Empty;
 
+        // 指纹缺失/不匹配时，只有用户明确点过「安全修复指纹（需 PIN）」或「重新配对（需 PIN）」，
+        // 才允许对那一台（地址+端口）走 PIN 配对；改地址/端口、开始配对或失败后立即失效。
+        string? explicitRepairKey = null;
+        void ClearExplicitRepair()
+        {
+            if (explicitRepairKey is not null)
+            {
+                explicitRepairKey = null;
+                dialog.PrimaryButtonText = "连接";
+            }
+        }
+
+        ipBox.TextChanged += (_, _) => ClearExplicitRepair();
+        portBox.TextChanged += (_, _) => ClearExplicitRepair();
+
         dialog.CloseButtonClick += (_, _) =>
         {
             pairingCts.Cancel();
-            // 取消即作废本次 uid（证书保留）：主机端会一直挂着"等待 PIN"的会话，
-            // 客户端没有清理接口，换新 uid 就能让下次配对不受 409/403 影响。
-            ClearPairingUid();
+            // 取消只中断本次配对；客户端证书/私钥/uniqueid 是所有主机共用的身份，
+            // 绝不在这里删除或作废（否则其他已配对主机会全部变成"未配对"）。
+            ClearExplicitRepair();
             dialog.Hide();   // 取消即关闭：deferral 期间对话框按钮会被禁用，这里不用 deferral
         };
+
+        // 对话框以任何方式关闭（取消按钮 / Esc / 代码 Hide）都取消这次配对流程：
+        // 之后异步返回的 hostname / probe / Pairing 结果一律不再继续配对、也不再写入电脑记录。
+        dialog.Closed += (_, _) => pairingCts.Cancel();
 
         dialog.PrimaryButtonClick += (sender, args) =>
         {
@@ -2633,94 +2988,216 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            // 只有用户针对当前这台主机明确点过修复/重配，才跳过探测直接走 PIN 配对；
+            // 这个确认只认一次（失败或改了地址要重新来过）。
+            var confirmedRepair = explicitRepairKey is not null &&
+                                  string.Equals(explicitRepairKey, PairKey(host, port), StringComparison.OrdinalIgnoreCase);
+            explicitRepairKey = null;
+
             ipBox.IsEnabled = false;
             portBox.IsEnabled = false;
-            _ = RunPairingUiAsync(host, port);
+            _ = RunPairingUiAsync(host, port, confirmedRepair);
         };
 
-        async Task RunPairingUiAsync(string host, int port)
+        static string PairKey(string host, int port) => $"{host.Trim()}|{port}";
+
+        async Task RunPairingUiAsync(string host, int port, bool confirmedRepair)
         {
             pairingInProgress = true;
             var succeeded = false;
             string? pairedServerCertPem = null;
+            string? probeVerifiedPin = null;   // probe.Success 时实际校验通过的指纹（持久记录或临时借用的唯一旧指纹）
             try
             {
                 // 真配对状态 = 主机是否接受本机的客户端证书。明文 HTTP 的 <PairStatus> 不可靠：
                 // 同一台主机会在证书 HTTPS 请求里返回 1、在明文请求里返回 0（按 uniqueid 查不到就报 0），
                 // 所以直接拿证书访问需要认证的 /applist 来验真。
-                status.Text = "正在检查配对状态…";
                 var httpsPort = port > 5 ? port - 5 : 47984;   // 用户在对话框里填的是 HTTP 端口（47989）
 
-                // 同一台电脑换了 IP：新地址在 hosts.json 里没有证书指纹，而 pinning 是
-                // "未 pin 一律拒绝"，直接探会失败 → 被误判成没配对、要求重新配对。
-                // 先用 hostname 找到旧条目、把旧指纹挂成临时覆盖再探。
-                await AdoptPinnedCertAsync(host, port);
-
-                var probe = await Task.Run(() => HostApi.GetAppList(host, httpsPort));
-                var alreadyPaired = probe.Success;
-                PairingLog($"pair: 证书验真 success={probe.Success} https={httpsPort} msg={probe.Message}");
-
-                if (alreadyPaired)
+                var enteredPinPairing = false;
+                if (!confirmedRepair)
                 {
-                    status.Text = "这台电脑已经配过对，直接更新地址即可。";
-                    succeeded = true;
+                    status.Text = "正在检查配对状态…";
+
+                    // 同一台电脑换了 IP/别名：新地址在 hosts.json 里没有指纹，而 pinning 是"没有 pin 一律拒绝"，
+                    // 直接探会被当成没配对。先用明文 /serverinfo 的 hostname 找一个**唯一**的旧指纹，
+                    // 只作为这一次探测的临时 pin（NativeTls.TryGet 的 expectedPin）：不写 hosts.json、
+                    // 不写全局覆盖，所以不会串到并发请求、后续配对阶段或别的同名主机上。
+                    string? temporaryPin = null;
+                    var storedPin = HostStore.GetServerCertFingerprint(_hosts, host, port);
+                    var hasStoredPin = storedPin.Length > 0;
+                    var probedHostname = hasStoredPin ? null : await HostApi.GetHostnameAsync(host, port);
+                    if (pairingCts.IsCancellationRequested)
+                    {
+                        // 等 /serverinfo 期间用户已取消/关闭对话框：不探测、不配对、不写入
+                        throw new OperationCanceledException(pairingCts.Token);
+                    }
+
+                    if (!hasStoredPin)
+                    {
+                        temporaryPin = FindTemporaryProbePin(host, port, probedHostname);
+                    }
+
+                    // 已知主机：地址/备选地址命中，或者（用户填的/对端自报的）主机名和列表里的条目同名。
+                    var knownHost = hasStoredPin || IsKnownHost(host, port, probedHostname);
+
+                    var probe = await Task.Run(() => HostApi.GetAppList(host, httpsPort, temporaryPin));
+                    if (pairingCts.IsCancellationRequested)
+                    {
+                        throw new OperationCanceledException(pairingCts.Token);
+                    }
+
+                    PairingLog($"pair: 证书验真 success={probe.Success} status={probe.Status} https={httpsPort} known={knownHost} " +
+                               $"tempFp={(temporaryPin is null ? "none" : temporaryPin[..Math.Min(12, temporaryPin.Length)] + "…")} " +
+                               $"msg={probe.Message} detail={probe.Detail}");
+
+                    if (probe.Success)
+                    {
+                        status.Text = "这台电脑已经配过对，直接更新地址即可。";
+                        succeeded = true;
+                        // 这次探测成功，说明对端证书确实等于这个指纹：持久记录，或仅本次借用的唯一旧指纹。
+                        // 只有它才会交给 HostStore 用于按"已验证指纹 + 端口"合并别名/记录指纹；
+                        // 不会把对端此刻出示的证书当成新指纹信任。
+                        probeVerifiedPin = temporaryPin ?? (hasStoredPin ? storedPin : null);
+                    }
+                    else if (probe.Status == AppListStatus.Unpaired401)
+                    {
+                        // 主机在线、主机证书指纹校验通过，主机明确回 401（不认这个客户端证书）：
+                        // 已知主机只有"真 401"才走重新配对；新主机也照常走首次配对（都要在主机网页输 PIN）。
+                        enteredPinPairing = await EnterPinPairingAsync(host, port, knownHost);
+                    }
+                    else if (probe.Status == AppListStatus.PinMissing && !knownHost)
+                    {
+                        // 新主机首次配对：本来就没有可校验的旧指纹。走完整 PIN 配对，
+                        // 只有 PIN 挑战验证通过（Pairing 内部校验服务器签名 + PIN 哈希）才记录主机指纹。
+                        enteredPinPairing = await EnterPinPairingAsync(host, port, knownHost: false);
+                    }
+                    else if (probe.Status == AppListStatus.ClientIdentityError)
+                    {
+                        var (hasCertFile, hasKeyFile) = ProbeLocalClientIdentityFiles();
+                        if (!hasCertFile && !hasKeyFile && !knownHost)
+                        {
+                            // 全新安装的首次配对：本机完全没有客户端证书/私钥，也不是已知主机，
+                            // 探测必然报"本机证书不可用"，不能因此卡死。继续走完整 PIN 配对
+                            //（Pairing 会生成新证书 + 新 uid 成组写入；主机证书指纹仍只在 PIN 挑战验证通过后才记录）。
+                            PairingLog("pair: 本机还没有客户端证书/私钥（新主机首次配对），继续 PIN 配对");
+                            enteredPinPairing = await EnterPinPairingAsync(host, port, knownHost: false);
+                        }
+                        else if (!hasCertFile && !hasKeyFile)
+                        {
+                            // 已知主机但本机凭据缺失：不自动进入 PIN 配对，必须用户明确确认后才走 PIN 配对。
+                            explicitRepairKey = PairKey(host, port);
+                            dialog.PrimaryButtonText = "重新配对（需 PIN）";
+                            status.Text = "本机缺少客户端证书/私钥，无法确认这台已知电脑的身份，所以不会自动配对。\n" +
+                                          "点「重新配对（需 PIN）」后，在主机网页（https://" + host + ":" + (port + 1) +
+                                          "）输入弹出的 PIN 完成配对；配对成功才会记录指纹。";
+                            PairingLog("pair: 已知主机但本机缺少客户端证书/私钥，不自动配对，等待用户显式确认");
+                        }
+                        else
+                        {
+                            // 证书/私钥只有一半（残缺），或两个都在但读不出来（损坏/不匹配）：
+                            // 绝不自动重新配对，也不删除、不覆盖原共享身份文件。
+                            status.Text = probe.Message +
+                                          "\n本机的客户端证书/私钥缺失一半或不可用；为保护共享配对身份，不会自动重新配对，也不会删除或覆盖原文件。";
+                            PairingLog($"pair: 本机客户端证书残缺/不可用（hasCert={hasCertFile} hasKey={hasKeyFile}），不自动配对");
+                        }
+                    }
+                    else if (probe.Status == AppListStatus.PinMissing)
+                    {
+                        // 无 pin 旧主机（地址已在列表里，只是没有指纹）：属于指纹异常，绝不自动配对，也不信任对端此刻的证书。
+                        // 只说明原因；用户明确点了「安全修复指纹（需 PIN）」才会进入 PIN 配对，
+                        // 配对成功（PIN 挑战验证过主机证书）后才由 AddHostAfterPairingAsync 记录新指纹。
+                        explicitRepairKey = PairKey(host, port);
+                        dialog.PrimaryButtonText = "安全修复指纹（需 PIN）";
+                        status.Text = "这台电脑还没有记录主机证书指纹，无法确认它的身份，所以不会自动配对。\n" +
+                                      "点「安全修复指纹（需 PIN）」后，在主机网页（https://" + host + ":" + (port + 1) +
+                                      "）输入弹出的 PIN；配对成功后才会记录新指纹。";
+                        PairingLog($"pair: 指纹异常（{probe.Status}），不自动配对，等待用户显式确认修复");
+                    }
+                    else if (probe.Status == AppListStatus.PinMismatch && !hasStoredPin)
+                    {
+                        // 这个地址本身没有持久 pin，只是本次探测临时借用了同名旧主机的指纹，结果不匹配：
+                        // 可能确实是另一台同名机器。绝不自动配对；用户明确确认后可按这台地址自己走 PIN 重配
+                        //（PairAsync 对该地址无已存指纹冲突；成功后按新指纹新建条目，不会覆盖旧主机的 pin）。
+                        explicitRepairKey = PairKey(host, port);
+                        dialog.PrimaryButtonText = "重新配对（需 PIN）";
+                        status.Text = "这个地址出示的主机证书和同名旧主机记录的指纹不一致：可能连到了另一台同名机器，或这台主机换了证书。\n" +
+                                      "出于安全不会自动配对，也不会自动信任新指纹。只有确认这就是你要添加/重配的主机，才点「重新配对（需 PIN）」并到主机网页输入弹出的 PIN。";
+                        PairingLog($"pair: 临时旧指纹校验不匹配（{probe.Status}），不自动配对，等待用户显式确认");
+                    }
+                    else if (probe.Status == AppListStatus.PinMismatch)
+                    {
+                        // 这台地址在本机已记录了持久指纹，但主机出示的证书与它不一致（可能连到别的机器，或主机重装了）：
+                        // 绝不自动配对、不信任新指纹；也不在这里原地重配（Pairing 会拒绝覆盖已存指纹）。
+                        // 确认是同一台主机重装/换证书时，先删除这台电脑的本地记录（只删记录，不动共享身份）再重新配对。
+                        status.Text = "主机出示的证书和本机记录的指纹不一致：可能连到了另一台机器（同名/端口映射），或主机重装了。\n" +
+                                      "出于安全不会自动配对，也不会自动信任新指纹。如果确认这就是那台主机且确实重装了/换了证书，请先在电脑卡片上删除这台电脑的本地记录（只删记录，不会删除共享配对身份），再用「配对电脑」凭主机 PIN 重新配对。";
+                        PairingLog($"pair: 已存指纹与主机证书不匹配（{probe.Status}），不自动配对，也不原地重配");
+                    }
+                    else
+                    {
+                        // 网络/TLS 握手/其它主机错误/响应异常：只报错，绝不自动进入配对。
+                        status.Text = probe.Message;
+                        PairingLog($"pair: 探测失败（{probe.Status}），不自动配对：{probe.Detail}");
+                    }
                 }
                 else
                 {
-                    var knownName = await HostApi.GetHostnameAsync(host, port);
-                    // 按「地址+端口」判断是否已在列表：同 IP 不同端口是不同机器（FRP 映射）
-                    var inList =
-                        _hosts.Any(h => string.Equals(h.Address, host, StringComparison.OrdinalIgnoreCase) && h.Port == port) ||
-                        (!string.IsNullOrWhiteSpace(knownName) &&
-                         _hosts.Any(h => h.Port == port &&
-                                         string.Equals(h.Name, knownName, StringComparison.OrdinalIgnoreCase)));
+                    // 用户已明确确认对这台主机走 PIN 修复/重配（无 pin 旧主机或指纹不匹配）。
+                    PairingLog($"pair: 用户显式确认修复/重配 {host}:{port}，进入 PIN 配对");
+                    enteredPinPairing = await EnterPinPairingAsync(host, port, knownHost: true);
+                }
 
-                    var pin = RandomNumberGenerator.GetInt32(0, 10000).ToString("D4");
-                    currentPairingPin = pin;
-
-                    // 切到「等待配对」：输入区收起、PIN 大字滑入，连接按钮变等待态且不可点
-                    pinText.Text = pin;
-                    pinHint.Text = inList
-                        ? $"这台电脑在列表里但未配对（主机端可能取消过配对）。\n请在主机网页输入这个 PIN：https://{host}:{port + 1}"
-                        : $"请在主机网页输入这个 PIN：https://{host}:{port + 1}";
-                    inputSection.Visibility = Visibility.Collapsed;
-                    SlideIn(waitSection, waitSlide);
-                    dialog.PrimaryButtonText = "等待配对…";
-                    dialog.IsPrimaryButtonEnabled = false;
-
-                    var (success, message, serverCertPem) = await RunPairingAsync(host, pin, port, pairingCts.Token);
-                    succeeded = success;
-                    pairedServerCertPem = serverCertPem;
-
-                    if (!success)
-                    {
-                        // 失败退回输入屏，允许改地址重试
-                        status.Text = $"配对失败：{message}";
-                        waitSection.Visibility = Visibility.Collapsed;
-                        inputSection.Visibility = Visibility.Visible;
-                        dialog.PrimaryButtonText = "连接";
-                        dialog.IsPrimaryButtonEnabled = true;
-                    }
+                if (enteredPinPairing && !succeeded)
+                {
+                    // 配对失败：退回输入屏，允许改地址/重试（失败原因已在 EnterPinPairingAsync 里写进 status）
+                    waitSection.Visibility = Visibility.Collapsed;
+                    inputSection.Visibility = Visibility.Visible;
+                    dialog.PrimaryButtonText = "连接";
+                    dialog.IsPrimaryButtonEnabled = true;
                 }
             }
             catch (OperationCanceledException)
             {
                 PairingLog("配对对话框已取消");
             }
+            catch (Exception ex)
+            {
+                succeeded = false;
+                status.Text = "配对检查失败：" + ex.Message;
+                PairingLog(status.Text);
+            }
             finally
             {
-                HostStore.ClearPinOverride(host, port);
-                if (port > 5)
-                {
-                    HostStore.ClearPinOverride(host, port - 5);
-                }
-
                 pairingInProgress = false;
-                if (succeeded)
+                if (pairingCts.IsCancellationRequested)
                 {
-                    await AddHostAfterPairingAsync(host, port, pairedServerCertPem);
-                    await Task.Delay(300);
-                    dialog.Hide();
+                    // 已取消/已关闭：异步返回后什么都不做（尤其不写 hosts.json、不隐藏/改动对话框）
+                    PairingLog("配对流程已取消/对话框已关闭，忽略后续结果与写入");
+                    ipBox.IsEnabled = true;
+                    portBox.IsEnabled = true;
+                }
+                else if (succeeded)
+                {
+                    // 写电脑记录前再确认一次取消状态；AddHostAfterPairingAsync 里等完 hostname 也会再查 token。
+                    dialog.IsPrimaryButtonEnabled = false;
+                    try
+                    {
+                        await AddHostAfterPairingAsync(host, port, pairedServerCertPem, probeVerifiedPin, pairingCts.Token);
+                        if (!pairingCts.IsCancellationRequested)
+                        {
+                            dialog.Hide();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        PairingLog($"host list 更新失败 {host}:{port}：{ex.Message}");
+                        status.Text = "已通过主机验证，但无法保存电脑：" + ex.Message;
+                        waitSection.Visibility = Visibility.Collapsed;
+                        inputSection.Visibility = Visibility.Visible;
+                        ipBox.IsEnabled = portBox.IsEnabled = dialog.IsPrimaryButtonEnabled = true;
+                        dialog.PrimaryButtonText = "连接";
+                    }
                 }
                 else
                 {
@@ -2728,77 +3205,223 @@ public sealed partial class MainWindow : Window
                     portBox.IsEnabled = true;
                 }
             }
+
+            async Task<bool> EnterPinPairingAsync(string targetHost, int targetPort, bool knownHost)
+            {
+                if (pairingCts.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(pairingCts.Token);
+                }
+
+                var pin = RandomNumberGenerator.GetInt32(0, 10000).ToString("D4");
+                currentPairingPin = pin;
+
+                // 切到「等待配对」：输入区收起、PIN 大字滑入，连接按钮变等待态且不可点
+                pinText.Text = pin;
+                pinHint.Text = knownHost
+                    ? $"这台电脑在列表里，但主机当前不认这个客户端证书（或主机指纹需要显式修复）。\n请在主机网页输入这个 PIN：https://{targetHost}:{targetPort + 1}"
+                    : $"请在主机网页输入这个 PIN：https://{targetHost}:{targetPort + 1}";
+                inputSection.Visibility = Visibility.Collapsed;
+                SlideIn(waitSection, waitSlide);
+                dialog.PrimaryButtonText = "等待配对…";
+                dialog.IsPrimaryButtonEnabled = false;
+
+                var (success, message, serverCertPem) = await RunPairingAsync(targetHost, pin, targetPort, pairingCts.Token);
+                if (pairingCts.IsCancellationRequested)
+                {
+                    // 取消/关闭对话框之后才返回的配对结果：不记为成功、不写电脑记录、不改动界面
+                    PairingLog("配对结果返回时已取消/关闭对话框，忽略本次结果");
+                    return false;
+                }
+
+                if (success)
+                {
+                    succeeded = true;
+                    pairedServerCertPem = serverCertPem;
+                }
+                else
+                {
+                    status.Text = $"配对失败：{message}";
+                }
+
+                return true;
+            }
         }
 
         await dialog.ShowAsync();
     }
 
     /// <summary>
-    /// 同一台电脑换了 IP：新地址在 hosts.json 里没有证书指纹，pinning 会把它当"未配对"拒绝。
-    /// 先用明文 /serverinfo 拿到 hostname，找到同端口同名且有指纹的旧条目，把旧指纹挂成临时覆盖，
-    /// 让证书验真能通过；已配对的话后面 AddHostAfterPairingAsync 会把地址更新到新 IP。
+    /// 同一台电脑换了 IP/别名时，新地址在 hosts.json 里没有指纹。用明文 /serverinfo 拿到的 hostname，
+    /// 在列表里找同端口、同名的旧条目，把它的指纹作为**这一次探测**的临时 pin。
+    ///
+    /// 安全约束：
+    ///   - 只认"唯一指纹"：同名条目有多个不同指纹时无法确定是哪台机器，不借用（交给显式 PIN 修复）；
+    ///   - 地址已在列表里但缺 pin 的旧主机不借用别人的指纹，必须走显式安全修复；
+    ///   - 只返回值给本次探测（NativeTls.TryGet 的 expectedPin），不写 hosts.json、不写全局 PinOverride；
+    ///   - 即使借错了：指纹不匹配会让探测返回 PinMismatch，不会自动配对，更不会自动信任新指纹。
     /// </summary>
-    private async Task AdoptPinnedCertAsync(string address, int httpPort)
+    private string? FindTemporaryProbePin(string host, int httpPort, string? probedHostname)
     {
         try
         {
-            if (HostStore.GetServerCertFingerprint(_hosts, address, httpPort).Length > 0)
+            if (HostStore.GetServerCertFingerprint(_hosts, host, httpPort).Length > 0)
             {
-                return;
+                return null;   // 已有按地址/备选地址记录的持久指纹
             }
 
-            var hostname = await HostApi.GetHostnameAsync(address, httpPort);
-            if (string.IsNullOrWhiteSpace(hostname))
+            if (HostStore.FindByAddress(_hosts, host, httpPort) is not null)
             {
-                return;
+                // 这台地址本身就在列表里，只是没有指纹（升级前的老记录）→ 显式 PIN 修复，不借同名条目的 pin
+                return null;
             }
 
-            var old = _hosts.FirstOrDefault(h =>
-                h.Port == httpPort &&
-                !string.IsNullOrWhiteSpace(h.Name) &&
-                !string.IsNullOrWhiteSpace(h.ServerCertSha256) &&
-                string.Equals(h.Name, hostname.Trim(), StringComparison.OrdinalIgnoreCase));
-            if (old is null)
+            if (string.IsNullOrWhiteSpace(probedHostname))
             {
-                return;
+                return null;
             }
 
-            HostStore.SetPinOverride(address, httpPort, old.ServerCertSha256);
-            if (httpPort > 5)
+            var hostname = probedHostname.Trim();
+            var pins = _hosts
+                .Where(h => h.Port == httpPort &&
+                            !string.IsNullOrWhiteSpace(h.Name) &&
+                            !string.IsNullOrWhiteSpace(h.ServerCertSha256) &&
+                            string.Equals(h.Name.Trim(), hostname, StringComparison.OrdinalIgnoreCase))
+                .Select(h => h.ServerCertSha256.Trim().ToLowerInvariant())
+                .Where(pin => pin.Length > 0)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            if (pins.Count != 1)
             {
-                HostStore.SetPinOverride(address, httpPort - 5, old.ServerCertSha256);
+                if (pins.Count > 1)
+                {
+                    PairingLog($"换 IP：hostname={hostname} 对应 {pins.Count} 个不同指纹（同名主机），不借用临时 pin，改走显式 PIN 修复");
+                }
+
+                return null;
             }
 
-            PairingLog($"换 IP：{old.Address} → {address}（hostname={hostname}），沿用证书指纹探测");
+            // pins 已过滤掉空白并规范化，且 count==1 → 一定是非空指纹；
+            // 空串在 NativeTls.TryGet 里表示"本次不校验对端"，这里绝不会传出空串。
+            PairingLog($"换 IP：{host}（hostname={hostname}）探测时临时沿用旧证书指纹（仅本次探测，不写全局覆盖）");
+            return pins[0];
         }
         catch (Exception ex)
         {
-            PairingLog($"换 IP 指纹沿用失败：{ex.Message}");
+            PairingLog($"旧指纹查找失败：{ex.Message}");
+            return null;
         }
     }
 
-    /// <summary>配对成功后把这台电脑写进 hosts.json，并重建卡片（显示名优先用主机自己报的 hostname）。
-    /// 同时记录主机证书指纹：同一个域名/端口后面可能挂不同机器（FRP 映射），连接时要校验。</summary>
-    private async Task AddHostAfterPairingAsync(string address, int port = 47989, string? serverCertPem = null)
+    /// <summary>
+    /// 输入的主机是否已经在电脑列表里：地址/备选地址命中，或者输入的名字 / 对端自报的 hostname
+    /// 与某台已记录主机的名字相同（同 IP 不同端口是不同机器，所以必须同 HTTP 端口）。
+    /// </summary>
+    private bool IsKnownHost(string host, int httpPort, string? probedHostname)
+    {
+        if (HostStore.FindByAddress(_hosts, host, httpPort) is not null)
+        {
+            return true;
+        }
+
+        bool NameMatches(HostEntry entry, string? name) =>
+            !string.IsNullOrWhiteSpace(name) &&
+            !string.IsNullOrWhiteSpace(entry.Name) &&
+            string.Equals(entry.Name.Trim(), name.Trim(), StringComparison.OrdinalIgnoreCase);
+
+        return _hosts.Any(h => h.Port == httpPort &&
+                               (NameMatches(h, host) || NameMatches(h, probedHostname)));
+    }
+
+    /// <summary>
+    /// 本机客户端证书/私钥文件是否存在（只判断存在性，不读取内容）。
+    /// 用于区分三种情况：
+    ///   - 两个都不存在：全新安装还没有凭据 → 未知主机可继续首次 PIN 配对；已知主机必须用户显式确认；
+    ///   - 只有一个存在：残缺 → 绝不自动重配，也不删改原文件；
+    ///   - 两个都在：由原生 TLS 加载结果判断是否损坏/不匹配（损坏同样不自动重配）。
+    /// </summary>
+    private static (bool HasCertFile, bool HasKeyFile) ProbeLocalClientIdentityFiles()
+    {
+        try
+        {
+            return (System.IO.File.Exists(CredStore.CrtPath), System.IO.File.Exists(CredStore.KeyPath));
+        }
+        catch
+        {
+            // 连路径都取不到：按"状态不明、有残留"处理，绝不自动重配
+            return (true, false);
+        }
+    }
+
+    /// <summary>
+    /// 配对/验真成功后把这台电脑写进 hosts.json，并重建卡片（显示名优先用主机自己报的 hostname）。
+    /// 同时记录主机证书指纹：同一个域名/端口后面可能挂不同机器（FRP 映射），连接时要校验。
+    /// </summary>
+    /// <param name="serverCertPem">刚完成 PIN 配对时 Pairing 返回的服务器证书（已经过 PIN 挑战验证）。</param>
+    /// <param name="verifiedPin">
+    /// 已配对探测成功时实际用于校验对端的指纹：hosts.json 里的持久记录，或本次探测临时借用的唯一旧指纹。
+    /// 它已经通过了严格指纹校验，才会用于按"指纹 + 端口"合并别名/记录指纹。
+    /// </param>
+    private async Task AddHostAfterPairingAsync(
+        string address, int port = 47989, string? serverCertPem = null, string? verifiedPin = null,
+        CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(address))
         {
             return;
         }
 
+        // 主机指纹只信任两种来源：
+        //   1) 刚完成 PIN 配对：CertFingerprint(serverCertPem)（服务器证书由 PIN 挑战验证过）；
+        //   2) 已配对探测成功：上面提到的 verifiedPin（严格校验过对端证书）。
+        // 探测失败时对端"此刻出示的证书"绝不会被拿来当新指纹。
+        // 统一规范化成 64 位小写 hex；不合法的旧记录值不传给 HostStore（避免它抛参数异常）。
+        var fp = NormalizeFingerprint(CertFingerprint(serverCertPem));
+        if (fp.Length == 0)
+        {
+            fp = NormalizeFingerprint(verifiedPin);
+        }
+
         var name = await HostApi.GetHostnameAsync(address, port);
-        var added = HostStore.AddOrUpdate(_hosts, address, name, port);
-        HostStore.Save(_hosts);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            // 等明文 /serverinfo 期间用户已取消/关闭对话框：不写 hosts.json、不重建卡片
+            PairingLog($"host list 写入已取消（对话框已关闭）：{address}:{port}");
+            return;
+        }
+
+        if (fp.Length == 0)
+        {
+            throw new InvalidOperationException("没有可保存的已验证主机指纹。");
+        }
+        var added = HostStore.AddOrUpdate(_hosts, address, name, port, verifiedPin: fp);
+        if (!HostStore.Save(_hosts))
+        {
+            _hosts = HostStore.Load();
+            BuildDeviceCards();
+            throw new InvalidOperationException("请检查本地数据目录的写入权限和磁盘空间。");
+        }
+
         BuildDeviceCards();
         PairingLog($"host list {(added ? "+" : "~")} {address}:{port}（{name ?? "未知主机名"}）");
 
-        var fp = CertFingerprint(serverCertPem);
         if (fp.Length > 0)
         {
-            HostStore.SetServerCertFingerprint(_hosts, address, port, fp);
-            HostStore.Save(_hosts);
             PairingLog($"host cert pin {address}:{port} = {fp[..16]}…");
         }
+    }
+
+    /// <summary>把指纹规范化为 64 位小写 hex；不合法（空/长度不对/非十六进制）返回空串。</summary>
+    private static string NormalizeFingerprint(string? value)
+    {
+        var fp = (value ?? string.Empty).Trim().ToLowerInvariant();
+        if (fp.Length != 64 || !fp.All(Uri.IsHexDigit))
+        {
+            return string.Empty;
+        }
+
+        return fp;
     }
 
     /// <summary>PEM 证书 → SHA256 指纹（hex 小写）；无效返回空串。</summary>
@@ -2824,27 +3447,24 @@ public sealed partial class MainWindow : Window
     private async Task<(bool Success, string Message, string? ServerCertPem)> RunPairingAsync(
         string host, string pin, int httpPort = 47989, CancellationToken cancellationToken = default)
     {
-        var baseDir = AppContext.BaseDirectory;
-        var uniqueIdPath = CredStore.UidPath;
-
-        // 读现有 uid 即可：uid 缺失或证书是新的，PairAsync 内部会生成并写回
+        // 共享身份的稳定 uid：已有就原样用；缺 uid/新证书由 CredStore 和 PairAsync 负责成组落盘。
+        // 不再在这里删 uid、换 uid 或传空串（取消/失败都不得动共享身份）。
         string uniqueId;
         try
         {
-            uniqueId = System.IO.File.Exists(uniqueIdPath)
-                ? System.IO.File.ReadAllText(uniqueIdPath).Trim()
-                : string.Empty;
+            uniqueId = CredStore.GetOrCreateUid();
         }
-        catch
+        catch (Exception ex)
         {
-            uniqueId = string.Empty;
+            PairingLog($"读取本机客户端身份失败：{ex.GetType().Name}: {ex.Message}");
+            return (false, "读取本机客户端配对身份失败：" + ex.Message, null);
         }
 
         Pairing.Result result;
         try
         {
-            // 配对阶段还没有主机证书 pin（身份靠 PIN 挑战），临时允许未 pin 的 HTTPS 请求
-            NativeTls.AllowUnpinned = true;
+            // 阶段 5 的 HTTPS 对端指纹由 Pairing 内部用 PIN 挑战已验证的服务器证书做逐请求固定
+            // （NativeTls.TryGet 的 expectedPin），这里不再设置任何全局"允许未 pin"开关。
             result = await Pairing.PairAsync(
                 host,
                 pin,
@@ -2859,10 +3479,6 @@ public sealed partial class MainWindow : Window
         {
             PairingLog("配对已被用户取消");
             return (false, "已取消", null);
-        }
-        finally
-        {
-            NativeTls.AllowUnpinned = false;
         }
 
         // 主机对同一个 uniqueid 只保留一个"等待 PIN"的会话，上一次没完成时再配对会 409。
@@ -2883,20 +3499,23 @@ public sealed partial class MainWindow : Window
             return (false, "主机端还有未完成的配对请求（或 PIN 和请求对不上）。请等 1 分钟让主机超时，或重启主机上的 Sunshine 后再试", null);
         }
 
-        PairingLog($"result host={host} port={httpPort} pin={pin} success={result.Success} message={result.Message}");
+        // 诊断日志不写明文 PIN（PIN 只在配对对话框里给用户看）
+        PairingLog($"result host={host} port={httpPort} success={result.Success} message={result.Message}");
         return (result.Success, result.Message, result.ServerCertPem);
     }
 
     /// <summary>ML_PAIR=&lt;host&gt; [ML_PAIR_PIN=1234]：不点界面，直接配对，结束后退出（脚本用）。</summary>
     private async Task RunHeadlessPairingAsync(string host)
     {
-        var pin = Environment.GetEnvironmentVariable("ML_PAIR_PIN");
-        if (string.IsNullOrWhiteSpace(pin) || pin.Length != 4 || !int.TryParse(pin, out _))
-        {
-            pin = RandomNumberGenerator.GetInt32(0, 10000).ToString("D4");
-        }
+        var requestedPin = Environment.GetEnvironmentVariable("ML_PAIR_PIN");
+        var hasRequestedPin = !string.IsNullOrWhiteSpace(requestedPin) &&
+                              requestedPin.Length == 4 && int.TryParse(requestedPin, out _);
+        var pin = hasRequestedPin
+            ? requestedPin!
+            : RandomNumberGenerator.GetInt32(0, 10000).ToString("D4");
 
-        PairingLog($"headless start host={host} pin={pin}");
+        // 诊断日志不写明文 PIN：headless 脚本需要可复现的 PIN 时用 ML_PAIR_PIN 指定，由调用方自己保管。
+        PairingLog($"headless start host={host} pinSource={(hasRequestedPin ? "ML_PAIR_PIN" : "random")}（PIN 不写日志）");
 
         var (success, message, _) = await RunPairingAsync(host, pin);
         PairingLog($"headless done success={success} message={message}");
@@ -2912,8 +3531,20 @@ public sealed partial class MainWindow : Window
     /// <summary>ML_TLS_TEST=&lt;host&gt;：只验客户端证书 + HTTPS，结束退出。</summary>
     private async Task RunTlsProbeAsync(string host)
     {
-        var baseDir = AppContext.BaseDirectory;
-        var uniqueId = System.IO.File.ReadAllText(CredStore.UidPath).Trim();
+        // 用共享身份的稳定 uid（自带缺失兜底，不再直接读文件导致缺文件异常）
+        string uniqueId;
+        try
+        {
+            uniqueId = CredStore.GetOrCreateUid();
+        }
+        catch (Exception ex)
+        {
+            PairingLog("tls probe: 读取本机客户端身份失败 " + ex.Message);
+            await Task.Delay(200);
+            DispatcherQueue.TryEnqueue(() => Application.Current.Exit());
+            return;
+        }
+
         var result = await Pairing.ProbeTlsAsync(
             host,
             CredStore.CrtPath,
@@ -3583,6 +4214,15 @@ public sealed partial class MainWindow : Window
         RefreshHostsPanel.Visibility = ReferenceEquals(incoming, ComputersPage) ? Visibility.Visible : Visibility.Collapsed;
         incoming.Visibility = Visibility.Visible;
         AnimatePageIn(incoming);
+
+        if (!ReferenceEquals(incoming, ComputersPage))
+        {
+            CancelLanDiscovery();   // 离页即停，不让隐藏页面收到迟到的发现结果。
+        }
+        else if (!ReferenceEquals(outgoing, ComputersPage))
+        {
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => StartLanDiscovery());
+        }
 
         // 设置页是延后测量的：等布局跑完一帧再刷新滚动范围
         if (ReferenceEquals(incoming, SettingsHost))

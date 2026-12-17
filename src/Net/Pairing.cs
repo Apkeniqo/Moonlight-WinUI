@@ -31,42 +31,106 @@ internal static class Pairing
     private static string DeviceName =>
         string.IsNullOrWhiteSpace(Environment.MachineName) ? "Moonlight" : Environment.MachineName;
 
-    /// <summary>
-    /// 确保客户端证书存在（不存在就生成一对新的自签名证书）。
-    /// 返回 true 表示这次是**新生成**的——调用方必须同时换一个新的 uniqueid：
-    /// 主机端认的是证书，证书换了但 uid 没换时，主机仍会当成已配对、跳过 PIN。
-    /// </summary>
-    private static bool EnsureClientCertificate(string certPath, string keyPath)
+    private enum IdentityPreparation
     {
-        if (System.IO.File.Exists(certPath) && System.IO.File.Exists(keyPath))
+        Existing,
+        Created,
+        Invalid,
+    }
+
+    private sealed record PreparedIdentity(IdentityPreparation State, string UniqueId, string Error);
+
+    /// <summary>
+    /// 准备客户端身份（证书、私钥、uid 三者同目录）。
+    ///   - 已有证书+私钥：只校验是否匹配；匹配就沿用，绝不因为 uid 缺失/参数变化而重新生成证书；
+    ///     不匹配/损坏则报错并保留原文件（不覆盖、不轮换）。缺 uid 时由 CredStore 生成并原子落盘，之后稳定。
+    ///   - 只有证书或只有私钥（残缺身份）：报错并保留原文件，不生成新文件去覆盖；
+    ///   - 两者都不存在：生成新证书+私钥+全新 uid，通过 CredStore 成组安全落盘。
+    /// 返回的 UniqueId 始终非空。
+    /// </summary>
+    private static PreparedIdentity PrepareClientIdentity(string certPath, string keyPath, string? uniqueId)
+    {
+        var dir = System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(certPath));
+        var keyDir = System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(keyPath));
+        if (string.IsNullOrEmpty(dir) || !string.Equals(dir, keyDir, StringComparison.OrdinalIgnoreCase))
         {
-            return false;
+            return new PreparedIdentity(IdentityPreparation.Invalid, string.Empty,
+                "客户端证书与私钥必须位于同一目录");
         }
 
-        var dir = System.IO.Path.GetDirectoryName(certPath);
-        if (!string.IsNullOrEmpty(dir))
+        var certExists = System.IO.File.Exists(certPath);
+        var keyExists = System.IO.File.Exists(keyPath);
+
+        if (certExists || keyExists)
         {
-            System.IO.Directory.CreateDirectory(dir);
+            if (!certExists || !keyExists)
+            {
+                return new PreparedIdentity(IdentityPreparation.Invalid, string.Empty,
+                    "客户端配对身份不完整（client.crt / client.key 只剩其中一个），已保留原文件；请先备份，再手动清理后重新配对");
+            }
+
+            string certPem;
+            string keyPem;
+            try
+            {
+                certPem = System.IO.File.ReadAllText(certPath);
+                keyPem = System.IO.File.ReadAllText(keyPath);
+            }
+            catch (Exception ex)
+            {
+                return new PreparedIdentity(IdentityPreparation.Invalid, string.Empty,
+                    "读取客户端证书失败：" + ex.Message);
+            }
+
+            if (!CredStore.IsMatchingKeyPair(certPem, keyPem))
+            {
+                return new PreparedIdentity(IdentityPreparation.Invalid, string.Empty,
+                    "客户端证书与私钥不匹配或已损坏，已保留原文件、不会自动轮换；请先备份，再手动清理后重新配对");
+            }
+
+            // 证书有效：沿用；只补稳定 uid（已有非空 uid 时原样返回，不轮换）
+            var stableUid = CredStore.GetOrCreateUidForVerifiedIdentity(dir, uniqueId);
+            return new PreparedIdentity(IdentityPreparation.Existing, stableUid, string.Empty);
         }
 
-        using var rsa = System.Security.Cryptography.RSA.Create(2048);
-        var request = new System.Security.Cryptography.X509Certificates.CertificateRequest(
-            "CN=Moonlight For PC",
-            rsa,
-            System.Security.Cryptography.HashAlgorithmName.SHA256,
-            System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        // 既没有证书也没有私钥：可以新建。目录里若只有旧安装包留下的孤立 uniqueid.txt，
+        // 新证书一律配全新 uid（由 CredStore 成组替换并支持失败还原），不阻止首次配对。
+        var newUid = CredStore.NewUniqueId();
+        try
+        {
+            using var rsa = RSA.Create(2048);
+            var request = new CertificateRequest(
+                "CN=Moonlight For PC",
+                rsa,
+                HashAlgorithmName.SHA256,
+                RSASignaturePadding.Pkcs1);
 
-        using var cert = request.CreateSelfSigned(
-            DateTimeOffset.Now.AddDays(-1),
-            DateTimeOffset.Now.AddYears(10));
+            using var cert = request.CreateSelfSigned(
+                DateTimeOffset.Now.AddDays(-1),
+                DateTimeOffset.Now.AddYears(10));
 
-        System.IO.File.WriteAllText(certPath, cert.ExportCertificatePem());
-        System.IO.File.WriteAllText(keyPath, rsa.ExportPkcs8PrivateKeyPem());
-        return true;
+            var certPem = cert.ExportCertificatePem();
+            var keyPem = rsa.ExportPkcs8PrivateKeyPem();
+            if (!CredStore.IsMatchingKeyPair(certPem, keyPem))
+            {
+                return new PreparedIdentity(IdentityPreparation.Invalid, string.Empty,
+                    "生成客户端证书失败：新证书与私钥不匹配");
+            }
+
+            // 新证书必须配新 uid（主机端认证书；证书换了 uid 没换会被当成同一台已配对设备）。
+            // 成组安全落盘；目录里若已有证书或私钥则拒绝覆盖，由 CredStore 抛出异常。
+            CredStore.WriteNewIdentity(certPath, keyPath, certPem, keyPem, newUid);
+            return new PreparedIdentity(IdentityPreparation.Created, newUid, string.Empty);
+        }
+        catch (Exception ex)
+        {
+            return new PreparedIdentity(IdentityPreparation.Invalid, string.Empty,
+                "生成并保存客户端证书失败：" + ex.Message);
+        }
     }
 
     /// <summary>生成一个 16 位十六进制设备 ID（和原有格式一致）。</summary>
-    internal static string NewUniqueId() => Guid.NewGuid().ToString("N")[..16];
+    internal static string NewUniqueId() => CredStore.NewUniqueId();
 
     /// <summary>完整配对流程。host 可以是主机名或 IP；httpPort 是主机的 HTTP 端口（默认 47989，HTTPS 取 -5）。</summary>
     public static async Task<Result> PairAsync(
@@ -91,35 +155,17 @@ internal static class Pairing
             return new Result(false, "PIN 必须是 4 位数字", null);
         }
 
-        // 证书不存在时先自动生成（删除电脑会清掉证书，目的是让主机端重新要求 PIN）
-        bool certificateRenewed;
-        try
+        // 身份准备：已有完整且匹配的证书/私钥沿用（缺 uid 只补稳定 uid，不轮换证书）；
+        // 残缺/损坏/不匹配保留原文件并报错；只有证书和私钥都不存在时才新建，新证书配新 uid 并成组安全落盘。
+        var identity = PrepareClientIdentity(certPath, keyPath, uniqueId);
+        if (identity.State == IdentityPreparation.Invalid)
         {
-            certificateRenewed = EnsureClientCertificate(certPath, keyPath);
-        }
-        catch (Exception ex)
-        {
-            return new Result(false, "生成客户端证书失败：" + ex.Message, null);
+            return new Result(false, identity.Error, null);
         }
 
-        // 新证书必须配新 uid：主机认证书，证书换了但 uid 没换会被当成同一台已配对设备。
-        // uid 为空（比如取消配对时被作废）也要现场生成一个。
-        if (certificateRenewed || string.IsNullOrWhiteSpace(uniqueId))
+        uniqueId = identity.UniqueId;
+        if (identity.State == IdentityPreparation.Created)
         {
-            uniqueId = NewUniqueId();
-            try
-            {
-                var uidDir = System.IO.Path.GetDirectoryName(certPath);
-                if (!string.IsNullOrEmpty(uidDir))
-                {
-                    System.IO.File.WriteAllText(System.IO.Path.Combine(uidDir, "uniqueid.txt"), uniqueId);
-                }
-            }
-            catch
-            {
-                // 写不进去就用内存里的新 uid，本次配对仍然有效
-            }
-
             Log($"新证书配新 uid：{uniqueId}");
         }
 
@@ -230,6 +276,19 @@ internal static class Pairing
                     return await FailAsync(shortHttp, httpBase, uid, "PIN 不正确", log).ConfigureAwait(false);
                 }
 
+                // 到这里 serverCert 已被 PIN 挑战证明是本次用户确认的那台主机。记录它的 DER SHA-256（小写 hex），
+                // 阶段 5 的 HTTPS 必须严格固定到这张证书（原生 OpenSSL 与 SChannel 回退同样校验）。
+                var serverPin = CertSha256(serverCert);
+
+                // 已知主机重配时不能绕过已存指纹：hosts.json 里该主机已保存的指纹必须与之一致。
+                // 不一致时在提交客户端配对密钥（阶段 4）之前就拒绝，不覆盖已存指纹。
+                var storedPinError = CheckStoredServerPin(host, httpPort, serverPin);
+                if (storedPinError.Length > 0)
+                {
+                    Log("stage3: " + storedPinError);
+                    return await FailAsync(shortHttp, httpBase, uid, storedPinError, log).ConfigureAwait(false);
+                }
+
                 // ---------------- 阶段 4：客户端配对密钥 ----------------
                 byte[] clientSignature;
                 using (var clientRsa = clientCert.GetRSAPrivateKey())
@@ -255,7 +314,7 @@ internal static class Pairing
 
                 // ---------------- 阶段 5：HTTPS 收尾 ----------------
                 Log("stage5: HTTPS pairchallenge");
-                var x5 = await PairChallengeAsync(host, httpsPort, BuildChallengeQuery(uid), certPath, keyPath, cancellationToken).ConfigureAwait(false);
+                var x5 = await PairChallengeAsync(host, httpsPort, BuildChallengeQuery(uid), certPath, keyPath, serverPin, cancellationToken).ConfigureAwait(false);
                 if (!CheckStatus(x5, out var status5) || XmlValue(x5, "paired") != "1")
                 {
                     // 别调 unpair：阶段 4 主机已经收下证书，清会话会把刚建立的配对撤销
@@ -328,24 +387,134 @@ internal static class Pairing
     private static string BuildChallengeQuery(string uid) =>
         $"pair?uniqueid={uid}&uuid={uid}&devicename={DeviceName}&updateState=1&phrase=pairchallenge";
 
-    private static async Task<XDocument> PairChallengeAsync(
-        string host, int httpsPort, string query5, string certPath, string keyPath, CancellationToken ct)
+    /// <summary>证书 DER 的 SHA-256（64 位小写 hex）。</summary>
+    private static string CertSha256(X509Certificate2 cert) =>
+        Convert.ToHexString(SHA256.HashData(cert.RawData)).ToLowerInvariant();
+
+    /// <summary>把已保存的指纹规范化成小写 hex（去空白、冒号和连字符）；空/无效返回空串。</summary>
+    private static string NormalizePin(string? stored)
     {
+        if (string.IsNullOrWhiteSpace(stored))
+        {
+            return string.Empty;
+        }
+
+        var sb = new StringBuilder(stored.Length);
+        foreach (var ch in stored)
+        {
+            if (ch == ':' || ch == '-' || char.IsWhiteSpace(ch))
+            {
+                continue;
+            }
+
+            sb.Append(char.ToLowerInvariant(ch));
+        }
+
+        return sb.ToString();
+    }
+
+    private static bool IsSha256Hex(string? value)
+    {
+        if (value is null || value.Length != 64)
+        {
+            return false;
+        }
+
+        foreach (var ch in value)
+        {
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool CertificateMatchesPin(X509Certificate2 certificate, string expectedPin)
+    {
+        try
+        {
+            var actual = CertSha256(certificate);
+            return CryptographicOperations.FixedTimeEquals(
+                Encoding.ASCII.GetBytes(actual),
+                Encoding.ASCII.GetBytes(expectedPin));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 重配已知主机时不能绕过已存指纹：hosts.json（地址主名或别名）里该主机在**本次 HTTP 端口**上的已存指纹
+    /// 必须与本次 PIN 验证过的 serverCert 指纹一致，否则拒绝继续（不覆盖已存 pin、不提交客户端密钥）。
+    /// HostStore 存的是 HTTP 端口，只按传入的 httpPort 精确匹配，绝不猜测 https / ±5 端口（相邻端口可能是不同设备）。
+    /// 没有已存指纹（首次配对/老记录）则通过，后续由 PIN 验证出的指纹严格固定本次请求并由上层保存。
+    /// 返回空串表示没有已存指纹或一致；否则返回错误说明。
+    /// </summary>
+    private static string CheckStoredServerPin(string host, int httpPort, string verifiedPin)
+    {
+        try
+        {
+            var hosts = HostStore.Load();
+            var entryPin = NormalizePin(HostStore.FindByAddress(hosts, host, httpPort)?.ServerCertSha256);
+            if (entryPin.Length > 0 && !string.Equals(entryPin, verifiedPin, StringComparison.Ordinal))
+            {
+                return "主机证书指纹与本机已保存的不一致（可能不是原来那台主机）；已保留原有指纹，未继续配对";
+            }
+
+            return string.Empty;
+        }
+        catch (Exception ex)
+        {
+            return "核对已保存的主机证书指纹失败，已拒绝继续：" + ex.Message;
+        }
+    }
+
+    /// <summary>
+    /// 阶段 5 收尾：只信任本次 PIN 挑战已验证的 serverCert 指纹（expectedPin，64 位小写 hex）。
+    /// 原生 OpenSSL 与 SChannel 回退都严格固定到此指纹，且都不跟随重定向。
+    /// </summary>
+    private static async Task<XDocument> PairChallengeAsync(
+        string host, int httpsPort, string query5, string certPath, string keyPath, string expectedPin, CancellationToken ct)
+    {
+        // 没有经过 PIN 验证的指纹就绝不发收尾请求（fail closed），杜绝回退到“接受任意证书”
+        if (!IsSha256Hex(expectedPin))
+        {
+            throw new InvalidOperationException("缺少 PIN 验证过的服务器证书指纹，拒绝收尾请求");
+        }
+
         // 首选原生 OpenSSL：不碰证书库，低完整性进程也能用（见 PROGRESS.md §8）
-        if (NativeTls.TryGet(host, httpsPort, "/" + query5, certPath, keyPath, out var body, out _))
+        // expectedPin 非空 = 仅本次严格固定到该指纹（不读、不修改 hosts.json 的已存 pin）
+        if (NativeTls.TryGet(host, httpsPort, "/" + query5, certPath, keyPath,
+                out var body, out _, expectedPin: expectedPin))
         {
             return XDocument.Parse(body);
         }
 
         // 回退：SChannel（需要把私钥持久化进用户证书库；应用在 Low IL 下会失败）
+        // 与原生路径同一标准：仅接受指纹完全相等的对端证书（DER SHA-256），并禁止自动跟随重定向。
         using var handler = new HttpClientHandler
         {
             ClientCertificateOptions = ClientCertificateOption.Manual,
-            ServerCertificateCustomValidationCallback = (_, _, _, _) => true,
+            ServerCertificateCustomValidationCallback = (_, certificate, _, _) =>
+                certificate is not null && CertificateMatchesPin(certificate, expectedPin),
+            AllowAutoRedirect = false,
         };
         handler.ClientCertificates.Add(LoadTlsClientCert(certPath, keyPath));
         using var https = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
         using var response = await https.GetAsync($"https://{host}:{httpsPort}/{query5}", ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            // 3xx 绝不跟随：按状态码失败返回，交给调用方走“收尾阶段失败”
+            var code = (int)response.StatusCode;
+            return new XDocument(new XElement(
+                "root",
+                new XAttribute("status_code", code.ToString()),
+                new XAttribute("status_message", code is >= 300 and < 400 ? "重定向已拒绝" : response.ReasonPhrase ?? "请求失败")));
+        }
+
         var fallbackBody = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         return XDocument.Parse(fallbackBody);
     }

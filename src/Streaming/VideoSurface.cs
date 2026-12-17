@@ -907,9 +907,9 @@ public sealed class VideoSurface : IDisposable
         var dir = AppContext.BaseDirectory;
         var cert = CredStore.CrtPath;
         var key = CredStore.KeyPath;
-        var uidFile = CredStore.UidPath;
 
-        var uid = File.Exists(uidFile) ? File.ReadAllText(uidFile).Trim() : "5325b8a3fdd68731";
+        // 稳定的客户端 UID（和配对/HTTP 请求用的是同一份身份，缺失时由 CredStore 创建并写回）。
+        var uid = CredStore.GetOrCreateUid();
 
         int rc = MS_Init(cert, key, uid);
         if (rc != 0)
@@ -922,6 +922,8 @@ public sealed class VideoSurface : IDisposable
         // 0=SDR 1=HDR10/PQ 2=HLG；同样要在 MS_Start 之前
         MS_SetHdrMode(hdrMode);
 
+        // 原生计数由 MS_Start 重置；下一次 Render 采样前也不能复用旧帧数。
+        DecodedFrames = 0;
         var rc2 = MS_Start(host, width, height, fps, bitrateKbps, appId, httpPort, serverCertSha256 ?? string.Empty);
 
         // 起来之后把渲染泵交给 native 专用线程（UI 线程驱动实测只能到 ~85fps）
@@ -1026,11 +1028,14 @@ public sealed class VideoSurface : IDisposable
 
     public void Dispose()
     {
-        SetNativeRenderThread(false, 0);
+        StopStream();
+        DisposeAfterStop();
+    }
 
+    internal void DisposeAfterStop()
+    {
         if (_initialized)
         {
-            MS_Stop();   // 关窗口时把主机的会话也收掉
             ML_Close();
             _initialized = false;
         }

@@ -11,6 +11,8 @@
 //              char* bodyOut, int bodyCap,
 //              char* errOut, int errCap);
 //   returns body length on success, -1 on failure (errOut gets a message).
+//   void PT_SetPinnedCert(const char* sha256Hex);
+//   (sets the calling thread's pin for the next request; requests without a pin fail closed)
 
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -19,6 +21,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -53,22 +56,37 @@ namespace
         std::snprintf(buffer, (size_t)capacity, "%s", message.c_str());
     }
 
-    SSL_CTX* g_context = nullptr;
-    std::string g_contextKey;
-    bool g_wsaReady = false;
+    // pin 与握手结果按线程隔离：并发请求（UI 线程、Task.Run 拉封面/应用列表/探测等）
+    // 各自设置本次 pin，VerifyPinnedCert 只读当前握手线程的状态，绝不跨线程串用。
+    // SSL_CTX 不做任何持久缓存（既不是全局，也不是 thread_local）：每个请求用 RAII
+    // 现场创建、结束自动释放。线程退出不会泄漏裸指针；同路径证书删除重建后也不会
+    // 继续复用旧上下文。
+    //
+    // 主机证书 pin（hex 小写 SHA256）。空 = 没有 pin：任何请求入口都直接失败关闭，
+    // 不存在"允许未 pin"的放行入口。同一域名/端口后面可能挂不同机器（FRP 端口映射），
+    // 不校验会连到没配对过的那台。
+    thread_local std::string g_pinnedCertSha256;
 
-    // 主机证书 pin（hex 小写 SHA256）。空 = 未记录；是否放行由 g_allowUnpinned 决定。
-    // 同一域名/端口后面可能挂不同机器（FRP 端口映射），不校验会连到没配对过的那台。
-    std::string g_pinnedCertSha256;
+    // 本次握手是否因指纹不一致（或取不到对端证书/摘要）被 VerifyPinnedCert 拒绝，
+    // 用来把 OpenSSL 的泛化握手失败翻译成明确的 "certificate pin mismatch"。
+    thread_local bool g_pinMismatch = false;
 
-    // 配对阶段专用：此时还没有 pin，身份靠 PIN 挑战证明，允许未 pin 的请求。
-    // 其它请求默认严格：没有 pin 直接拒绝，避免老记录"静默不校验"。
-    bool g_allowUnpinned = false;
+    // Winsock 只初始化一次，跨线程安全。
+    std::once_flag g_wsaOnce;
+    bool g_wsaOk = false;
 
     int VerifyPinnedCert(int preverify, X509_STORE_CTX* ctx)
     {
         (void)preverify;
+        // 缺 pin 在 PrepareRequestPolicy 就已拒绝，正常不会走到握手；这里仍然失败关闭。
         if (g_pinnedCertSha256.empty())
+        {
+            g_pinMismatch = true;
+            return 0;
+        }
+
+        // 只比对叶子（服务器）证书的 pin；链上其它证书不参与，避免带中间证书时误判。
+        if (X509_STORE_CTX_get_error_depth(ctx) != 0)
         {
             return 1;
         }
@@ -76,6 +94,7 @@ namespace
         X509* cert = X509_STORE_CTX_get_current_cert(ctx);
         if (!cert)
         {
+            g_pinMismatch = true;
             return 0;
         }
 
@@ -83,6 +102,7 @@ namespace
         unsigned int mdLen = 0;
         if (X509_digest(cert, EVP_sha256(), md, &mdLen) != 1 || mdLen == 0)
         {
+            g_pinMismatch = true;
             return 0;
         }
 
@@ -95,80 +115,156 @@ namespace
             hex += byte;
         }
 
-        return g_pinnedCertSha256 == hex ? 1 : 0;
+        if (g_pinnedCertSha256 == hex)
+        {
+            return 1;
+        }
+
+        g_pinMismatch = true;
+        return 0;
     }
 
     bool EnsureWinsock(std::string& error)
     {
-        if (g_wsaReady)
+        std::call_once(g_wsaOnce, []()
         {
-            return true;
-        }
+            WSADATA data = {};
+            g_wsaOk = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+        });
 
-        WSADATA data = {};
-        if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
+        if (!g_wsaOk)
         {
             error = "WSAStartup failed";
             return false;
         }
 
-        g_wsaReady = true;
         return true;
     }
 
-    bool EnsureContext(const char* certPath, const char* keyPath, std::string& error)
+    // SSL_CTX 的 RAII 包装：所在作用域（一次请求 / 一次流式下载的打开）结束时自动释放。
+    // PT_DownloadOpen 成功返回后，SSL 对象自己持有 ctx 的引用（SSL_new 会 up_ref），
+    // 关闭流时 SSL_free 释放最后一份引用，不受这里离开作用域影响。
+    struct SslCtx
     {
-        // 缓存键必须包含证书/私钥的修改时间：删除电脑会重建同名的证书文件，
-        // 只按路径做键的话会一直复用旧 SSL_CTX（旧证书）—— 配对收尾阶段 HTTPS
-        // 就会带着旧证书去，主机回 401 Certificate verification failed。
-        auto fileStamp = [](const char* path) -> long long {
-            WIN32_FILE_ATTRIBUTE_DATA data = {};
-            if (path != nullptr && GetFileAttributesExA(path, GetFileExInfoStandard, &data))
+        SSL_CTX* ptr = nullptr;
+
+        SslCtx() = default;
+        SslCtx(const SslCtx&) = delete;
+        SslCtx& operator=(const SslCtx&) = delete;
+        ~SslCtx()
+        {
+            if (ptr != nullptr)
             {
-                return ((long long)data.ftLastWriteTime.dwHighDateTime << 32) |
-                       (long long)data.ftLastWriteTime.dwLowDateTime;
+                SSL_CTX_free(ptr);
             }
-            return 0;
-        };
-
-        std::string key = std::string(certPath) + "|" + std::to_string(fileStamp(certPath)) +
-                          "|" + keyPath + "|" + std::to_string(fileStamp(keyPath));
-        if (g_context != nullptr && g_contextKey == key)
-        {
-            return true;
         }
 
-        if (g_context != nullptr)
-        {
-            SSL_CTX_free(g_context);
-            g_context = nullptr;
-        }
+        SSL_CTX* get() const { return ptr; }
+    };
 
-        g_context = SSL_CTX_new(TLS_client_method());
-        if (g_context == nullptr)
+    // 每个请求现场创建自己的 SSL_CTX，并从磁盘加载当前的客户端证书/私钥。
+    // 不做任何跨请求缓存：同路径证书被删除/重建后立刻生效，不会带着旧证书去握手
+    // （历史上因此出过 401 Certificate verification failed）。
+    // 失败路径由 SslCtx 析构自动释放，不会泄漏。
+    bool CreateContext(const char* certPath, const char* keyPath, SslCtx& ctx, std::string& error)
+    {
+        ctx.ptr = SSL_CTX_new(TLS_client_method());
+        if (ctx.ptr == nullptr)
         {
             error = "SSL_CTX_new: " + SslError();
             return false;
         }
 
-        if (SSL_CTX_use_certificate_file(g_context, certPath, SSL_FILETYPE_PEM) != 1)
+        if (SSL_CTX_use_certificate_file(ctx.ptr, certPath, SSL_FILETYPE_PEM) != 1)
         {
             error = "load client certificate: " + SslError();
             return false;
         }
 
-        if (SSL_CTX_use_PrivateKey_file(g_context, keyPath, SSL_FILETYPE_PEM) != 1)
+        if (SSL_CTX_use_PrivateKey_file(ctx.ptr, keyPath, SSL_FILETYPE_PEM) != 1)
         {
             error = "load client key: " + SslError();
             return false;
         }
 
-        // Sunshine 是自签证书：身份靠客户端证书认定，服务端校验关掉
-        SSL_CTX_set_verify(g_context, SSL_VERIFY_NONE, nullptr);
-        SSL_CTX_set_min_proto_version(g_context, TLS1_2_VERSION);
-
-        g_contextKey = key;
+        // Sunshine 是自签证书：身份靠客户端证书认定 + 服务器证书 pin 校验。
+        // 创建时先关掉校验；握手前由 PrepareRequestPolicy 严格设置为 SSL_VERIFY_PEER + VerifyPinnedCert。
+        SSL_CTX_set_verify(ctx.ptr, SSL_VERIFY_NONE, nullptr);
+        SSL_CTX_set_min_proto_version(ctx.ptr, TLS1_2_VERSION);
         return true;
+    }
+
+    // pin 统一成小写十六进制（生成端都是小写；调用方传大写也能正确比较）。
+    std::string NormalizePin(const char* sha256Hex)
+    {
+        std::string pin = (sha256Hex && *sha256Hex) ? sha256Hex : "";
+        for (char& c : pin)
+        {
+            if (c >= 'A' && c <= 'F')
+            {
+                c = (char)(c - 'A' + 'a');
+            }
+        }
+        return pin;
+    }
+
+    // 每次请求开始前，把本次线程的策略严格写进本请求独占的 SSL_CTX：
+    //   pin 为空 → 直接拒绝（缺 pin 失败关闭，没有任何"允许未 pin"的放行入口）；
+    //   有 pin → SSL_VERIFY_PEER + VerifyPinnedCert（回调读的也是本线程的 pin）。
+    // 同时清空上次握手的 pin 不匹配标记和 OpenSSL 错误队列，避免串到本次请求。
+    bool PrepareRequestPolicy(SSL_CTX* ctx, std::string& error)
+    {
+        g_pinMismatch = false;
+        ERR_clear_error();
+
+        if (g_pinnedCertSha256.empty())
+        {
+            error = "no pinned certificate for host (pair it first)";
+            return false;
+        }
+
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, VerifyPinnedCert);
+        return true;
+    }
+
+    // 严格解析 HTTP 状态行：只接受 "HTTP/1.<digit> <三位状态码>"（可再跟空格 + 原因短语）。
+    // 不用 atoi：像 "HTTP/1.1 4010" / "HTTP/1.1 0401" 这类必须判为非法，而不是被截成 401。
+    // 非法返回 -1。
+    int ParseHttpStatusLine(const std::string& text)
+    {
+        const size_t lineEnd = text.find("\r\n");
+        const std::string line = lineEnd == std::string::npos ? text : text.substr(0, lineEnd);
+        if (line.size() < 12)
+        {
+            return -1;
+        }
+
+        if (line.compare(0, 7, "HTTP/1.") != 0)
+        {
+            return -1;
+        }
+
+        const char minor = line[7];
+        if (minor < '0' || minor > '9' || line[8] != ' ')
+        {
+            return -1;
+        }
+
+        const char d0 = line[9];
+        const char d1 = line[10];
+        const char d2 = line[11];
+        if (d0 < '1' || d0 > '5' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9')
+        {
+            return -1;
+        }
+
+        // 三位状态码后只能是行尾或空格（再跟 reason phrase）；"4010" 之类多出来的数字不接受。
+        if (line.size() > 12 && line[12] != ' ')
+        {
+            return -1;
+        }
+
+        return (d0 - '0') * 100 + (d1 - '0') * 10 + (d2 - '0');
     }
 
     bool ConnectSocket(const std::string& host, int port, int timeoutMs, SOCKET& outSocket)
@@ -283,21 +379,20 @@ namespace
             return -1;
         }
 
-        if (!EnsureWinsock(error) || !EnsureContext(certPath, keyPath, error))
+        SslCtx ctx;
+        if (!EnsureWinsock(error) || !CreateContext(certPath, keyPath, ctx, error))
         {
             SetError(errOut, errCap, error);
             return -1;
         }
 
-        // 每次请求前按当前 pin 设校验（SSL_CTX 是复用的，不能只在创建时设一次）
-        if (g_pinnedCertSha256.empty() && !g_allowUnpinned)
+        // 每次请求前严格按本线程的本次 pin 设置校验（SSL_CTX 是本请求独占的）；
+        // 没有 pin → 失败关闭，没有任何例外。
+        if (!PrepareRequestPolicy(ctx.get(), error))
         {
-            SetError(errOut, errCap, "no pinned certificate for host (pair it first)");
+            SetError(errOut, errCap, error);
             return -1;
         }
-        SSL_CTX_set_verify(g_context,
-                           g_pinnedCertSha256.empty() ? SSL_VERIFY_NONE : SSL_VERIFY_PEER,
-                           VerifyPinnedCert);
 
         SOCKET sock = INVALID_SOCKET;
         const int timeoutMs = 15000;
@@ -310,7 +405,7 @@ namespace
         DWORD receiveTimeout = (DWORD)timeoutMs;
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&receiveTimeout, sizeof(receiveTimeout));
 
-        SSL* ssl = SSL_new(g_context);
+        SSL* ssl = SSL_new(ctx.get());
         if (ssl == nullptr)
         {
             SetError(errOut, errCap, "SSL_new: " + SslError());
@@ -324,7 +419,9 @@ namespace
 
         if (SSL_connect(ssl) != 1)
         {
-            SetError(errOut, errCap, "TLS handshake: " + SslError());
+            SetError(errOut, errCap,
+                     g_pinMismatch ? std::string("certificate pin mismatch")
+                                   : "TLS handshake: " + SslError());
             SSL_free(ssl);
             closesocket(sock);
             return -1;
@@ -414,7 +511,22 @@ namespace
             return -1;
         }
 
+        // HTTP 状态行严格解析：只接受合法的 HTTP/1.x 三位状态码；非 2xx 一律按失败返回
+        // （例如 /applist 的 401 必须返回错误 "http status 401"，而不是把错误页当正文交给调用方）。
+        const int status = ParseHttpStatusLine(raw);
+        if (status < 0)
+        {
+            SetError(errOut, errCap, "malformed response (invalid status line)");
+            return -1;
+        }
+        if (status < 200 || status >= 300)
+        {
+            SetError(errOut, errCap, "http status " + std::to_string(status));
+            return -1;
+        }
+
         const std::string body = raw.substr(headerEnd + 4);
+
         if (bodyOut == nullptr || bodyCap <= 0)
         {
             return 0;
@@ -482,17 +594,12 @@ extern "C" __declspec(dllexport) int PT_Request(
                      certPath, keyPath, bodyOut, bodyCap, errOut, errCap);
 }
 
-// 设置主机证书 pin（hex 小写 SHA256；传空串 = 不校验）。
-// 请求前调用，决定下一次（以及之后直到再次设置）请求是否校验对端证书。
+// 设置本线程下一次请求要校验的主机证书 pin（hex SHA256；传空串 = 清除）。
+// 只影响调用线程；每个请求入口在握手前都要求 pin 非空，否则失败关闭，没有放行未 pin 的入口。
 extern "C" __declspec(dllexport) void PT_SetPinnedCert(const char* sha256Hex)
 {
-    g_pinnedCertSha256 = (sha256Hex && *sha256Hex) ? sha256Hex : "";
-}
-
-// 是否允许"没有 pin 也放行"（仅配对阶段用；配对完成后必须关掉）。
-extern "C" __declspec(dllexport) void PT_SetAllowUnpinned(int allow)
-{
-    g_allowUnpinned = allow != 0;
+    g_pinnedCertSha256 = NormalizePin(sha256Hex);
+    g_pinMismatch = false;
 }
 
 // 流式下载到文件（文件传输用）：body 直接追加写盘，不在内存里堆整个文件。
@@ -519,20 +626,18 @@ extern "C" __declspec(dllexport) int PT_DownloadToFile(
         return -1;
     }
 
-    if (!EnsureWinsock(error) || !EnsureContext(certPath, keyPath, error))
+    SslCtx ctx;
+    if (!EnsureWinsock(error) || !CreateContext(certPath, keyPath, ctx, error))
     {
         SetError(errOut, errCap, error);
         return -1;
     }
 
-    if (g_pinnedCertSha256.empty() && !g_allowUnpinned)
+    if (!PrepareRequestPolicy(ctx.get(), error))
     {
-        SetError(errOut, errCap, "no pinned certificate for host (pair it first)");
+        SetError(errOut, errCap, error);
         return -1;
     }
-    SSL_CTX_set_verify(g_context,
-                       g_pinnedCertSha256.empty() ? SSL_VERIFY_NONE : SSL_VERIFY_PEER,
-                       VerifyPinnedCert);
 
     SOCKET sock = INVALID_SOCKET;
     if (!ConnectSocket(host, port, 10000, sock))
@@ -545,7 +650,7 @@ extern "C" __declspec(dllexport) int PT_DownloadToFile(
     DWORD receiveTimeout = 60000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&receiveTimeout, sizeof(receiveTimeout));
 
-    SSL* ssl = SSL_new(g_context);
+    SSL* ssl = SSL_new(ctx.get());
     if (ssl == nullptr)
     {
         SetError(errOut, errCap, "SSL_new: " + SslError());
@@ -559,7 +664,9 @@ extern "C" __declspec(dllexport) int PT_DownloadToFile(
 
     if (SSL_connect(ssl) != 1)
     {
-        SetError(errOut, errCap, "TLS handshake: " + SslError());
+        SetError(errOut, errCap,
+                 g_pinMismatch ? std::string("certificate pin mismatch")
+                               : "TLS handshake: " + SslError());
         SSL_free(ssl);
         closesocket(sock);
         return -1;
@@ -629,13 +736,13 @@ extern "C" __declspec(dllexport) int PT_DownloadToFile(
     const std::string headerText = head.substr(0, headerEnd);
     std::string pendingBody = head.substr(headerEnd + 4);
 
-    int status = -1;
+    const int status = ParseHttpStatusLine(headerText);
+    if (status < 0)
     {
-        const size_t space = headerText.find(' ');
-        if (space != std::string::npos && headerText.size() >= space + 4)
-        {
-            status = atoi(headerText.c_str() + space + 1);
-        }
+        SSL_free(ssl);
+        closesocket(sock);
+        SetError(errOut, errCap, "malformed response (invalid status line)");
+        return -1;
     }
 
     // 失败状态：不再下载正文，直接把状态码交给调用方（404/403/410/416 等有语义）
@@ -798,20 +905,18 @@ extern "C" __declspec(dllexport) void* PT_DownloadOpen(
         return nullptr;
     }
 
-    if (!EnsureWinsock(error) || !EnsureContext(certPath, keyPath, error))
+    SslCtx ctx;
+    if (!EnsureWinsock(error) || !CreateContext(certPath, keyPath, ctx, error))
     {
         SetError(errOut, errCap, error);
         return nullptr;
     }
 
-    if (g_pinnedCertSha256.empty() && !g_allowUnpinned)
+    if (!PrepareRequestPolicy(ctx.get(), error))
     {
-        SetError(errOut, errCap, "no pinned certificate for host (pair it first)");
+        SetError(errOut, errCap, error);
         return nullptr;
     }
-    SSL_CTX_set_verify(g_context,
-                       g_pinnedCertSha256.empty() ? SSL_VERIFY_NONE : SSL_VERIFY_PEER,
-                       VerifyPinnedCert);
 
     auto* st = new DownloadStream();
     if (!ConnectSocket(host, port, 10000, st->sock))
@@ -824,7 +929,7 @@ extern "C" __declspec(dllexport) void* PT_DownloadOpen(
     DWORD receiveTimeout = 60000;
     setsockopt(st->sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&receiveTimeout, sizeof(receiveTimeout));
 
-    st->ssl = SSL_new(g_context);
+    st->ssl = SSL_new(ctx.get());
     if (!st->ssl)
     {
         SetError(errOut, errCap, "SSL_new: " + SslError());
@@ -838,7 +943,9 @@ extern "C" __declspec(dllexport) void* PT_DownloadOpen(
 
     if (SSL_connect(st->ssl) != 1)
     {
-        SetError(errOut, errCap, "TLS handshake: " + SslError());
+        SetError(errOut, errCap,
+                 g_pinMismatch ? std::string("certificate pin mismatch")
+                               : "TLS handshake: " + SslError());
         StreamClose(st);
         return nullptr;
     }
@@ -885,10 +992,16 @@ extern "C" __declspec(dllexport) void* PT_DownloadOpen(
     const std::string head = st->buf.substr(0, headerEnd);
     st->buf.erase(0, headerEnd + 4);
 
-    const size_t space = head.find(' ');
-    st->status = (space != std::string::npos) ? atoi(head.c_str() + space + 1) : -1;
+    st->status = ParseHttpStatusLine(head);
     st->chunked = head.find("Transfer-Encoding: chunked") != std::string::npos ||
                   head.find("transfer-encoding: chunked") != std::string::npos;
+
+    if (st->status < 0)
+    {
+        SetError(errOut, errCap, "malformed response (invalid status line)");
+        StreamClose(st);
+        return nullptr;
+    }
 
     if (st->status != 200 && st->status != 206)
     {
