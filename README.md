@@ -9,6 +9,7 @@ WinUI 3 界面 + 原生 Win32 渲染窗口
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
+[![CI build](https://github.com/Apkeniqo/Moonlight-WinUI/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/Apkeniqo/Moonlight-WinUI/actions/workflows/build.yml)
 
 [下载安装包](https://github.com/Apkeniqo/Moonlight-WinUI/releases/latest) · [问题反馈](https://github.com/Apkeniqo/Moonlight-WinUI/issues) · [更新日志](https://github.com/Apkeniqo/Moonlight-WinUI/releases)
 
@@ -177,15 +178,15 @@ MoonlightForPC-Setup-1.1.80.exe /silent /dir="D:\Apps\Moonlight For PC"
 - Visual Studio 2022+（.NET 桌面开发 + 使用 C++ 的桌面开发 + Windows SDK）
 - .NET 8 SDK
 - CMake（编译 `moonlight-common-c` 时使用，VS 安装目录自带）
-- PyroWave（可选，实验性帧内编码）：源码树放到仓库同级的 `_pyrowave`，或从 CI 依赖包解压；不装也能构建（`build-native.bat` 需要它，见下方 CI 说明）
+- PyroWave（构建原生层所需，实验性帧内编码）：源码树默认位于本仓库的 `deps\pyrowave`，可从 CI 使用的依赖包解压，也可以用 `PYROWAVE_ROOT` 指向已有源码树；缺少源码树时 `build-native.bat` 会失败并停止
 
 ### 1. 编译原生层
 
 ```bat
 cd native
 build-mlc.bat         :: moonlight-common-c + enet → native/mlc-build
-build-native.bat      :: mlrender.dll（必须在上一步之后执行）
-build-pairtls.bat     :: pairtls.dll（OpenSSL HTTPS 客户端）
+build-native.bat      :: mlrender.dll（必须在上一步之后执行，最后自动调用 build-pairtls.bat）
+build-pairtls.bat     :: pairtls.dll（可单独重建；OpenSSL HTTPS 客户端）
 ```
 
 ### 2. 编译主程序
@@ -210,7 +211,7 @@ powershell -ExecutionPolicy Bypass -File tools\package-release.ps1
 
 ### 4. GitHub Actions（CI）
 
-推送到 `main` 或手动触发 `build` workflow 即可在云端完整构建：
+推送到 `main`、推送版本标签 `v*`，或手动触发 `build` workflow 即可在云端完整构建：
 
 ```text
 .github/workflows/build.yml
@@ -218,15 +219,29 @@ powershell -ExecutionPolicy Bypass -File tools\package-release.ps1
   → build-native.bat → package-release.ps1 → 上传安装包 artifact
 ```
 
-PyroWave 的源码与 Granite 子模块体积很大，不放进仓库。CI 从 release tag
-`pyrowave-deps-v1` 下载 `pyrowave-deps.zip`（头文件 + 预编译静态库），解压到仓库同级的
-`_pyrowave` 目录后构建。改了 PyroWave 版本时用脚本重新生成依赖包：
+- **`main` 或手动触发**：编译原生层、WinUI 应用和安装器，上传 `MoonlightForPC-Setup` Artifact（不自动创建 Release）；
+- **`v*` 版本标签**：执行同一套构建并上传 Artifact，随后用 `docs/RELEASE_NOTES.md` 作为正文发布或更新对应的 GitHub Release；
+- 构建状态以上方 CI 徽章和 [Actions 运行记录](https://github.com/Apkeniqo/Moonlight-WinUI/actions/workflows/build.yml) 为准；Artifact 由 GitHub 保留，到期后需重新构建。
+
+PyroWave 的源码与 Granite 子模块体积很大，不纳入版本控制。CI 从 release tag
+`pyrowave-deps-v1` 下载 `pyrowave-deps.zip`（头文件 + 预编译静态库），解压到仓库内的
+`deps\pyrowave` 目录后构建。改了 PyroWave 版本时用脚本重新生成依赖包：
 
 ```powershell
 pwsh -File tools\bundle-pyrowave-deps.ps1   # 产物：dist\pyrowave-deps.zip
 ```
 
 再把新包替换到 `pyrowave-deps-v1` 这个 release 的 asset 上。
+
+### 5. 自动化手柄回归（可选）
+
+无需真实手柄，使用 SDL3 虚拟摇杆驱动生产输入路由和震动回传，隔离运行 38 个用例：
+
+```powershell
+dotnet run --project tools\GamepadTests\GamepadTests.csproj -c Release
+```
+
+该测试独立于应用构建；详细的隔离方式、覆盖范围和断言说明见 [`tools/GamepadTests/README.md`](tools/GamepadTests/README.md)。
 
 ## 项目结构
 
@@ -242,6 +257,8 @@ MoonlightWinUI (C# / WinUI 3)
 │   └── Interop/           Win32 输入与窗口子类化
 ├── tools/
 │   ├── installer/         安装器（单文件 exe，内嵌应用包）
+│   ├── GamepadTests/       虚拟 Xbox / DualSense 手柄回归（不接触真实设备）
+│   ├── GamepadBridgeTests/ 原生手柄桥接的离线导出与边界检查
 │   ├── package-release.ps1        全量清理 + 编译 + 打包
 │   └── bundle-pyrowave-deps.ps1   生成 CI 用的 PyroWave 依赖包
 ├── docs/                  开发文档（HANDOFF / CARD-LAYOUT / PROGRESS）与截图

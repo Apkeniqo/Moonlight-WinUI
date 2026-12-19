@@ -9,6 +9,7 @@ WinUI 3 shell + native Win32 render window
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
+[![CI build](https://github.com/Apkeniqo/Moonlight-WinUI/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/Apkeniqo/Moonlight-WinUI/actions/workflows/build.yml)
 
 [Download](https://github.com/Apkeniqo/Moonlight-WinUI/releases/latest) · [Issues](https://github.com/Apkeniqo/Moonlight-WinUI/issues) · [Changelog](https://github.com/Apkeniqo/Moonlight-WinUI/releases)
 
@@ -174,15 +175,15 @@ The client is self-contained: **no** .NET runtime or Windows App SDK runtime is 
 - Visual Studio 2022+ (.NET desktop development + Desktop development with C++ + Windows SDK)
 - .NET 8 SDK
 - CMake (used to build `moonlight-common-c`; the copy bundled with VS works)
-- PyroWave (optional, experimental intra codec): put the source tree in `_pyrowave` next to the repository, or extract the CI dependency bundle. `build-native.bat` requires it — see the CI section below
+- PyroWave (required to build the native layer; experimental intra codec): the source tree defaults to `deps\pyrowave` inside this repository. Extract the dependency bundle used by CI there, or point `PYROWAVE_ROOT` at an existing source tree. `build-native.bat` fails and stops if the source tree is missing
 
 ### 1. Build the native layer
 
 ```bat
 cd native
 build-mlc.bat         :: moonlight-common-c + enet -> native/mlc-build
-build-native.bat      :: mlrender.dll (must run after the step above)
-build-pairtls.bat     :: pairtls.dll (OpenSSL HTTPS client)
+build-native.bat      :: mlrender.dll (must run after the step above; invokes build-pairtls.bat at the end)
+build-pairtls.bat     :: pairtls.dll (can be rebuilt separately; OpenSSL HTTPS client)
 ```
 
 ### 2. Build the app
@@ -207,7 +208,7 @@ The output lands in `dist\MoonlightForPC-Setup-<version>.exe`.
 
 ### 4. GitHub Actions (CI)
 
-Push to `main` or trigger the `build` workflow manually to build everything in the cloud:
+Push to `main`, push a version tag `v*`, or trigger the `build` workflow manually to build everything in the cloud:
 
 ```text
 .github/workflows/build.yml
@@ -215,9 +216,13 @@ Push to `main` or trigger the `build` workflow manually to build everything in t
   → build-native.bat → package-release.ps1 → upload installer artifact
 ```
 
+- **`main` or manual dispatch**: builds the native layer, WinUI app and installer, then uploads the `MoonlightForPC-Setup` artifact (no Release is created automatically);
+- **`v*` version tag**: runs the same build and artifact upload, then publishes or updates the matching GitHub Release with `docs/RELEASE_NOTES.md` as its body;
+- Check the CI badge above and the [Actions run history](https://github.com/Apkeniqo/Moonlight-WinUI/actions/workflows/build.yml) for the current status. GitHub retains artifacts only for a limited time; rebuild if an artifact has expired.
+
 The PyroWave sources and Granite submodules are too large to keep in the repository, so CI downloads
 `pyrowave-deps.zip` (headers + prebuilt static libs) from the release tag `pyrowave-deps-v1` and extracts
-it into the `_pyrowave` directory next to the repository. When the PyroWave version changes, regenerate the
+it into the `deps\pyrowave` directory inside the repository. When the PyroWave version changes, regenerate the
 bundle with:
 
 ```powershell
@@ -225,6 +230,16 @@ pwsh -File tools\bundle-pyrowave-deps.ps1   # output: dist\pyrowave-deps.zip
 ```
 
 Then replace the asset on the `pyrowave-deps-v1` release.
+
+### 5. Automated gamepad regression (optional)
+
+No physical controller is needed: SDL3 virtual joysticks drive the production input router and rumble path in isolation, covering 38 test cases:
+
+```powershell
+dotnet run --project tools\GamepadTests\GamepadTests.csproj -c Release
+```
+
+These tests are independent of the app build. See [`tools/GamepadTests/README.md`](tools/GamepadTests/README.md) for isolation details, coverage and assertions.
 
 ## Project Layout
 
@@ -240,6 +255,8 @@ MoonlightWinUI (C# / WinUI 3)
 │   └── Interop/           Win32 input and window subclassing
 ├── tools/
 │   ├── installer/         Installer (single-file exe with the app payload embedded)
+│   ├── GamepadTests/      Virtual Xbox / DualSense gamepad regression (never touches real devices)
+│   ├── GamepadBridgeTests/ Offline export and boundary checks for the native gamepad bridge
 │   ├── package-release.ps1        Clean + build + package
 │   └── bundle-pyrowave-deps.ps1   Builds the CI PyroWave dependency bundle
 ├── docs/                  Development notes (HANDOFF / CARD-LAYOUT / PROGRESS) and screenshots
