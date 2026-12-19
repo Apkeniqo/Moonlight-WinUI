@@ -465,6 +465,17 @@
                                   OnContent="开" OffContent="关"
                                   Toggled="KeepAwakeSwitch_Toggled" />
 
+                    <ToggleSwitch x:Name="XboxGamepadSwitch" Header="Xbox 手柄"
+                                  OnContent="开" OffContent="关"
+                                  Toggled="XboxGamepadSwitch_Toggled" />
+
+                    <ToggleSwitch x:Name="DualSenseGamepadSwitch" Header="DualSense 手柄"
+                                  OnContent="开" OffContent="关"
+                                  Toggled="DualSenseGamepadSwitch_Toggled" />
+                    <TextBlock Opacity="0.55" FontSize="12" TextWrapping="Wrap"
+                               Margin="0,-8,0,0"
+                               Text="串流时转发手柄输入，支持 4 个手柄槽与热插拔：Xbox / XInput 兼容手柄与 PlayStation 手柄（DualShock、DualSense）的按键、摇杆、扳机；震动回传与 DualSense 触控板取决于主机支持。DualSense 开关同时覆盖 DualShock 等 PlayStation 手柄。开关在下一次开始串流时生效，未连接手柄或初始化失败不影响串流。" />
+
                     <ToggleSwitch x:Name="QuitAfterSwitch" Header="串流结束后退出应用"
                                   OnContent="开" OffContent="关"
                                   Toggled="QuitAfterSwitch_Toggled" />

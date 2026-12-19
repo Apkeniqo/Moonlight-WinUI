@@ -20,6 +20,13 @@
 //   int  MS_SendMouseScroll(int clicks);                   // 一格 = 1，正数向上
 //   int  MS_SendMouseHScroll(int clicks);                  // 横向滚轮（Sunshine 扩展）
 //   void MS_Stats(long long* packets, long long* bytes, int* connected);   // 附加：UI 统计
+//   int  MS_GamepadIsConnected(void);                      // 手柄输入是否可用（已连接且未开始停止）
+//   void MS_GamepadSetLaunchMask(int mask);                // 启动前上报的活动手柄位图（0..3 槽）
+//   int  MS_GamepadArrival(int slot, int mask, int type, int buttons, int caps);  // 控制器到达
+//   int  MS_GamepadSend(int slot, int mask, int buttons, int lt, int rt, int lx, int ly, int rx, int ry);
+//   int  MS_GamepadTouch(int slot, int kind, int finger, float x, float y, float pressure);
+//   int  MS_GamepadTakeFeedback(int slot, int* low, int* high, int* left, int* right); // 1=有更新
+//        手柄返回 0 成功；-1 未连接/正在停止；-2 参数非法。见文件末尾导出实现。
 //
 // 音频走 mlaudio.cpp（Opus 多流解码 + WASAPI 共享模式播放），这里只转发回调。
 //
@@ -114,6 +121,17 @@ std::thread g_worker;
 std::atomic<bool> g_busy{false};       // 工作线程活着
 std::atomic<bool> g_stop{false};       // 要求停流
 std::atomic<bool> g_connected{false};  // LiStartConnection 成功过
+
+// ---- 手柄 / MLC 生命周期同步 ----
+// g_mlLock 只保护短临界区：手柄发送的“就绪检查 + MLC 入队”以及就绪标志的切换；
+// LiStartConnection / LiStopConnection 都在锁外调用，不阻塞 UI。
+// g_mlReady 只在建流成功返回后置 true，停止前在锁内置 false。发送全程持锁：
+// 停止线程拿到锁即说明所有在途发送都已离开 MLC；置 false 放锁后新发送一律被拒，
+// 随后锁外 LiStopConnection，杜绝未连接、已断开或停机并发时访问 MLC 已销毁的输入流。
+// 锁顺序固定：g_mlLock → g_padLock。MLC 回调线程只取 g_padLock，绝不取 g_mlLock。
+std::mutex g_mlLock;
+std::atomic<bool> g_mlReady{false};    // MLC 输入流就绪（发送是否可用还要求 g_connected 且 !g_stop）
+std::atomic<int> g_launchMask{0};      // 启动前上报的活动手柄位图（SetLaunchMask，低 4 位；MS_Start 快照）
 
 // 正在用的 HTTPS socket：MS_Stop 靠 shutdown 它来打断阻塞的读
 std::atomic<SOCKET> g_httpSocket{INVALID_SOCKET};
@@ -1439,22 +1457,132 @@ static int g_cursorHotY = 0;
 static std::vector<uint8_t> g_cursorPixels;
 static uint32_t g_cursorUpdates = 0;
 
-// ---- 手柄震动回调（P2）：保存到全局，C# 侧轮询后用 XInput 输出 ----
-static std::atomic<uint16_t> g_rumbleLow{ 0 };
-static std::atomic<uint16_t> g_rumbleHigh{ 0 };
+// ---- 手柄反馈（多槽）：主机震动回调按 controllerNumber 存入对应槽位，C# 侧轮询取走 ----
+// 旧实现只有一个无槽位全局量且忽略 controllerNumber，多手柄会串震；
+// 四个槽位各自保存普通（低/高）与扳机（左/右）两路独立反馈。
+constexpr int kPadSlots = 4;
+
+struct PadFeedbackSlot
+{
+    uint16_t low = 0;     // 普通马达：低频
+    uint16_t high = 0;    // 普通马达：高频
+    uint16_t left = 0;    // 扳机马达：左
+    uint16_t right = 0;   // 扳机马达：右
+    bool active = false;  // 由 Arrival/Send 传入的活动位图维护
+    bool dirty = false;   // 自上次 TakeFeedback 以来有更新（含清零 / 停止震动）
+};
+
+std::mutex g_padLock;                 // 只保护 g_padSlots
+PadFeedbackSlot g_padSlots[kPadSlots];
+
+// MLC 异步回调线程：只更新所属槽。未到达（非活跃）的槽丢弃迟到回调，
+// 避免拔出或重连后旧震动又写回槽位；controllerNumber 超出 0..3 的一律忽略，绝不写别的槽。
+void UpdatePadFeedback(unsigned int controllerNumber, bool triggers, uint16_t a, uint16_t b)
+{
+    if (controllerNumber >= (unsigned int)kPadSlots)
+    {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(g_padLock);
+    PadFeedbackSlot& slot = g_padSlots[controllerNumber];
+    if (!slot.active)
+    {
+        return;
+    }
+
+    if (triggers)
+    {
+        slot.left = a;
+        slot.right = b;
+    }
+    else
+    {
+        slot.low = a;
+        slot.high = b;
+    }
+    slot.dirty = true;
+}
 
 static void ClRumble(unsigned short controllerNumber, unsigned short lowFreqMotor, unsigned short highFreqMotor)
 {
-    (void)controllerNumber;
-    g_rumbleLow = lowFreqMotor;
-    g_rumbleHigh = highFreqMotor;
+    UpdatePadFeedback(controllerNumber, false, lowFreqMotor, highFreqMotor);
 }
 
 static void ClRumbleTriggers(uint16_t controllerNumber, uint16_t leftTriggerMotor, uint16_t rightTriggerMotor)
 {
-    (void)controllerNumber;
-    (void)leftTriggerMotor;
-    (void)rightTriggerMotor;
+    UpdatePadFeedback(controllerNumber, true, leftTriggerMotor, rightTriggerMotor);
+}
+
+// 四值清零并标记有更新：0 值本身就是要下发的“停止震动”，上层必须能取到。
+void ClearPadSlotLocked(PadFeedbackSlot& slot)
+{
+    slot.low = 0;
+    slot.high = 0;
+    slot.left = 0;
+    slot.right = 0;
+    slot.dirty = true;
+}
+
+// 重连 / 停流：所有槽回到初始状态，并通知上层把本地马达停掉。
+void ClearAllPadFeedback()
+{
+    std::lock_guard<std::mutex> lock(g_padLock);
+    for (int i = 0; i < kPadSlots; ++i)
+    {
+        g_padSlots[i].active = false;
+        ClearPadSlotLocked(g_padSlots[i]);
+    }
+}
+
+// 按本轮活动位图更新槽状态（只在持有 g_padLock 时调用）。
+// 位从 1→0 视为拔出：清空该槽反馈并标记更新，让上层立刻停震；
+// 位从 0→1 视为新到达：同样先清零，避免该槽上一台设备残留的震动串给新设备。
+void ApplyPadActiveMaskLocked(int mask)
+{
+    const unsigned int newMask = (unsigned int)mask & ((1u << kPadSlots) - 1u);
+    for (int i = 0; i < kPadSlots; ++i)
+    {
+        PadFeedbackSlot& slot = g_padSlots[i];
+        const bool nowActive = (newMask & (1u << i)) != 0;
+        if (slot.active == nowActive)
+        {
+            continue;
+        }
+        slot.active = nowActive;
+        ClearPadSlotLocked(slot);
+    }
+}
+
+void UpdatePadActiveMask(int mask)
+{
+    std::lock_guard<std::mutex> lock(g_padLock);
+    ApplyPadActiveMaskLocked(mask);
+}
+
+// 取某槽反馈：始终写出该槽最新四值；只有自上次读取后有更新才返回 true 并清除标记。
+bool TakePadFeedback(int slot, int* low, int* high, int* left, int* right)
+{
+    int values[4] = { 0, 0, 0, 0 };
+    bool updated = false;
+
+    if (slot >= 0 && slot < kPadSlots)
+    {
+        std::lock_guard<std::mutex> lock(g_padLock);
+        PadFeedbackSlot& s = g_padSlots[slot];
+        values[0] = (int)s.low;
+        values[1] = (int)s.high;
+        values[2] = (int)s.left;
+        values[3] = (int)s.right;
+        updated = s.dirty;
+        s.dirty = false;
+    }
+
+    if (low) { *low = values[0]; }
+    if (high) { *high = values[1]; }
+    if (left) { *left = values[2]; }
+    if (right) { *right = values[3]; }
+    return updated;
 }
 
 void ClCursorUpdate(const LI_CURSOR_UPDATE* update)
@@ -1941,13 +2069,15 @@ int ResolveAppId(const std::string& host)
 
 // ---------------------------------------------------------------- 工作线程
 
-void SessionThread(std::string host, int width, int height, int fps, int bitrateKbps, int appId)
+void SessionThread(std::string host, int width, int height, int fps, int bitrateKbps, int appId,
+                   int launchMask)
 {
     // 线程退出时统一复位标志（含所有提前 return 的分支）
     struct BusyGuard
     {
         ~BusyGuard()
         {
+            g_mlReady = false;
             g_connected = false;
             g_busy = false;
         }
@@ -2175,19 +2305,24 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
             }
         }
 
+        // remoteControllersBitmap / gcmap 取启动前由 GamepadBridge.SetLaunchMask 上报的
+        // 活动手柄位图快照（不写死）：前者告诉主机客户端有几个手柄，后者把客户端槽位
+        // 1:1 映射到主机槽位，多手柄 /launch 与 /resume 走同一份掩码。
+        const int gamepadMask = launchMask & 0xF;
         sprintf_s(query,
                   "/%s?appid=%d&mode=%dx%dx%d&additionalStates=1&sops=0&clientname=MoonlightWinUI"
                   "&rikey=%s&rikeyid=%d&localAudioPlayMode=0"
-                  "&surroundAudioInfo=%d&remoteControllersBitmap=0&gcmap=0&gcpersist=0&hdrMode=%d%s%s",
+                  "&surroundAudioInfo=%d&remoteControllersBitmap=%d&gcmap=%d&gcpersist=0&hdrMode=%d%s%s",
                   verb, launchAppId, width, height, fps,
                   riKeyHex.c_str(), riKeyId,
                   SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(sc.audioConfiguration),
-                  g_hdrMode, hdrCaps,
+                  gamepadMask, gamepadMask, g_hdrMode, hdrCaps,
                   LiGetLaunchUrlQueryParameters());
 
-        SLog("%s 请求 appid=%d mode=%dx%dx%d surroundAudioInfo=%d hdrMode=%d%s rikey=[redacted]",
+        SLog("%s 请求 appid=%d mode=%dx%dx%d surroundAudioInfo=%d gamepadMask=0x%X hdrMode=%d%s rikey=[redacted]",
              verb, launchAppId, width, height, fps,
-             SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(sc.audioConfiguration), g_hdrMode, hdrCaps);
+             SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(sc.audioConfiguration),
+             gamepadMask, g_hdrMode, hdrCaps);
         const bool ok = HttpsGet(host, query, kLaunchTimeoutMs, result);
         if (!ok)
         {
@@ -2291,13 +2426,28 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
 
     SetStage(Phase::Starting, "connecting：RTSP 握手…");
 
+    if (g_stop)
+    {
+        return;
+    }
+    // LiStartConnection 不持锁：握手/建流期间 g_mlReady 仍为 false，手柄发送走快路径
+    // 立即返回未连接，既不会访问尚未就绪的输入流，也不会阻塞 UI。
     const int err = LiStartConnection(&si, &sc, &g_connCb, &g_videoCb, &g_audioCb,
                                       nullptr, 0, nullptr, 0);
     if (err != 0)
     {
-        // LiStartConnection 的返回值就是失败的阶段号
+        // LiStartConnection 的返回值就是失败的阶段号（MLC 内部已自行清理）
         Fail("LiStartConnection 失败：%s（%d）", LiGetStageName(err), err);
         return;
+    }
+    {
+        // 建流成功返回后才置就绪；若返回前已收到终止（g_connected 已撤销 / g_stop 已置位）
+        // 就不置，随后立即进入停止收尾。
+        std::lock_guard<std::mutex> lock(g_mlLock);
+        if (g_connected && !g_stop)
+        {
+            g_mlReady = true;
+        }
     }
 
     // ClConnectionStarted 已发布连接状态；不能覆盖握手返回前到达的终止回调。
@@ -2308,9 +2458,18 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
         Sleep(20);
     }
 
+    {
+        // 锁内撤销就绪：拿到 g_mlLock 即说明所有在途手柄发送（全程持锁调用 MLC 入队）都已离开；
+        // 置 false 后立刻放锁，之后的新发送在锁内检查被拒。LiStopConnection 在锁外执行，
+        // 不会阻塞 UI，也杜绝它与手柄发送并发访问输入流。
+        std::lock_guard<std::mutex> lock(g_mlLock);
+        g_mlReady = false;
+    }
     SLog("开始收尾：LiStopConnection()");
     LiStopConnection();
     g_connected = false;
+    // 停流后四槽清零并标记更新：上层下一次 TakeFeedback 取到 0 值停震，重连不残留旧反馈。
+    ClearAllPadFeedback();
 
     {
         std::lock_guard<std::mutex> lock(g_stateLock);
@@ -2499,6 +2658,10 @@ __declspec(dllexport) int MS_Start(const char* host, int width, int height, int 
         g_worker.join();
     }
 
+    // 快照启动前的活动手柄位图（SetLaunchMask）：/launch 与 /resume 的
+    // remoteControllersBitmap 和 gcmap 都用这份快照，握手期间再改 mask 不影响本轮。
+    const int launchMask = g_launchMask.load() & 0xF;
+
     g_stop = false;
     g_connected = false;
     g_packets = 0;
@@ -2509,12 +2672,20 @@ __declspec(dllexport) int MS_Start(const char* host, int width, int height, int 
     g_perfLastFrames = 0;
     g_perfFps = 0;
     g_perfKbps = 0;
+    {
+        // 重连清空：在生命周期锁内撤销就绪并把四槽清零、标记更新（上层取到 0 值停震），
+        // 活跃位图与旧反馈都不带入新会话；同时把可能迟到的旧发送挡在 MLC 之外。
+        std::lock_guard<std::mutex> lock(g_mlLock);
+        g_mlReady = false;
+        ClearAllPadFeedback();
+    }
+    SLog("启动手柄位图：mask=0x%X（remoteControllersBitmap 与 gcmap 使用启动前快照）", launchMask);
     g_busy = true;
     SetStage(Phase::Starting, "正在建立视频会话…");
     ML_SetRenderPaused(0);
 
     g_worker = std::thread(SessionThread, std::string(host), width, height, fps, bitrateKbps,
-                           appId > 0 ? appId : 1);
+                           appId > 0 ? appId : 1, launchMask);
     return 0;
 }
 
@@ -2545,6 +2716,8 @@ __declspec(dllexport) void MS_Stop(void)
         g_worker.join();
     }
 
+    // 工作线程收尾时已清过一次；这里再兜底清空并标记更新，确保停流后取到 0 值停震。
+    ClearAllPadFeedback();
     g_connected = false;
     g_busy = false;
 
@@ -2835,23 +3008,109 @@ extern "C" __declspec(dllexport) int MS_RequestIdr(void)
     }
     return 0;
 }
-// ---- 手柄（P1/P2）----
-extern "C" int LiSendMultiControllerEvent(short controllerNumber, short activeGamepadMask,
-    int buttonFlags, unsigned char leftTrigger, unsigned char rightTrigger,
-    short leftStickX, short leftStickY, short rightStickX, short rightStickY);
-
-extern "C" __declspec(dllexport) int MS_SendController(int index, int mask, int buttons,
-    int lt, int rt, int lx, int ly, int rx, int ry)
+// ---- 手柄（多槽 0..3）：到达 / 状态 / 触摸 / 四槽反馈 ----
+// 导出给托管桥 GamepadBridge（src/Streaming/GamepadBridge.cs）。
+// 每次进入 MLC 都在 g_mlLock 内先检查 PadInputReady() 再调用（MLC 发送只是非阻塞入队）：
+//   * 未连接、已断开（g_connected=false / g_stop=true）或正在停止 → 返回 -1，不触碰 MLC；
+//   * 槽位非法 → 返回 -2；其它非 0 为 MLC 原始返回码；0 成功。
+// 停止线程在锁内撤销就绪后才于锁外 LiStopConnection，所以持锁发送与停机天然互斥；
+// LiStartConnection / LiStopConnection 本身从不持锁。
+static bool PadInputReady()
 {
-    return LiSendMultiControllerEvent((short)index, (short)mask, buttons,
-        (unsigned char)(lt & 0xFF), (unsigned char)(rt & 0xFF),
-        (short)lx, (short)ly, (short)rx, (short)ry);
+    return g_mlReady.load() && g_connected.load() && !g_stop.load();
 }
 
-extern "C" __declspec(dllexport) int MS_GetRumble(int* low, int* high)
+extern "C" __declspec(dllexport) void MS_GamepadSetLaunchMask(int mask)
 {
-    if (low) { *low = (int)g_rumbleLow.load(); }
-    if (high) { *high = (int)g_rumbleHigh.load(); }
-    return 0;
+    g_launchMask.store(mask & 0xF);
+}
+
+extern "C" __declspec(dllexport) int MS_GamepadIsConnected(void)
+{
+    return PadInputReady() ? 1 : 0;
+}
+
+// 到达：附带按钮集与能力位（LI_CTYPE_* / LI_CCAP_*）；不支持到达扩展的主机由 MLC 自动回退。
+extern "C" __declspec(dllexport) int MS_GamepadArrival(int slot, int mask, int type, int buttons, int caps)
+{
+    if (slot < 0 || slot >= kPadSlots)
+    {
+        return -2;
+    }
+    std::lock_guard<std::mutex> lock(g_mlLock);
+    if (!PadInputReady())
+    {
+        return -1;
+    }
+
+    // mask 是本轮全部活动槽位图：先更新槽状态（新到达清零 / 拔出清空），再通知主机。
+    UpdatePadActiveMask(mask);
+    return LiSendControllerArrivalEvent((uint8_t)slot, (uint16_t)(mask & 0xF), (uint8_t)(type & 0xFF),
+                                       (uint32_t)buttons, (uint16_t)(caps & 0xFFFF));
+}
+
+extern "C" __declspec(dllexport) int MS_GamepadSend(int slot, int mask, int buttons,
+    int lt, int rt, int lx, int ly, int rx, int ry)
+{
+    if (slot < 0 || slot >= kPadSlots)
+    {
+        return -2;
+    }
+    std::lock_guard<std::mutex> lock(g_mlLock);
+    if (!PadInputReady())
+    {
+        return -1;
+    }
+
+    // 即使 slot 不在 mask 中（拔出/关闭该槽时的空事件）也照常转发，由主机据此移除手柄；
+    // 同时按位图清空被移除槽位的反馈，不影响其他槽。
+    UpdatePadActiveMask(mask);
+
+    lt = std::clamp(lt, 0, 255);
+    rt = std::clamp(rt, 0, 255);
+    lx = std::clamp(lx, -32768, 32767);
+    ly = std::clamp(ly, -32768, 32767);
+    rx = std::clamp(rx, -32768, 32767);
+    ry = std::clamp(ry, -32768, 32767);
+    return LiSendMultiControllerEvent((short)slot, (short)(mask & 0xF), buttons,
+        (unsigned char)lt, (unsigned char)rt, (short)lx, (short)ly, (short)rx, (short)ry);
+}
+
+// 触摸板：kind = LI_TOUCH_EVENT_DOWN(1)/UP(2)/MOVE(3)/CANCEL(4)，finger 0/1 → pointerId，
+// x/y/pressure 归一化 0..1（越界或 NaN clamp）。
+extern "C" __declspec(dllexport) int MS_GamepadTouch(int slot, int kind, int finger,
+    float x, float y, float pressure)
+{
+    if (slot < 0 || slot >= kPadSlots)
+    {
+        return -2;
+    }
+    if (kind < LI_TOUCH_EVENT_DOWN || kind > LI_TOUCH_EVENT_CANCEL)
+    {
+        return -2;
+    }
+    if (finger < 0)
+    {
+        return -2;
+    }
+    std::lock_guard<std::mutex> lock(g_mlLock);
+    if (!PadInputReady())
+    {
+        return -1;
+    }
+
+    if (!(x >= 0.0f)) { x = 0.0f; }
+    if (x > 1.0f) { x = 1.0f; }
+    if (!(y >= 0.0f)) { y = 0.0f; }
+    if (y > 1.0f) { y = 1.0f; }
+    if (!(pressure >= 0.0f)) { pressure = 0.0f; }
+    if (pressure > 1.0f) { pressure = 1.0f; }
+    return LiSendControllerTouchEvent((uint8_t)slot, (uint8_t)kind, (uint32_t)finger, x, y, pressure);
+}
+
+// 取 slot 反馈：1 = 自上次读取后有更新（四值写该槽最新值并清除标记）；0 = 无更新（仍写最新值）。
+extern "C" __declspec(dllexport) int MS_GamepadTakeFeedback(int slot, int* low, int* high, int* left, int* right)
+{
+    return TakePadFeedback(slot, low, high, left, right) ? 1 : 0;
 }
 } // extern "C"

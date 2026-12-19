@@ -1,127 +1,124 @@
 using System;
-using System.Runtime.InteropServices;
-using Microsoft.UI.Dispatching;
-using Microsoft.UI.Xaml;
 
 namespace MoonlightWinUI;
 
 /// <summary>
-/// 手柄输入（P1/P2）：XInput 轮询 → LiSendMultiControllerEvent；主机震动 → XInputSetState。
-/// 先支持手柄 0（XInput 四槽中的第一个活动手柄）。
+/// 串流手柄输入入口（由窗口 UI 定时器调用，仅 UI 线程使用，无 UI 依赖）。
+///
+/// 架构：GamepadInput（SDL 生命周期 + 异常保护）→ GamepadRouter（槽 0..3 路由/重试/失焦中立/震动）
+/// → SdlGamepad（SDL3 设备读取/能力/触摸，已移除旧 XInput 并行实现）→ GamepadBridge（原生 MLC）。
+///
+/// 用法（串流生命周期）：
+///   Prepare()               启动前刷新设备、清上轮状态，返回初始活动槽位 mask 供 GamepadBridge.SetLaunchMask；
+///   Tick(focused)           每个 UI Tick 调用；内部以 GamepadBridge.IsConnected 判断就绪，未就绪只维护本地设备；
+///   Suspend()               停流/关闭：停震、清按键并撤销注册、清空本地缓存，供重连后全部重报；
+///   Dispose()               释放并退出本实例初始化的 SDL 手柄子系统。
+///
+/// 开关（xboxEnabled / dualSenseEnabled）在构造时固定：只枚举并上报启用的设备类型，其余静默忽略。
+/// 所有日志只经 log 委托输出，委托异常不影响串流；任何 SDL/桥接异常都被捕获降级，不会抛给窗口。
 /// </summary>
-public sealed class GamepadInput : IDisposable
+internal sealed class GamepadInput : IDisposable
 {
-    // Moonlight 的按键位与 XInput 的 wButtons 完全一致，可直接透传。
-
-    private readonly VideoSurface _video;
-    private readonly DispatcherTimer _timer;
-    private bool _connected;
-    private int _lastButtons = -1;
-    private int _lastLx, _lastLy, _lastRx, _lastRy, _lastLt, _lastRt;
+    private readonly Action<string> _log;
+    private readonly bool _xboxEnabled;
+    private readonly bool _dualSenseEnabled;
+    private GamepadRouter? _router;
+    private bool _sdlInitialized;
+    private bool _sdlFailed;
     private bool _disposed;
+    private bool _tickErrorLogged;
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct XINPUT_GAMEPAD
+    public GamepadInput(Action<string> log, bool xboxEnabled = true, bool dualSenseEnabled = true)
     {
-        public ushort wButtons;
-        public byte bLeftTrigger;
-        public byte bRightTrigger;
-        public short sThumbLX;
-        public short sThumbLY;
-        public short sThumbRX;
-        public short sThumbRY;
+        _log = log ?? throw new ArgumentNullException(nameof(log));
+        _xboxEnabled = xboxEnabled;
+        _dualSenseEnabled = dualSenseEnabled;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct XINPUT_STATE
+    /// <summary>
+    /// 刷新设备、清空上轮本地状态，返回初始活动槽位位图（bit(slot)，低 4 位）。
+    /// SDL 不可用、两侧开关都关闭或无可用设备时返回 0。不向主机发送任何事件。
+    /// </summary>
+    public int Prepare()
     {
-        public uint dwPacketNumber;
-        public XINPUT_GAMEPAD Gamepad;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct XINPUT_VIBRATION
-    {
-        public ushort wLeftMotorSpeed;
-        public ushort wRightMotorSpeed;
-    }
-
-    [DllImport("xinput1_4.dll", EntryPoint = "XInputGetState")]
-    private static extern int XInputGetState(int index, out XINPUT_STATE state);
-
-    [DllImport("xinput1_4.dll", EntryPoint = "XInputSetState")]
-    private static extern int XInputSetState(int index, ref XINPUT_VIBRATION vibration);
-
-    public GamepadInput(VideoSurface video)
-    {
-        _video = video;
-        _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
-        _timer.Tick += (_, _) => Tick();
-    }
-
-    public void Start() => _timer.Start();
-
-    private void Tick()
-    {
-        if (_disposed || _video is null)
+        if (_disposed)
         {
-            return;
+            return 0;
         }
-
-        var rc = XInputGetState(0, out var state);
-
-        if (rc != 0)
+        if (!_xboxEnabled && !_dualSenseEnabled)
         {
-            if (_connected)
+            return 0;
+        }
+        try
+        {
+            if (!EnsureSdl())
             {
-                _connected = false;
-                // 断开：清空 mask
-                _video.SendController(0, 0, 0, 0, 0, 0, 0, 0, 0);
+                return 0;
             }
+            _router ??= new GamepadRouter(Log, _xboxEnabled, _dualSenseEnabled);
+            int mask = _router.Prepare();
+            Log($"[Gamepad] Prepare: 初始活动 mask=0x{mask:X}（xbox={_xboxEnabled} dualsense={_dualSenseEnabled}）");
+            return mask;
+        }
+        catch (Exception ex)
+        {
+            Log("[Gamepad] Prepare 异常，本次手柄不可用: " + ex.Message);
+            return 0;
+        }
+    }
 
+    /// <summary>
+    /// 每个 UI Tick 调用。focused=false 时输入强制中立、触摸 CANCEL、停震；不会撤销 Arrival 注册。
+    /// 未就绪（GamepadBridge.IsConnected=false）时不发送、停震并清本地注册；就绪后自动重报。
+    /// </summary>
+    public void Tick(bool focused)
+    {
+        if (_disposed)
+        {
             return;
         }
-
-        var g = state.Gamepad;
-
-        if (!_connected)
+        if (!_xboxEnabled && !_dualSenseEnabled)
         {
-            _connected = true;
-            // 到达事件：mask bit0 置位
-            _video.SendController(0, 1, g.wButtons, g.bLeftTrigger, g.bRightTrigger,
-                g.sThumbLX, (short)-g.sThumbLY, g.sThumbRX, (short)-g.sThumbRY);
-            _lastButtons = -1;
+            return;
         }
-
-        // 变化才发（减少带宽）
-        if (g.wButtons != _lastButtons ||
-            g.sThumbLX != _lastLx || g.sThumbLY != _lastLy ||
-            g.sThumbRX != _lastRx || g.sThumbRY != _lastRy ||
-            g.bLeftTrigger != _lastLt || g.bRightTrigger != _lastRt)
+        try
         {
-            _lastButtons = g.wButtons;
-            _lastLx = g.sThumbLX;
-            _lastLy = g.sThumbLY;
-            _lastRx = g.sThumbRX;
-            _lastRy = g.sThumbRY;
-            _lastLt = g.bLeftTrigger;
-            _lastRt = g.bRightTrigger;
-
-            // XInput 的 Y 轴正方向朝上，Moonlight 朝下 → 取反
-            _video.SendController(0, 1, g.wButtons, g.bLeftTrigger, g.bRightTrigger,
-                g.sThumbLX, (short)-g.sThumbLY, g.sThumbRX, (short)-g.sThumbRY);
-        }
-
-        // 震动（P2）：主机下发的强度直接给 XInput
-        var (low, high) = _video.GetRumble();
-        if (low > 0 || high > 0)
-        {
-            var vib = new XINPUT_VIBRATION
+            if (!EnsureSdl())
             {
-                wLeftMotorSpeed = (ushort)Math.Clamp(low, 0, 65535),
-                wRightMotorSpeed = (ushort)Math.Clamp(high, 0, 65535),
-            };
-            XInputSetState(0, ref vib);
+                return;
+            }
+            _router ??= new GamepadRouter(Log, _xboxEnabled, _dualSenseEnabled);
+            _router.Tick(focused);
+            _tickErrorLogged = false;
+        }
+        catch (Exception ex)
+        {
+            // 任何异常都不影响串流：本轮跳过，下个 Tick 自动重试；日志限频。
+            if (!_tickErrorLogged)
+            {
+                _tickErrorLogged = true;
+                Log("[Gamepad] Tick 异常，本轮手柄输入/震动跳过: " + ex.Message);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 挂起：停震、清按键并撤销注册（尽力逐槽发清位全零事件）、关闭 SDL 手柄并清空本地缓存供重连。
+    /// 之后再次 Tick（IsConnected=true）或 Prepare() 会重新枚举并全部重报。
+    /// </summary>
+    public void Suspend()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        try
+        {
+            _router?.Suspend();
+        }
+        catch (Exception ex)
+        {
+            Log("[Gamepad] Suspend 异常: " + ex.Message);
         }
     }
 
@@ -131,17 +128,61 @@ public sealed class GamepadInput : IDisposable
         {
             return;
         }
-
         _disposed = true;
-        _timer.Stop();
-
         try
         {
-            var vib = new XINPUT_VIBRATION();
-            XInputSetState(0, ref vib);   // 停震
+            _router?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Log("[Gamepad] Dispose 异常: " + ex.Message);
+        }
+        _router = null;
+        if (_sdlInitialized)
+        {
+            _sdlInitialized = false;
+            try
+            {
+                Sdl3.Shutdown();
+            }
+            catch (Exception ex)
+            {
+                Log("[Gamepad] 关闭 SDL 手柄子系统异常: " + ex.Message);
+            }
+        }
+    }
+
+    private bool EnsureSdl()
+    {
+        if (_sdlInitialized)
+        {
+            return true;
+        }
+        if (_sdlFailed)
+        {
+            return false;
+        }
+        if (!Sdl3.Initialize(out string error))
+        {
+            _sdlFailed = true;
+            Log("[Gamepad] SDL3 手柄子系统初始化失败，手柄不可用: " + error);
+            return false;
+        }
+        _sdlInitialized = true;
+        Log("[Gamepad] SDL3 手柄子系统已就绪（无视频子系统）");
+        return true;
+    }
+
+    /// <summary>日志仅委托给窗口注入的回调；回调自身异常一律吞掉，绝不影响串流。</summary>
+    private void Log(string message)
+    {
+        try
+        {
+            _log(message);
         }
         catch
         {
+            // 日志委托异常不影响串流
         }
     }
 }

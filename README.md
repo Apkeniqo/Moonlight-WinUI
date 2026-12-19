@@ -5,7 +5,7 @@
 **Windows 上的 Moonlight / Sunshine 串流客户端**
 WinUI 3 界面 + 原生 Win32 渲染窗口
 
-![version](https://img.shields.io/badge/version-1.1.79.57-blue)
+![version](https://img.shields.io/badge/version-1.1.80-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
@@ -54,7 +54,22 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 
 ## 最近更新
 
-当前版本 **1.1.79.57**。相较上一正式版 **1.1.78.1**（并包含上次推送 **1.1.79.10** 之后的修复），主要更新如下：
+### 1.1.80（当前版本）
+
+本次发布聚焦**手柄支持**：
+
+- **最多 4 个手柄槽**：串流时自动识别并接入最多 4 个手柄，分配空闲槽位；串流中可随时插拔（热插拔），拔出即释放槽位，槽满时被忽略的新设备会在槽位空出后自动重试。
+- **Xbox 与 PlayStation 手柄**：支持 Xbox / XInput 兼容手柄，以及 DualSense、DualShock 等 PlayStation 手柄。转发按键、摇杆与扳机；回传左右马达震动（设备支持时含扳机马达），带触控板的 PlayStation 手柄上报触控板（DualSense 最多双指），实际能力取决于设备与主机支持。
+- **失焦只发中立**：串流窗口不在前台时，手柄输入强制中立（按键/扳机归零、摇杆居中、触摸 CANCEL、停震）；回到串流窗口后立即恢复真实输入与最新震动。
+- **可靠的会话生命周期**：每次开始串流、重连或按新参数重启前都会重新枚举手柄并把启动位图交给主机（用于 `/launch` 与 `/resume`）；停止或退出前先挂起并清空状态、停止震动，旧会话的输入与震动不会残留到下一轮。演示流不启用手柄。
+- **设置开关**：设置页新增「Xbox 手柄」「DualSense 手柄」开关，默认开启，下次开始串流生效（DualSense 开关同时覆盖 DualShock 等 PlayStation 手柄）。
+- **不影响串流**：串流中未接手柄可随时热插拔接入；只有 SDL 初始化失败才禁用手柄输入，视频与键鼠照常。
+
+> 未提供：自适应扳机 / 触觉反馈、陀螺仪与 DualSense PCM 音频触觉。
+
+### 1.1.79.57（旧版）
+
+相较上一正式版 **1.1.78.1**（并包含上次推送 **1.1.79.10** 之后的修复），该版本主要更新如下：
 
 - **局域网设备发现**：电脑页主动查询 mDNS（`_nvstream._tcp` / `_moonlight._tcp`），排除本机地址并列出待配对设备；点击设备带入地址和端口，继续走显式 PIN 配对。
 - **共享配对身份保护**：删除电脑或取消配对不再删除共享证书、私钥或设备 ID；凭据只有一个权威目录，旧版凭据整组校验后安全迁移，禁止证书、私钥与设备 ID 跨世代混用。
@@ -76,6 +91,7 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 | 分辨率 | 运行时动态切换（`0x5506`），可单独调整码率而不重连 |
 | 画面 | 保持宽高比、黑边填充窗口材质、窗口 / 全屏切换 |
 | 输入 | 键盘、鼠标（绝对 / 相对两种模式、自动指针锁定、滚轮、灵敏度、左右键交换） |
+| 手柄 | 最多 4 个手柄槽，支持 Xbox / XInput 兼容手柄与 PlayStation 手柄（DualShock、DualSense）：按键、摇杆、扳机，震动回传与 DualSense 触控板取决于主机支持；失焦只发中立、回到前台恢复上报，串流中可热插拔；设置页可分别开关 Xbox / DualSense（默认开，下次串流生效；后者同时覆盖 DualShock 等 PlayStation 手柄）；SDL 初始化失败才禁用手柄输入，不影响串流 |
 | 光标 | 本地光标模式（主机推送形状）与视频内合成两种方式 |
 | 剪贴板 | 文本、图片、**文件**双向同步（`0x5508`）：文件走虚拟剪贴板（`FileGroupDescriptorW` + 延迟 `FileContents`），**粘贴时才开始传输**；保留目录结构；单批默认上限 1 GB（可调，超限提示“文件大小超过设定值（xxxMB），将不会复制”）；成功提示可关闭 |
 | 文件传输 | 主机 ⇄ 客户端双方向：主机复制的文件在客户端粘贴（延时拉取 + 系统复制窗口），客户端复制的文件在主机粘贴（kind 4 offer + kind 5 分块回传）；需要 Foundation Sunshine 与 Panel agent |
@@ -117,16 +133,16 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 前往 [Releases](https://github.com/Apkeniqo/Moonlight-WinUI/releases/latest) 下载
 `MoonlightForPC-Setup-<version>.exe`，双击安装。
 
-> 安装包为自签名证书，Windows SmartScreen 可能提示，选择「仍要运行」即可。
+> 安装包**未做代码签名**（Authenticode 状态为 `NotSigned`），Windows 可能提示未知发布者或显示 SmartScreen 警告。请只从本仓库 Releases 页面下载，并核对发布方给出的校验值：可用 `Get-FileHash .\MoonlightForPC-Setup-1.1.80.exe -Algorithm SHA256` 计算 SHA-256 后与发布方公布的校验值比对；来源或校验值不符时请不要运行。
 
 静默安装与卸载：
 
 ```powershell
 # 静默安装到默认路径
-MoonlightForPC-Setup-1.1.79.57.exe /silent
+MoonlightForPC-Setup-1.1.80.exe /silent
 
 # 静默安装到指定路径
-MoonlightForPC-Setup-1.1.79.57.exe /silent /dir="D:\Apps\Moonlight For PC"
+MoonlightForPC-Setup-1.1.80.exe /silent /dir="D:\Apps\Moonlight For PC"
 
 # 卸载
 & "C:\Program Files\Moonlight For PC\Uninstall.exe" /uninstall
@@ -138,7 +154,7 @@ MoonlightForPC-Setup-1.1.79.57.exe /silent /dir="D:\Apps\Moonlight For PC"
 
 1. 在**主机**上安装并启动 Sunshine，添加需要串流的应用；
 2. 打开 Moonlight For PC → 电脑页自动搜索同一局域网内的 Sunshine 主机，点击「局域网设备」里的设备即可配对；也可以点「配对电脑」手动输入主机 IP；
-3. 主机端 Sunshine 面板会显示 4 位 PIN，填入客户端完成配对；
+3. 客户端会显示 4 位 PIN，请在主机端的 Sunshine 网页界面输入该 PIN 完成配对；
 4. 在电脑页确认主机在线 → 进入主机详情页 → 选择应用开始串流；
 5. 串流中把鼠标移到画面右上角唤出齿轮菜单，或使用性能浮窗观察指标。
 
@@ -150,6 +166,7 @@ MoonlightForPC-Setup-1.1.79.57.exe /silent /dir="D:\Apps\Moonlight For PC"
 | 显卡 | 支持 D3D11VA 硬解的 GPU（HEVC / AV1 需硬件支持）；PyroWave 需要 Vulkan 1.1+ 的设备 |
 | 磁盘 | 约 200 MB |
 | 网络 | 局域网千兆有线优先；无线建议 5GHz / Wi-Fi 6 |
+| 手柄（可选） | Xbox / XInput 兼容手柄，或 PlayStation 手柄（DualShock / DualSense），最多 4 个 |
 
 客户端为自包含发布，**无需**安装 .NET 运行时或 Windows App SDK 运行时。
 
@@ -220,7 +237,7 @@ MoonlightWinUI (C# / WinUI 3)
 ├── src/
 │   ├── Windows/           主窗口、串流窗口、控制面板
 │   ├── Net/               主机 HTTP 与配对（HostApi / Pairing / NativeTls / HostStore / WakeOnLan）
-│   ├── Streaming/         串流封装与设置（VideoSurface / StreamSettings / GamepadInput / ScreenInfo）
+│   ├── Streaming/         串流封装与设置（VideoSurface / StreamSettings / GamepadInput / SdlGamepad / GamepadRouter / GamepadBridge / ScreenInfo）
 │   ├── Ui/                应用卡片与布局面板（FluentCard / HorizontalGridPanel / AdaptiveWrapPanel）
 │   └── Interop/           Win32 输入与窗口子类化
 ├── tools/
@@ -263,12 +280,12 @@ HTTP 侧接口：
 ## 已知限制
 
 - **仅支持 Windows x64**；
-- **无手柄输入**（XInput / DInput 尚未实现）；
+- **手柄**：震动回传与 DualSense 触控板取决于主机是否支持；**不提供自适应扳机 / 触觉反馈、陀螺仪与 DualSense PCM 音频触觉**。未接手柄可在串流中随时热插拔接入；只有 SDL3 初始化失败时才禁用手柄输入，串流照常进行（设置页可关闭任一类手柄）；
 - **局域网发现仅支持常规 IPv4 网络**（不含 `169.254/16` 链路本地地址）；路由器隔离 mDNS 或防火墙拦截 UDP 5353 时发现不到，仍可手动输入地址配对；
 - **麦克风**尚未支持（扬声器输出已支持）；
 - **PyroWave GPU 零拷贝默认启用**：想强制走 CPU 回读设环境变量 `ML_PYROWAVE_GPU=0`；
 - **系统无 GPU 时不支持**：设备管理器禁用显卡后 D3D 设备无法建立，软件解码即使解出帧也无法上屏；
-- **安装包未做代码签名**：SmartScreen 会提示「未知发布者」，选择「仍要运行」即可（正在申请 SignPath / Azure Trusted Signing）；
+- **安装包未做代码签名**（Authenticode 状态为 `NotSigned`）：Windows 可能提示「未知发布者」或显示 SmartScreen 警告。请只从本仓库 Releases 页面下载并核对发布方给出的校验值，不要忽略来源或校验值不符的警告（正在申请 SignPath / Azure Trusted Signing）；
 - **日志在 `%LOCALAPPDATA%\MoonlightForPC`**：安装目录（Program Files）普通权限不可写，从 1.1.75 起不再往那里写日志；
 - **多地址**：换 IP 后旧地址会保留为备选，可在「电脑详情」里逐条删除；串流中途断线不会自动切到备选地址（退出重进即可）。
 - **文件传输**：需主机为 Foundation Sunshine（含 `file_transfer`）且 `clipboard_sync` 开启、Panel agent 在运行；单批默认上限 1 GB（设置里可改，0 = 不限制）；客户端侧目录结构完整保留，主机端目录取决于 Panel 实现；尚未提供传输面板/取消（粘贴后可点系统复制窗口的取消，或等 Explorer 取消）。
@@ -279,7 +296,7 @@ HTTP 侧接口：
 | 功能 | 状态 |
 |---|---|
 | 代码签名（SignPath / Azure Trusted Signing） | 准备中 |
-| 手柄支持（XInput / DInput） | 规划中 |
+| 手柄支持（Xbox / PlayStation） | **已完成**（1.1.80）：最多 4 槽，按键 / 摇杆 / 扳机 / 震动回传，DualSense 触控板；设置页可分别开关 Xbox / DualSense（后者同时覆盖 DualShock 等 PlayStation 手柄） |
 | HDR 支持（HDR10 / HLG） | **已完成**（1.1.72.1）；HDR 全屏闪白修复（1.1.73） |
 | 主机多地址（换 IP / 域名） | **已完成**（1.1.74） |
 | 主机证书 pinning | **已完成**（1.1.72.1） |

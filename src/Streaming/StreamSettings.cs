@@ -63,6 +63,12 @@ public sealed class StreamSettings
     /// <summary>Qt: quitAppAfter —— 串流结束后退出应用。</summary>
     public bool QuitAfterStream { get; set; }
 
+    /// <summary>Xbox 手柄（XInput 兼容控制器）：串流时转发按键/摇杆/扳机与震动。默认开；下次串流生效。</summary>
+    public bool XboxGamepadEnabled { get; set; } = true;
+
+    /// <summary>DualSense / DualShock 手柄：支持按键、摇杆、扳机、DualSense 触控板与震动回传。默认开；下次串流生效。</summary>
+    public bool DualSenseGamepadEnabled { get; set; } = true;
+
     /// <summary>是否记录诊断日志（app.log / childdiag.log / native diag）。关掉可减少磁盘写入。</summary>
     /// <summary>
     /// 主机推来的文件超过这个大小（MB）就整批丢弃；0 = 不限制。

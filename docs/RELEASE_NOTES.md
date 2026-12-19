@@ -1,4 +1,62 @@
-## Moonlight For PC v1.1.79.57
+## Moonlight For PC v1.1.80
+
+Windows 上用 **WinUI 3** 编写的 Moonlight / Sunshine 串流客户端，主机端推荐 [Foundation Sunshine](https://github.com/AlkaidLab/foundation-sunshine)。
+
+本次发布聚焦**手柄支持**：最多 4 个手柄槽、Xbox 与 PlayStation 手柄输入、震动回传、DualSense 触控板，以及失焦只发中立、热插拔和完整的会话生命周期处理。视频、配对、剪贴板等既有能力保持不变。
+
+### 手柄升级
+
+- **最多 4 个手柄槽**：串流时自动识别并接入最多 4 个手柄，分配 0–3 号空闲槽位；串流中可随时插拔（热插拔），拔出设备即释放槽位，槽满时被忽略的新设备会在槽位空出后自动重试。
+- **Xbox 与 PlayStation 手柄**：支持 Xbox / XInput 兼容手柄，以及 DualSense、DualShock 等 PlayStation 手柄（按 SDL 手柄类型或厂商 ID 归类）；其它设备忽略。转发按键、左/右摇杆与左/右扳机。
+- **触控板**：带触控板的 PlayStation 手柄上报触控板输入（DualSense 最多双指，以设备实际能力为准）。
+- **震动回传**：按槽消费主机下发的左右马达强度并驱动设备；设备支持且主机下发时也包含左右扳机马达；反馈归零、失焦、挂起或断开时停震。
+- **失焦只发中立**：串流窗口不在前台时，按键与扳机归零、摇杆居中、已按下的触摸发 CANCEL 并停震，不撤销手柄注册；回到串流窗口后立即重报真实输入并恢复最新震动。
+- **会话生命周期**：普通启动、备用渲染路径、重连与按新参数重启前都会重新枚举手柄并把启动位图交给主机（`/launch` 与 `/resume` 的 `remoteControllersBitmap` 与 `gcmap` 使用这份快照）；停止或退出前先停表、挂起并清空状态，保证后台 `StopStream` 与输入轮询不并发，旧会话的输入与震动不会残留到下一轮。演示流不启用手柄。
+- **不影响串流**：串流中未接手柄可随时热插拔接入；只有 SDL 初始化失败才禁用手柄输入，串流照常继续。
+
+### 如何启用
+
+1. 按原有流程配对并开始一次串流。
+2. 将手柄接入 Windows（USB 或蓝牙，需被系统识别）；串流中也可直接接入或拔出，无需退出串流。
+3. 在设置页确认「Xbox 手柄」与「DualSense 手柄」开关（默认开启）。可分别关闭不使用的类型，修改在**下一次开始串流**时生效（DualSense 开关同时覆盖 DualShock 等 PlayStation 手柄）。
+4. 切到其它窗口时手柄自动只发中立输入，点回串流窗口即恢复真实输入。
+
+### 主机支持与局限
+
+- **基本输入**：按键、摇杆、扳机与普通震动回传走标准 Moonlight 手柄协议；带类型与能力的控制器到达上报属于协议扩展，主机不支持时由 `moonlight-common-c` 自动回退。
+- **触控板**：需要主机支持手柄触摸事件；主机不支持时本会话自动停止上报触摸，不影响按键、摇杆、扳机与震动。
+- **震动**：左右马达强度由主机下发；扳机马达仅在设备支持且主机下发时生效。
+- **不提供**：自适应扳机 / 触觉反馈、陀螺仪与 DualSense PCM 音频触觉。
+- 手柄能力取决于设备与主机的实际支持；未接手柄可在串流中随时热插拔，只有 SDL 初始化失败才禁用手柄输入，视频与键鼠不受影响。
+
+### 自动化验收
+
+- 主项目全量编译通过。
+- **虚拟手柄回归 38 个用例全部通过**：使用 SDL3 虚拟摇杆注入（不读取真实手柄；若发现任何非虚拟摇杆，测试立即中止），覆盖设备枚举与开关、4 槽路由、热插拔与槽满、输入映射、触控板、震动反馈、失焦中立、挂起与重连等。
+- **原生桥接离线验收 151 项检查全部通过**：加载真实 `mlrender.dll` 的 `MS_Gamepad*` 导出，不建立连接、不访问网络或设备。
+- 以上均为自动化验收结果；本次发布**未进行真实手柄或真实主机的实机串流验证**。
+
+### 下载
+
+- **MoonlightForPC-Setup-1.1.80.exe**：Windows x64 安装包（自包含 Windows App SDK / WinUI 1.7 运行时）。
+- **安装包未做代码签名**（未签名，Authenticode 状态为 `NotSigned`）：Windows 可能提示“未知发布者”或显示 SmartScreen 警告。请只从本仓库的 Releases 页面下载，并核对发布方给出的校验值：可用 `Get-FileHash .\MoonlightForPC-Setup-1.1.80.exe -Algorithm SHA256` 计算 SHA-256 后与发布方公布的校验值比对；来源或校验值不符时请不要运行。
+
+### 升级说明
+
+- 直接覆盖安装即可；已有的配对、凭据与设置保持不变。
+- 手柄开关默认开启；若不需要手柄输入，可在设置页分别关闭 Xbox / DualSense 手柄，下次开始串流生效。
+- 从更早版本升级时的配对 / 凭据迁移说明见下方历史发行说明（v1.1.79.57）。
+
+### 说明
+
+- GPLv3；串流协议基于 Moonlight（GPLv3）。
+- 文件传输、PyroWave 等扩展能力需要 Foundation Sunshine；标准 Moonlight 协议的基础串流、配对和应用列表仍可连接 LizardByte Sunshine。
+
+---
+
+## 历史发行说明：v1.1.79.57（旧版）
+
+> 以下为 **v1.1.79.57** 的发行说明原文，保留供查阅；该版本不包含 v1.1.80 的手柄支持。
 
 Windows 上用 **WinUI 3** 编写的 Moonlight / Sunshine 串流客户端，主机端推荐 [Foundation Sunshine](https://github.com/AlkaidLab/foundation-sunshine)。
 
@@ -36,5 +94,5 @@ Windows 上用 **WinUI 3** 编写的 Moonlight / Sunshine 串流客户端，主�
 ### 说明
 
 - GPLv3；串流协议基于 Moonlight（GPLv3）。
-- 自签名安装包，SmartScreen 可能提示“未知发布者”，选择「仍要运行」即可。
+- 安装包未做代码签名（未签名，Authenticode 状态为 `NotSigned`），Windows 可能提示“未知发布者”或显示 SmartScreen 警告；请只从本仓库 Releases 页面下载并核对发布方校验值，不要忽略来源或校验值不符的警告。
 - 文件传输、PyroWave 等扩展能力需要 Foundation Sunshine；标准 Moonlight 协议的基础串流、配对和应用列表仍可连接 LizardByte Sunshine。

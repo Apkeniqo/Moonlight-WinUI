@@ -2316,6 +2316,8 @@ public sealed partial class MainWindow : Window
         OverlayOpacityText.Text = $"{OverlayOpacitySlider.Value:F0}%";
         OverlayPositionBox.SelectedIndex = Math.Clamp(_settings.OverlayPosition, 0, 5);
         KeepAwakeSwitch.IsOn = _settings.KeepAwake;
+        XboxGamepadSwitch.IsOn = _settings.XboxGamepadEnabled;
+        DualSenseGamepadSwitch.IsOn = _settings.DualSenseGamepadEnabled;
         QuitAfterSwitch.IsOn = _settings.QuitAfterStream;
         EnableLoggingSwitch.IsOn = _settings.EnableLogging;
         LoggingEnabled = _settings.EnableLogging;
@@ -2693,6 +2695,29 @@ public sealed partial class MainWindow : Window
         PersistSettings(KeepAwakeSwitch.IsOn ? "保持屏幕常亮：开" : "保持屏幕常亮：关");
     }
 
+    private void XboxGamepadSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (!_settingsReady)
+        {
+            return;
+        }
+
+        // 只在本次保存设置；正在进行的串流使用启动时的快照，下次开始串流生效。
+        _settings.XboxGamepadEnabled = XboxGamepadSwitch.IsOn;
+        PersistSettings(XboxGamepadSwitch.IsOn ? "Xbox 手柄：开（下次串流生效）" : "Xbox 手柄：关（下次串流生效）");
+    }
+
+    private void DualSenseGamepadSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (!_settingsReady)
+        {
+            return;
+        }
+
+        _settings.DualSenseGamepadEnabled = DualSenseGamepadSwitch.IsOn;
+        PersistSettings(DualSenseGamepadSwitch.IsOn ? "DualSense 手柄：开（下次串流生效）" : "DualSense 手柄：关（下次串流生效）");
+    }
+
     private void QuitAfterSwitch_Toggled(object sender, RoutedEventArgs e)
     {
         if (!_settingsReady)
@@ -2772,6 +2797,8 @@ public sealed partial class MainWindow : Window
         OverlayOpacitySlider.Value = defaults.OverlayOpacity * 100;
         OverlayPositionBox.SelectedIndex = 0;
         KeepAwakeSwitch.IsOn = defaults.KeepAwake;
+        XboxGamepadSwitch.IsOn = defaults.XboxGamepadEnabled;
+        DualSenseGamepadSwitch.IsOn = defaults.DualSenseGamepadEnabled;
         QuitAfterSwitch.IsOn = defaults.QuitAfterStream;
         _settingsReady = true;
 
@@ -2794,6 +2821,8 @@ public sealed partial class MainWindow : Window
         _settings.OverlayOpacity = defaults.OverlayOpacity;
         _settings.OverlayPosition = defaults.OverlayPosition;
         _settings.KeepAwake = defaults.KeepAwake;
+        _settings.XboxGamepadEnabled = defaults.XboxGamepadEnabled;
+        _settings.DualSenseGamepadEnabled = defaults.DualSenseGamepadEnabled;
         _settings.QuitAfterStream = defaults.QuitAfterStream;
         _settings.Save();
 

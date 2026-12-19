@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    原生手柄桥的离线验收（net8.0 / x64 控制台，仅本目录源码 + 生产桥接文件）。
+    - 直接链接实际生产文件 src\Streaming\GamepadBridge.cs（不复制、不修改）。
+    - 不携带、不构建任何原生 DLL；运行时传入本地应用输出目录，先加载该目录的
+      mlrender.dll 及其运行依赖，再通过生产桥接的 P/Invoke 调用真实导出。
+    - 不建立连接、不访问网络、真实设备或用户数据。
+    - 主项目 MoonlightWinUI.csproj 已用 <Compile Remove="tools\**" /> 排除本目录。
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>GamepadBridgeTests</RootNamespace>
+    <AssemblyName>GamepadBridgeTests</AssemblyName>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 生产桥接：链接实际源码，与测试同一程序集（GamepadBridge 为 internal static）。 -->
+    <Compile Include="$(MSBuildThisFileDirectory)..\..\src\Streaming\GamepadBridge.cs" Link="Production\GamepadBridge.cs" />
+  </ItemGroup>
+
+</Project>

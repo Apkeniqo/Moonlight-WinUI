@@ -5,7 +5,7 @@
 **A Moonlight / Sunshine streaming client for Windows**
 WinUI 3 shell + native Win32 render window
 
-![version](https://img.shields.io/badge/version-1.1.79.57-blue)
+![version](https://img.shields.io/badge/version-1.1.80-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
@@ -54,7 +54,22 @@ Moonlight For PC is a Windows Moonlight client for low-latency streaming from
 
 ## What's New
 
-Current version: **1.1.79.57**. Compared with the previous stable release **1.1.78.1** (including fixes after the last push, **1.1.79.10**):
+### 1.1.80 (current)
+
+This release focuses on **gamepad support**:
+
+- **Up to four gamepad slots**: up to four controllers are detected automatically and assigned free slots (0–3). Controllers can be hot-plugged while streaming; a freed slot can be reused, and a controller ignored while all slots are full is retried once a slot opens.
+- **Xbox and PlayStation controllers**: Xbox / XInput-compatible controllers and PlayStation controllers such as DualSense and DualShock are supported. Buttons, sticks and triggers are forwarded; left/right motor rumble (plus trigger motors where the device supports them) and touchpad input from touchpad-equipped PlayStation controllers (up to two fingers on DualSense) depend on device capabilities and host support.
+- **Neutral input on focus loss**: when the stream window is not in the foreground, gamepad input is forced neutral (buttons and triggers zeroed, sticks centred, touch cancelled, rumble stopped). Returning to the stream window immediately resumes real input and the latest rumble.
+- **Reliable session lifecycle**: every stream start, reconnect and restart with new parameters re-enumerates gamepads and hands the launch bitmap to the host (used by `/launch` and `/resume`). Before stopping or exiting, gamepad polling is suspended and its state cleared so stale input or vibration does not carry over into the next session. Demo streams do not enable gamepads.
+- **Settings switches**: the Settings page gains separate Xbox and DualSense gamepad switches, on by default and applied at the next stream start (the DualSense switch also covers DualShock and other PlayStation controllers).
+- **Streaming continues regardless**: with no controller attached you can hot-plug one at any time; only a failed SDL initialization disables gamepad input, and video, keyboard and mouse keep working.
+
+> Not supported: adaptive triggers / haptics, gyro, and DualSense PCM audio haptics.
+
+### 1.1.79.57 (previous release)
+
+Compared with the previous stable release **1.1.78.1** (including fixes after the last push, **1.1.79.10**), that release included:
 
 - **LAN discovery**: the Computers page sends mDNS queries (`_nvstream._tcp` / `_moonlight._tcp`), excludes local addresses, and lists devices awaiting pairing. Selecting a device fills its address and port and continues through explicit PIN pairing.
 - **Shared pairing identity protection**: removing a PC or cancelling pairing no longer deletes the shared certificate, private key, or device ID. Credentials live in one authoritative directory; legacy credentials are validated and migrated as a complete set, and certificate/key/ID generations are never mixed.
@@ -76,6 +91,7 @@ Current version: **1.1.79.57**. Compared with the previous stable release **1.1.
 | Resolution | Runtime dynamic switching (`0x5506`); bitrate can be changed without reconnecting |
 | Display | Aspect-ratio preservation, letterbox filled with the window material, windowed / fullscreen switching |
 | Input | Keyboard and mouse (absolute / relative modes, automatic pointer lock, wheel, sensitivity, button swap) |
+| Gamepad | Up to four slots for Xbox / XInput-compatible controllers and PlayStation controllers (DualShock and DualSense): buttons, sticks and triggers, with rumble feedback and the DualSense touchpad depending on host support. Losing focus sends neutral input only and returning to the foreground resumes reporting; controllers can be hot-plugged while streaming. Separate Xbox and DualSense switches live in Settings (on by default, applied at the next stream start; the DualSense switch also covers DualShock and other PlayStation controllers). Only a failed SDL initialization disables gamepad input, and streaming is unaffected |
 | Cursor | Local cursor mode (host-pushed shape) or in-video composition |
 | Clipboard | Two-way text, image, and **file** sync (`0x5508`): files use delayed virtual-clipboard transfer, starting only on paste, preserve folder structure, and default to a 1 GB batch limit (configurable) |
 | File transfer | Bidirectional host ⇄ client transfer: paste host-copied files on the client, or paste client-copied files on the host; requires Foundation Sunshine and the Panel agent |
@@ -114,16 +130,16 @@ Current version: **1.1.79.57**. Compared with the previous stable release **1.1.
 Grab `MoonlightForPC-Setup-<version>.exe` from
 [Releases](https://github.com/Apkeniqo/Moonlight-WinUI/releases/latest) and run it.
 
-> The installer is self-signed, so Windows SmartScreen may warn you — choose "Run anyway".
+> The installer is **unsigned** (Authenticode status `NotSigned`), so Windows may warn about an unknown publisher or show a SmartScreen warning. Download only from this repository's Releases page and verify the publisher's checksum: compute the SHA-256 with `Get-FileHash .\MoonlightForPC-Setup-1.1.80.exe -Algorithm SHA256` and compare it with the value published by the publisher; do not run the file if the source or checksum does not match.
 
 Silent install and uninstall:
 
 ```powershell
 # Silent install to the default path
-MoonlightForPC-Setup-1.1.79.57.exe /silent
+MoonlightForPC-Setup-1.1.80.exe /silent
 
 # Silent install to a custom path
-MoonlightForPC-Setup-1.1.79.57.exe /silent /dir="D:\Apps\Moonlight For PC"
+MoonlightForPC-Setup-1.1.80.exe /silent /dir="D:\Apps\Moonlight For PC"
 
 # Uninstall
 & "C:\Program Files\Moonlight For PC\Uninstall.exe" /uninstall
@@ -135,7 +151,7 @@ MoonlightForPC-Setup-1.1.79.57.exe /silent /dir="D:\Apps\Moonlight For PC"
 
 1. Install and start Sunshine on the **host** and add the apps you want to stream;
 2. Open Moonlight For PC → select a device under "LAN devices" on the Computers page, or click "Pair PC" to enter its address manually;
-3. The Sunshine web UI shows a 4-digit PIN — enter it in the client to finish pairing;
+3. The client shows a 4-digit PIN — enter it in the Sunshine web UI on the host to finish pairing;
 4. Confirm the host is online on the hosts page → open the host page → pick an app to start streaming;
 5. While streaming, move the mouse to the top-right corner to reveal the gear menu, or watch the performance overlay.
 
@@ -147,6 +163,7 @@ MoonlightForPC-Setup-1.1.79.57.exe /silent /dir="D:\Apps\Moonlight For PC"
 | GPU | A GPU with D3D11VA hardware decoding (HEVC / AV1 need hardware support); PyroWave requires a Vulkan 1.1+ device |
 | Disk | About 200 MB |
 | Network | Wired gigabit LAN preferred; 5 GHz / Wi-Fi 6 for wireless |
+| Gamepad (optional) | Xbox / XInput-compatible controller or PlayStation controller (DualShock / DualSense), up to four |
 
 The client is self-contained: **no** .NET runtime or Windows App SDK runtime is required.
 
@@ -218,7 +235,7 @@ MoonlightWinUI (C# / WinUI 3)
 ├── src/
 │   ├── Windows/           Main window, stream window, control panel
 │   ├── Net/               Host HTTP and pairing (HostApi / Pairing / NativeTls / HostStore / WakeOnLan)
-│   ├── Streaming/         Streaming plumbing and settings (VideoSurface / StreamSettings / GamepadInput / ScreenInfo)
+│   ├── Streaming/         Streaming plumbing and settings (VideoSurface / StreamSettings / GamepadInput / SdlGamepad / GamepadRouter / GamepadBridge / ScreenInfo)
 │   ├── Ui/                App cards and layout panels (FluentCard / HorizontalGridPanel / AdaptiveWrapPanel)
 │   └── Interop/           Win32 input and window subclassing
 ├── tools/
@@ -259,11 +276,11 @@ HTTP endpoints:
 ## Known Limitations
 
 - **Windows x64 only**;
-- **No gamepad input** (XInput / DInput not implemented yet);
+- **Gamepads**: rumble feedback and the DualSense touchpad depend on host support. **Adaptive triggers / haptics, gyro, and DualSense PCM audio haptics are not supported.** Controllers can be hot-plugged at any time while streaming; only a failed SDL3 initialization disables gamepad input, and streaming continues as usual (each controller family can be disabled in Settings);
 - **LAN discovery is IPv4-only** (excluding `169.254/16` link-local networks): if mDNS is filtered by the router or UDP 5353 is blocked by a firewall, add the host manually;
 - **Microphone input is not supported yet** (speaker output is supported);
 - **PyroWave GPU zero-copy is enabled by default**: set `ML_PYROWAVE_GPU=0` to force CPU readback;
-- **The installer is not code-signed**: SmartScreen will warn about an unknown publisher — choose "Run anyway" (SignPath / Azure Trusted Signing applications are in progress);
+- **The installer is unsigned** (Authenticode status `NotSigned`): Windows may warn about an unknown publisher or show a SmartScreen warning. Download only from this repository's Releases page and verify the publisher's checksum; do not dismiss warnings for files whose source or checksum does not match (SignPath / Azure Trusted Signing applications are in progress);
 - **Logs** live under `%LOCALAPPDATA%\MoonlightForPC`; the program directory is not used for logs;
 - **Host file transfer** requires Foundation Sunshine with `file_transfer`, `clipboard_sync`, and the Panel agent; the default batch limit is 1 GB (0 = unlimited);
 - **Settings may live in three candidate locations**: `%LOCALAPPDATA%\MoonlightForPC` → `%TEMP%\MoonlightForPC` → the program directory, using the first one that is writable.
@@ -273,7 +290,7 @@ HTTP endpoints:
 | Feature | Status |
 |---|---|
 | Code signing (SignPath / Azure Trusted Signing) | In preparation |
-| Gamepad support (XInput / DInput) | Planned |
+| Gamepad support (Xbox / PlayStation) | Completed (1.1.80): up to four slots with buttons / sticks / triggers / rumble feedback and the DualSense touchpad; separate Xbox / DualSense switches in Settings (the latter also covers DualShock and other PlayStation controllers) |
 | HDR support (HDR10 / HLG) | Completed (1.1.72.1); white-flash fix in 1.1.73 |
 | Multiple host addresses | Completed (1.1.74) |
 | Host certificate pinning | Completed (1.1.72.1); strict per-request isolation and identity protections in 1.1.79.57 |

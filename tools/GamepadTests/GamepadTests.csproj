@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    独立的手柄回归测试工程（net8.0 / x64 控制台）。
+    - 只编译本目录源码；生产代码通过“存在才链接”的方式引入 src\Streaming 下的
+      GamepadInput.cs / SdlGamepad.cs / GamepadRouter.cs，不复制、不修改生产文件。
+    - 主项目 MoonlightWinUI.csproj 已通过 <Compile Remove="tools\**" /> 排除本目录。
+    - 仓库根目录的 SDL3.dll（3.4.18）被复制到输出目录，测试只通过 SDL 虚拟摇杆注入输入，
+      不读写任何真实手柄。
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>GamepadTests</RootNamespace>
+    <AssemblyName>GamepadTests</AssemblyName>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <SatelliteResourceLanguages>zh-Hans;en</SatelliteResourceLanguages>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <ProductionDir>$(MSBuildThisFileDirectory)..\..\src\Streaming</ProductionDir>
+  </PropertyGroup>
+
+  <!-- 生产源文件按存在链接；本测试工程没有跳过生产的模式，构建必须编译真实生产实现。 -->
+  <ItemGroup>
+    <Compile Include="$(ProductionDir)\GamepadInput.cs" Link="Production\GamepadInput.cs"
+             Condition="Exists('$(ProductionDir)\GamepadInput.cs')" />
+    <Compile Include="$(ProductionDir)\SdlGamepad.cs" Link="Production\SdlGamepad.cs"
+             Condition="Exists('$(ProductionDir)\SdlGamepad.cs')" />
+    <Compile Include="$(ProductionDir)\GamepadRouter.cs" Link="Production\GamepadRouter.cs"
+             Condition="Exists('$(ProductionDir)\GamepadRouter.cs')" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)..\..\SDL3.dll" Link="SDL3.dll"
+          CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(MSBuildThisFileDirectory)..\..\SDL3.dll')" />
+  </ItemGroup>
+
+</Project>

@@ -287,8 +287,16 @@ public sealed partial class StreamWindow : Window
             _connWatch?.Stop();
             _pointerTimer?.Stop();
             NativeMouse.RestoreSystemCursor();
-            _gamepad?.Dispose();
-            _gamepad = null;
+            // 退出释放：复用 SuspendGamepadForStop（停表、解绑、Suspend 停震/清键），再 Dispose；
+            // 之后 CleanupNativeAsync 在后台 StopStream 时不会再有 Tick 并发进入手柄层。
+            SuspendGamepadForStop();
+            if (_gamepad is not null)
+            {
+                try { _gamepad.Dispose(); }
+                catch (Exception ex) { ChildDiag($"gamepad: Dispose 异常：{ex.GetType().Name} {ex.Message}"); }
+                _gamepad = null;
+                ChildDiag("gamepad: 已释放（退出串流）");
+            }
             var closingVideo = _video;
             _video = null;
             SetThreadExecutionState(EsContinuous);   // 解除防休眠
@@ -1133,6 +1141,8 @@ public sealed partial class StreamWindow : Window
 
     private async Task StopBeforeRestartAsync(VideoSurface video)
     {
+        // 重连 / 参数重启：后台 StopStream 之前先在 UI 线程停表并 Suspend，直到下一次 Prepare 才恢复 Tick
+        SuspendGamepadForStop();
         var stop = Task.Run(video.StopStream);
         _nativeSessionOperation = stop;
         if (await Task.WhenAny(stop, Task.Delay(5000)) != stop)
@@ -1146,6 +1156,9 @@ public sealed partial class StreamWindow : Window
     {
         video.SetHdrOutput(_settings.HdrMode != 0);
         var settings = _settings.Clone();
+        // 重连 / 按新参数重启同样是真实 StartStream：旧会话已 Stop 完毕，在 UI 线程重新 Prepare 并下发启动位图。
+        // （调用点都在 UI 线程：RestartStreamCoreAsync / ConnectionWatchTick，await 后回到 UI 同步上下文）
+        PrepareGamepadForStart();
         var start = Task.Run(() => video.StartStream(
             _host, settings.Width, settings.Height, settings.Fps, settings.BitrateKbps,
             _appId, settings.Codec, settings.HdrMode, settings.HostPort, settings.HostCertSha256));
@@ -1278,6 +1291,10 @@ public sealed partial class StreamWindow : Window
     private bool _lostBeforeFirstFrame;
     private bool _handshakeComplete;
     private GamepadInput? _gamepad;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _gamepadTimer;   // UI 线程约 8ms 驱动手柄输入
+    private bool _gamepadInitDone;      // 只尝试初始化一次（失败或开关全关后不再重试）
+    private bool _gamepadPrepared;      // 本轮 StartStream 已 Prepare 且未 Suspend：只有此时 Tick 才被允许
+    private long _lastGamepadErrorLogTick;   // 手柄层异常日志节流（避免每 8ms 刷屏）
     private DispatcherTimer? _perfCardTimer;   // 已停用：性能卡片改由 WinUI PerfOverlay 承载
     private bool _closed;   // StreamWindow 已关闭：所有定时器回调必须提前退出
     private DispatcherTimer? _renderWatchdog;   // Rendering 停摆时的兜底驱动
@@ -1498,6 +1515,11 @@ public sealed partial class StreamWindow : Window
         {
             return;
         }
+
+        // 主窗口刚切的手柄开关要同步进本窗口的设置快照，否则本窗口随后因改码率/分辨率/全屏保存时
+        // 会用旧开关值覆盖掉主窗口的改动。已创建的 GamepadInput 实例不重建，本次串流不受影响。
+        _settings.XboxGamepadEnabled = saved.XboxGamepadEnabled;
+        _settings.DualSenseGamepadEnabled = saved.DualSenseGamepadEnabled;
 
         if (saved.BackdropKind == _settings.BackdropKind)
         {
@@ -2313,6 +2335,133 @@ public sealed partial class StreamWindow : Window
 
         DiagLog.Write("childdiag.log", text);
     }
+
+    // ---------------- 手柄生命周期（GamepadInput + GamepadBridge） ----------------
+    // 所有调用只在 UI 线程；演示流不创建也不轮询；任何失败只记日志，不影响串流。
+
+    private static void GamepadDiag(string message) => ChildDiag("gamepad: " + message);
+
+    /// <summary>每次真实 StartStream 前（UI 线程）：枚举/注册手柄，把启动位图交给桥接，成功后启动约 8ms 的 UI 轮询。</summary>
+    private void PrepareGamepadForStart()
+    {
+        if (!_demo && !_gamepadInitDone)
+        {
+            // 开关在本次串流首次准备时定型：两开关全关也置 _gamepadInitDone，重连时不会误开启。
+            _gamepadInitDone = true;
+            var xbox = _settings.XboxGamepadEnabled;
+            var dual = _settings.DualSenseGamepadEnabled;
+            if (xbox || dual)
+            {
+                try { _gamepad = new GamepadInput(GamepadDiag, xbox, dual); }
+                catch (Exception ex)
+                {
+                    _gamepad = null;   // 初始化失败 / SDL 缺失：串流继续，本次只是没有手柄输入
+                    ChildDiag($"gamepad: 初始化失败（串流继续）：{ex.GetType().Name} {ex.Message}");
+                }
+            }
+            else { ChildDiag("gamepad: Xbox / DualSense 开关均关闭，本次串流不启用手柄"); }
+        }
+
+        var mask = 0;
+        var prepared = false;
+        _gamepadPrepared = false;
+        try
+        {
+            if (_gamepad is not null) { mask = _gamepad.Prepare(); prepared = true; }
+        }
+        catch (Exception ex)
+        {
+            mask = 0;   // Prepare 失败：仍要下发 0，不能把上一次的启动位图带给新会话
+            ChildDiag($"gamepad: Prepare 失败（已忽略，串流继续）：{ex.GetType().Name} {ex.Message}");
+        }
+
+        try
+        {
+            GamepadBridge.SetLaunchMask(mask);
+            _gamepadPrepared = prepared;
+        }
+        catch (Exception ex)
+        {
+            ChildDiag($"gamepad: SetLaunchMask 失败（本次不轮询手柄，串流继续）：{ex.GetType().Name} {ex.Message}");
+        }
+
+        ChildDiag($"gamepad: prepare mask=0x{mask:X} prepared={_gamepadPrepared} demo={_demo}");
+        if (_gamepadPrepared) { StartGamepadTimer(); } else { _gamepadTimer?.Stop(); }
+    }
+
+    /// <summary>StopStream 之前（UI 线程）：停止并解绑轮询表，再 Suspend（停震/清键），直到下一次 Prepare 才恢复 Tick。</summary>
+    private void SuspendGamepadForStop()
+    {
+        _gamepadPrepared = false;
+        if (_gamepadTimer is not null)
+        {
+            _gamepadTimer.Stop();
+            _gamepadTimer.Tick -= GamepadTimer_Tick;
+            _gamepadTimer = null;
+        }
+
+        if (_gamepad is null) { return; }
+        try { _gamepad.Suspend(); ChildDiag("gamepad: 已挂起（停表/停震/清键）"); }
+        catch (Exception ex) { ChildDiag($"gamepad: Suspend 异常（已忽略）：{ex.GetType().Name} {ex.Message}"); }
+    }
+
+    /// <summary>UI 线程约 8ms 一拍（DispatcherQueueTimer）；无实体手柄时 Tick 内部自查连接并快速返回，不忙等。</summary>
+    private void StartGamepadTimer()
+    {
+        if (_gamepadTimer is null)
+        {
+            _gamepadTimer = DispatcherQueue.CreateTimer();
+            _gamepadTimer.Interval = TimeSpan.FromMilliseconds(8);
+            _gamepadTimer.IsRepeating = true;
+            _gamepadTimer.Tick += GamepadTimer_Tick;
+        }
+
+        if (!_gamepadTimer.IsRunning) { _gamepadTimer.Start(); }
+    }
+
+    private void GamepadTimer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
+    {
+        if (_closed || _gamepad is null || !_gamepadPrepared) { sender.Stop(); return; }
+
+        try
+        {
+            // 失焦只发中立、回到前台重新上报真实状态，由 Tick 内部处理；焦点必须是真正的串流窗口（见 IsStreamForeground）。
+            _gamepad.Tick(IsStreamForeground());
+        }
+        catch (Exception ex)
+        {
+            if (Environment.TickCount64 - _lastGamepadErrorLogTick > 5000)
+            {
+                _lastGamepadErrorLogTick = Environment.TickCount64;
+                ChildDiag($"gamepad: Tick 异常（已忽略，串流继续）：{ex.GetType().Name} {ex.Message}");
+            }
+        }
+    }
+
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+
+    /// <summary>
+    /// 手柄焦点：GetForegroundWindow 必须是实际串流顶层窗口（均为顶层，直接比较）。
+    /// Win32 串流时前台是原生 SUI 顶层窗口（WinUI 窗口已 AppWindow.Hide，Activated 不可靠），只有备用路径才看 _streamHwnd。
+    /// </summary>
+    private bool IsStreamForeground()
+    {
+        var fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero) { return false; }
+
+        if (_childVideoCreated && _video is { } video)
+        {
+            try
+            {
+                var native = video.StreamWindowHandle;   // SUI 顶层窗口；备用路径未创建 SUI 时为 0，退回 _streamHwnd
+                if (native != IntPtr.Zero) { return fg == native && !IsIconic(native); }
+            }
+            catch { /* 旧原生库无此导出：退回 WinUI 窗口 */ }
+        }
+
+        return _streamHwnd != IntPtr.Zero && fg == _streamHwnd && !IsIconic(_streamHwnd);
+    }
     /// <summary>把原生子窗口摆到视频矩形上（含信箱留边）。</summary>
     private void UpdateChildVideoRect()
     {
@@ -2562,6 +2711,9 @@ public sealed partial class StreamWindow : Window
         // 窗口可能已经存在（复用），HDR 开关变了必须在这里同步交换链格式，
         // 否则 HdrMode=HLG 但交换链还是 8-bit SDR → HDR 内容按 SDR 输出 → 过曝
         _video.SetHdrOutput(_settings.HdrMode != 0);
+
+        // 普通启动（Win32 顶层串流窗口 / 原生子窗口）：真实 StartStream 前先在 UI 线程 Prepare 并下发启动位图
+        PrepareGamepadForStart();
 
         var rc = _video.StartStream(
             _host, _settings.Width, _settings.Height, _settings.Fps, _settings.BitrateKbps,
@@ -2975,6 +3127,8 @@ public sealed partial class StreamWindow : Window
             }
             else
             {
+                // 备用路径（ML_CHILDVIDEO=0，纯 WinUI 视频面）同样是真实 StartStream：先 Prepare 并下发启动位图
+                PrepareGamepadForStart();
                 var rc = _video.StartStream(
                     _host, _settings.Width, _settings.Height, _settings.Fps, _settings.BitrateKbps,
                     _appId, _settings.Codec, _settings.HdrMode, _settings.HostPort, _settings.HostCertSha256);
