@@ -5,7 +5,7 @@
 **A Moonlight / Sunshine streaming client for Windows**
 WinUI 3 shell + native Win32 render window
 
-![version](https://img.shields.io/badge/version-1.1.80-blue)
+![version](https://img.shields.io/badge/version-1.1.83-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
@@ -55,7 +55,24 @@ Moonlight For PC is a Windows Moonlight client for low-latency streaming from
 
 ## What's New
 
-### 1.1.80 (current)
+### 1.1.83 (stable release)
+
+This stable release collects all user-facing changes since the previous stable release, **1.1.80**:
+
+- **Named stream presets**: Save the current streaming parameters as a named preset and manage presets from Settings; on a PC's Apps page, choose the global default or an existing preset, applied the next time a new stream starts. Temporary in-stream adjustments affect only the current session and never overwrite the active preset or global default; ports, certificates, logs, theme and card layout are not stored in presets.
+- **Settings and UI**: Settings has a category rail that highlights the current section as you scroll and supports click-to-jump, with inertia for mouse-wheel and touch scrolling. App cards fade and blur at the edges while scrolling horizontally, according to the actual scrollable margin on each side. When maximized (not full screen), video and status overlays avoid the caption buttons.
+- **Resume the original app only**: Automatic reconnect applies only to confirmed network interruptions and resumes only the original app that is still running; it never relaunches or switches apps. Host-reported app exit, host or app errors, explicit refusals and a stopped service do not trigger reconnect.
+- **HDR / SDR and Main10**: Correct the YCbCr range, chroma centre and colour matrices for BT.2020/PQ and BT.709/SDR; add the BT.2100 HLG OOTF; update HDR parameters for PyroWave's three planes; fix SDR→PQ gamut conversion; track HDR state per frame and remove fabricated static HDR metadata. Software-decoded HEVC Main10 is uploaded as P010 and shares the HDR output pipeline. Fixes cover target displays in multi-monitor setups, swap-chain failure, 10-bit software decoding and persistent-settings isolation. If the target display has HDR disabled or the codec cannot carry HDR, the current session uses SDR without changing the saved preference.
+- **Unified gamepad settings and advanced feedback**: The separate Xbox and DualSense switches are merged into one "Enable gamepad" switch (either switch on in legacy settings counts as on; changes apply to the next stream). LED lighting, motion and battery reporting follow actual device capabilities. Adaptive triggers are used only with a genuine DualSense / DualSense Edge in a DS5-identity session; forwarded lighting does not mean adaptive triggers were sent or applied.
+- **Raw PCM haptics over USB (experimental)**: Available only for a genuine DualSense / DualSense Edge over USB with a matching ready four-channel, 48 kHz audio endpoint and completed capability negotiation. It also requires matching game output and Foundation Sunshine's native DualSense component. Bluetooth has no raw PCM path and uses ordinary motor fallback only. Advanced gamepad capabilities are not claimed to be hardware-verified.
+
+**How to use**
+
+1. **Presets**: Adjust streaming parameters in Settings and click "Save as preset"; use "Manage presets" to rename, overwrite or delete presets. On a PC's Apps page, choose "Global default" or an existing preset from the "Preset" selector at the top; it applies the next time a new stream starts.
+2. **Settings and gamepads**: Click the category lines on the right of Settings to jump to a section. Before streaming with a controller, turn on "Enable gamepad" in Settings and optionally choose a virtual gamepad type (Auto / Xbox 360 / DS4 / DS5). DualSense advanced features require the matching host component; actual behaviour depends on the device, host and game.
+3. **HDR**: Choose HDR10 (PQ) or HLG in Settings. The host must support HEVC Main10, and HDR must be enabled for the current display in Windows. Otherwise the current session uses SDR and keeps the saved preference.
+
+### 1.1.80 (released)
 
 This release focuses on **gamepad support**:
 
@@ -87,12 +104,12 @@ Compared with the previous stable release **1.1.78.1** (including fixes after th
 |---|---|
 | Video decoding | H.264 / HEVC / AV1 with D3D11VA hardware decoding and software fallback |
 | HDR | HDR10 (PQ) and HLG: 10-bit swap chain and BT.2020/PQ output; SDR content is converted to PQ (203-nit reference white), HLG is decoded and converted to PQ, and HDR10 is passed through. The performance overlay shows the active HDR format; fullscreen/window/maximize transitions avoid white flashes |
-| PyroWave (experimental) | Intra-only experimental path, **requires Foundation Sunshine**. Decoder output is presented directly; GPU zero-copy (three shared textures for Y/Cb/Cr, Vulkan → D3D11) is **enabled by default** — set `ML_PYROWAVE_GPU=0` to force CPU readback. Automatic SDR fallback and an on-screen notice apply when the host's colour contract does not satisfy HDR output |
+| PyroWave (experimental) | Intra-only experimental path, **requires Foundation Sunshine**. Decoder output is presented directly; GPU zero-copy (three shared textures for Y/Cb/Cr, Vulkan → D3D11) is **enabled by default** — set `ML_PYROWAVE_GPU=0` to force CPU readback. The render path is selected from the transport information actually received; it does not restart on its own because of a general connection failure or timeout |
 | Audio | Opus decoding → WASAPI shared-mode output |
 | Resolution | Runtime dynamic switching (`0x5506`); bitrate can be changed without reconnecting |
 | Display | Aspect-ratio preservation, letterbox filled with the window material, windowed / fullscreen switching |
 | Input | Keyboard and mouse (absolute / relative modes, automatic pointer lock, wheel, sensitivity, button swap) |
-| Gamepad | Up to four slots for Xbox / XInput-compatible controllers and PlayStation controllers (DualShock and DualSense): buttons, sticks and triggers, with rumble feedback and the DualSense touchpad depending on host support. Losing focus sends neutral input only and returning to the foreground resumes reporting; controllers can be hot-plugged while streaming. Separate Xbox and DualSense switches live in Settings (on by default, applied at the next stream start; the DualSense switch also covers DualShock and other PlayStation controllers). Only a failed SDL initialization disables gamepad input, and streaming is unaffected |
+| Gamepad | Up to four slots for Xbox / PlayStation controllers (DualShock, DualSense): buttons, sticks, triggers, rumble feedback and touchpad; neutral input on focus loss and hot-plugging while streaming. Settings has one unified "Enable gamepad" switch (applies to the next stream); only failed SDL initialization disables gamepad input, without affecting streaming. Advanced feedback follows real device capabilities: adaptive triggers (genuine DualSense / DualSense Edge with a valid DS5 identity only), LED lighting, motion and battery reporting. Raw PCM haptics over the four-channel 48 kHz USB endpoint is experimental, requiring a matching ready physical endpoint and cooperation from the game and Foundation Sunshine's native DualSense component; Bluetooth has no raw PCM, and forwarded lighting does not mean triggers were sent or applied. No hardware verification is claimed |
 | Cursor | Local cursor mode (host-pushed shape) or in-video composition |
 | Clipboard | Two-way text, image, and **file** sync (`0x5508`): files use delayed virtual-clipboard transfer, starting only on paste, preserve folder structure, and default to a 1 GB batch limit (configurable) |
 | File transfer | Bidirectional host ⇄ client transfer: paste host-copied files on the client, or paste client-copied files on the host; requires Foundation Sunshine and the Panel agent |
@@ -104,7 +121,7 @@ Compared with the previous stable release **1.1.78.1** (including fixes after th
 | Fallback notices | Hardware→software decode fallback, PyroWave GPU fallback, and HDR downgrade appear as transient capsules near the bottom centre without dimming the picture |
 | Performance overlay | FPS / bitrate / network latency / packet loss / decode time, with adjustable position and opacity |
 | Frame rate | The configured target is sent directly to the host; up to 500 fps with 144/165/180/240/360 presets; a dedicated native render thread is no longer bounded by the UI thread's 60 Hz tick |
-| Reconnect | Stall-based disconnect detection at 1.5 s, overlay progress, recovery after sustained decoded frames, and at most 5 retries. Keyframe gating, decoder flushing, and swap-chain/PyroWave resource rebuilds reduce green frames, green strips, and shutdown hangs; host `minimum_fps_target` should be configured to sustain the target rate |
+| Reconnect | At **1.5 s** of receive silence, probe silently without showing the overlay (without waiting for MLC's 10-second TCP timeout); show the overlay only once a reconnect is confirmed. Reconnect only when there is evidence of a network interruption, and resume only the original app that is still running (never relaunch or switch apps). Recover after sustained decoded frames (two consecutive ticks with new packets and decoded frames), with at most 5 retries. Keyframe gating, decoder flushing, and swap-chain/PyroWave resource rebuilds reduce green frames, green strips, and shutdown hangs; host `minimum_fps_target` should be configured to sustain the target rate |
 
 ### UI
 
@@ -116,6 +133,7 @@ Compared with the previous stable release **1.1.78.1** (including fixes after th
 - Re-adding an already paired host updates its address instead of pairing again;
 - Single instance: launching again activates the existing window;
 - Settings page supports mouse wheel, scrollbar and touch dragging with inertia;
+- Stream presets: save the current streaming parameters as a named preset in Settings and manage presets; choose the global default or an existing preset per PC on the Apps page (applies to the next new stream). Temporary in-stream menu adjustments do not overwrite the active named preset or the global default; ports, certificates, logs, theme and card layout are not stored in presets;
 - Wake-on-LAN.
 
 ### Installation & maintenance
@@ -131,16 +149,16 @@ Compared with the previous stable release **1.1.78.1** (including fixes after th
 Grab `MoonlightForPC-Setup-<version>.exe` from
 [Releases](https://github.com/Apkeniqo/Moonlight-WinUI/releases/latest) and run it.
 
-> The installer is **unsigned** (Authenticode status `NotSigned`), so Windows may warn about an unknown publisher or show a SmartScreen warning. Download only from this repository's Releases page and verify the publisher's checksum: compute the SHA-256 with `Get-FileHash .\MoonlightForPC-Setup-1.1.80.exe -Algorithm SHA256` and compare it with the value published by the publisher; do not run the file if the source or checksum does not match.
+> The installer is **unsigned** (Authenticode status `NotSigned`), so Windows may warn about an unknown publisher or show a SmartScreen warning. Download only from this repository's Releases page and verify the publisher's checksum: compute the SHA-256 with `Get-FileHash .\MoonlightForPC-Setup-1.1.83.exe -Algorithm SHA256` and compare it with the value published by the publisher; do not run the file if the source or checksum does not match.
 
 Silent install and uninstall:
 
 ```powershell
 # Silent install to the default path
-MoonlightForPC-Setup-1.1.80.exe /silent
+MoonlightForPC-Setup-1.1.83.exe /silent
 
 # Silent install to a custom path
-MoonlightForPC-Setup-1.1.80.exe /silent /dir="D:\Apps\Moonlight For PC"
+MoonlightForPC-Setup-1.1.83.exe /silent /dir="D:\Apps\Moonlight For PC"
 
 # Uninstall
 & "C:\Program Files\Moonlight For PC\Uninstall.exe" /uninstall
@@ -151,7 +169,7 @@ MoonlightForPC-Setup-1.1.80.exe /silent /dir="D:\Apps\Moonlight For PC"
 > [Foundation Sunshine](https://github.com/AlkaidLab/foundation-sunshine) is recommended on the host side (see the comparison table above).
 
 1. Install and start Sunshine on the **host** and add the apps you want to stream;
-2. Open Moonlight For PC → select a device under "LAN devices" on the Computers page, or click "Pair PC" to enter its address manually;
+2. Open Moonlight For PC → the Computers page lists paired PCs together with PCs discovered on the same LAN; an unpaired PC has a lock of the same size over its icon, and clicking it starts pairing. You can also click "Pair PC" to enter its address manually;
 3. The client shows a 4-digit PIN — enter it in the Sunshine web UI on the host to finish pairing;
 4. Confirm the host is online on the hosts page → open the host page → pick an app to start streaming;
 5. While streaming, move the mouse to the top-right corner to reveal the gear menu, or watch the performance overlay.
@@ -293,7 +311,7 @@ HTTP endpoints:
 ## Known Limitations
 
 - **Windows x64 only**;
-- **Gamepads**: rumble feedback and the DualSense touchpad depend on host support. **Adaptive triggers / haptics, gyro, and DualSense PCM audio haptics are not supported.** Controllers can be hot-plugged at any time while streaming; only a failed SDL3 initialization disables gamepad input, and streaming continues as usual (each controller family can be disabled in Settings);
+- **Gamepads**: rumble feedback and the DualSense touchpad depend on host support. Adaptive triggers (genuine DualSense / DualSense Edge with a valid DS5 identity only), LED lighting, motion and battery reporting follow actual device capabilities. Raw PCM haptics over the four-channel 48 kHz USB endpoint is experimental: the physical endpoint must match the controller and be ready, and it also depends on game output plus Foundation Sunshine's native DualSense component and supporting transport components. Bluetooth provides no raw PCM and uses ordinary motor fallback only. Forwarded lighting does not mean adaptive triggers were sent or applied, and no hardware verification is claimed for these advanced capabilities. Controllers can still be hot-plugged at any time while streaming; only a failed SDL3 initialization disables gamepad input, and streaming continues as usual (the unified "Enable gamepad" switch in Settings disables gamepads);
 - **LAN discovery is IPv4-only** (excluding `169.254/16` link-local networks): if mDNS is filtered by the router or UDP 5353 is blocked by a firewall, add the host manually;
 - **Microphone input is not supported yet** (speaker output is supported);
 - **PyroWave GPU zero-copy is enabled by default**: set `ML_PYROWAVE_GPU=0` to force CPU readback;
@@ -307,7 +325,7 @@ HTTP endpoints:
 | Feature | Status |
 |---|---|
 | Code signing (SignPath / Azure Trusted Signing) | In preparation |
-| Gamepad support (Xbox / PlayStation) | Completed (1.1.80): up to four slots with buttons / sticks / triggers / rumble feedback and the DualSense touchpad; separate Xbox / DualSense switches in Settings (the latter also covers DualShock and other PlayStation controllers) |
+| Gamepad support (Xbox / PlayStation) | Completed (1.1.83): up to four slots with buttons / sticks / triggers / rumble feedback and the DualSense touchpad; unified "Enable gamepad" switch, adaptive triggers / LED lighting / motion / battery reporting according to actual device capabilities, and experimental raw PCM haptics over USB four-channel 48 kHz audio endpoints (no hardware verification claimed) |
 | HDR support (HDR10 / HLG) | Completed (1.1.72.1); white-flash fix in 1.1.73 |
 | Multiple host addresses | Completed (1.1.74) |
 | Host certificate pinning | Completed (1.1.72.1); strict per-request isolation and identity protections in 1.1.79.57 |

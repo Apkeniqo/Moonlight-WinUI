@@ -5,7 +5,7 @@
 **Windows 上的 Moonlight / Sunshine 串流客户端**
 WinUI 3 界面 + 原生 Win32 渲染窗口
 
-![version](https://img.shields.io/badge/version-1.1.80-blue)
+![version](https://img.shields.io/badge/version-1.1.83-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
@@ -55,7 +55,24 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 
 ## 最近更新
 
-### 1.1.80（当前版本）
+### 1.1.83（正式版）
+
+本次正式版汇总上一正式版 **1.1.80** 以来的全部更新：
+
+- **命名串流预设**：设置页可把当前串流参数保存为命名预设并管理；电脑应用页可为每台电脑选择「全局默认」或已有预设，下次开始新串流生效。串流中的临时调整只影响当前会话，不覆写预设或全局默认；端口、证书、日志、主题与卡片布局不存入预设。
+- **设置与界面**：设置页新增分类短横线导航，随滚动高亮当前分类并可点击跳转，滚轮与触控滚动带惯性；应用页横向滚动时，卡片边缘按实际可滚余量渐隐与高斯模糊；最大化（非全屏）时视频与状态遮罩避开标题栏按钮。
+- **只恢复原应用**：仅明确的网络中断才自动重连，且只恢复仍在运行的原应用，不重启或切换应用；主机通知退出、主机或应用错误、明确拒绝及服务停止不重连。
+- **HDR / SDR 与 Main10**：修正 BT.2020/PQ 与 BT.709/SDR 的 YCbCr 范围、色度中心及色彩矩阵，补齐 HLG 的 BT.2100 OOTF，修复 PyroWave 三平面未更新 HDR 参数和 SDR→PQ 色域转换；按帧同步 HDR 状态并移除伪造的静态元数据。HEVC Main10 软解按 P010 上屏并与 HDR 输出共用管线；修复多屏目标显示器、交换链失败、软解 10-bit 与持久设置隔离。目标显示器未开 HDR 或编码不支持时，本次会话降级 SDR，不改持久设置。
+- **统一手柄设置与高级反馈**：Xbox / DualSense 分项开关合并为统一「启用手柄」开关（旧配置任一开启即视为开启，下次串流生效）。灯光（LED）、体感与电量上报按真实设备能力提供；自适应扳机仅用于真实 DualSense / DualSense Edge 且 DS5 身份有效的会话，灯光转发不等于扳机已发送或生效。
+- **USB 原始 PCM 触觉（实验性）**：仅真实 DualSense / DualSense Edge 经 USB 连接、四声道 48 kHz 音频端点匹配就绪且完成能力协商时可用；需游戏输出对应触觉并配合 Foundation Sunshine 原生 DualSense 组件。蓝牙无原始 PCM，仅普通马达回退；高级手柄能力不宣称已完成实机验证。
+
+**使用方法**
+
+1. **预设**：在设置页调好串流参数后点「保存为预设」，用「管理预设」重命名、覆盖或删除；进入电脑的应用页，在顶部「预设」下拉框选「全局默认」或已有预设，下次开始串流生效。
+2. **设置与手柄**：设置页右侧的短横线可点击跳转。串流前在设置页打开「启用手柄」，按需选择虚拟手柄类型（自动识别 / Xbox 360 / DS4 / DS5）；DualSense 高级能力需主机安装对应组件，具体表现取决于设备、主机与游戏支持。
+3. **HDR**：在设置页选择 HDR10（PQ）或 HLG；主机需支持 HEVC Main10，并在 Windows 中为当前显示器开启 HDR。条件不满足时本次使用 SDR，已保存的偏好不变。
+
+### 1.1.80（已发布）
 
 本次发布聚焦**手柄支持**：
 
@@ -87,12 +104,12 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 |---|---|
 | 视频解码 | H.264 / HEVC / AV1，D3D11VA 硬件解码 + 软件回退 |
 | HDR | HDR10（PQ）与 HLG：10-bit 交换链 + BT.2020/PQ 输出；SDR 内容自动 SDR→PQ（203 nits 参考白），HLG 走反 OETF→线性→PQ，HDR10 直出；性能浮窗显示当前 HDR 格式；**全屏 / 切换窗口 / 最大化不再闪白**（1.1.73） |
-| PyroWave（实验） | 帧内编码实验路径，**需要 Foundation Sunshine**；解码器输出直接上屏，GPU 零拷贝（Y/Cb/Cr 三张共享纹理，Vulkan → D3D11）**默认启用**，想强制走 CPU 回读设 `ML_PYROWAVE_GPU=0`；主机颜色契约不满足 HDR 时自动降级 SDR 并提示 |
+| PyroWave（实验） | 帧内编码实验路径，**需要 Foundation Sunshine**；解码器输出直接上屏，GPU 零拷贝（Y/Cb/Cr 三张共享纹理，Vulkan → D3D11）**默认启用**，想强制走 CPU 回读设 `ML_PYROWAVE_GPU=0`；按实际收到的传输信息选择渲染路径，不因一般连接失败或超时自行重启 |
 | 音频 | Opus 解码 → WASAPI 共享模式输出 |
 | 分辨率 | 运行时动态切换（`0x5506`），可单独调整码率而不重连 |
 | 画面 | 保持宽高比、黑边填充窗口材质、窗口 / 全屏切换 |
 | 输入 | 键盘、鼠标（绝对 / 相对两种模式、自动指针锁定、滚轮、灵敏度、左右键交换） |
-| 手柄 | 最多 4 个手柄槽，支持 Xbox / XInput 兼容手柄与 PlayStation 手柄（DualShock、DualSense）：按键、摇杆、扳机，震动回传与 DualSense 触控板取决于主机支持；失焦只发中立、回到前台恢复上报，串流中可热插拔；设置页可分别开关 Xbox / DualSense（默认开，下次串流生效；后者同时覆盖 DualShock 等 PlayStation 手柄）；SDL 初始化失败才禁用手柄输入，不影响串流 |
+| 手柄 | 最多 4 槽，支持 Xbox / PlayStation（DualShock、DualSense）：按键、摇杆、扳机、震动回传、触控板；失焦发中立、可热插拔；设置页为统一「启用手柄」开关（下次串流生效）；SDL 初始化失败才禁用输入，不影响串流。高级反馈按真实设备能力：自适应扳机（仅真实 DualSense / DualSense Edge 且 DS5 身份有效）、LED、体感、电量上报；USB 四声道 48 kHz 原始 PCM 触觉为实验性，需实体端点匹配就绪并配合游戏与 Foundation Sunshine 原生 DualSense 组件，蓝牙无原始 PCM；灯光转发不等于扳机已发送或生效，不宣称实机验证 |
 | 光标 | 本地光标模式（主机推送形状）与视频内合成两种方式 |
 | 剪贴板 | 文本、图片、**文件**双向同步（`0x5508`）：文件走虚拟剪贴板（`FileGroupDescriptorW` + 延迟 `FileContents`），**粘贴时才开始传输**；保留目录结构；单批默认上限 1 GB（可调，超限提示“文件大小超过设定值（xxxMB），将不会复制”）；成功提示可关闭 |
 | 文件传输 | 主机 ⇄ 客户端双方向：主机复制的文件在客户端粘贴（延时拉取 + 系统复制窗口），客户端复制的文件在主机粘贴（kind 4 offer + kind 5 分块回传）；需要 Foundation Sunshine 与 Panel agent |
@@ -104,7 +121,7 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 | 降级提示 | 硬件解码回退软解、PyroWave GPU 回退、HDR 降级等事件显示为画面中下方胶囊提示（淡入淡出、不压暗画面） |
 | 性能浮窗 | FPS / 码率 / 网络延迟 / 丢包 / 解码耗时，位置与透明度可调 |
 | 帧率 | 设置值即向主机请求值（不再映射/留余量）；上限 500 fps，预设含 144/165/180/240/360；native 专用渲染线程按目标 fps 泵帧，不再受 UI 线程 60fps 限制 |
-| 断线重连 | 按收包停滞 **1.5 秒**判定断线并弹遮罩（不等 MLC 的 10 秒 TCP 超时）；连接存活并连续两拍收到新包、解出新帧后恢复，最多重试 5 次；重建时做关键帧门控、解码器 flush 与交换链/PyroWave 资源重建，修复重连绿幕、绿条和停流卡死；主机侧建议配 `minimum_fps_target` 才跑满设定帧率 |
+| 断线重连 | 收包静默 **1.5 秒**时先静默探测，不显示遮罩（不等 MLC 的 10 秒 TCP 超时）；确认重连后才显示遮罩；有网络中断证据才重连，且仅恢复仍在运行的原应用，不重启或切换应用；连接存活并连续两拍收到新包、解出新帧后恢复，最多重试 5 次；重建时做关键帧门控、解码器 flush 与交换链/PyroWave 资源重建，修复重连绿幕、绿条和停流卡死；主机侧建议配 `minimum_fps_target` 才跑满设定帧率 |
 
 ### 界面
 
@@ -112,11 +129,12 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 - 系统标题栏 + 内容延伸，窗口边框跟随系统深色主题；
 - 开屏过渡、页面切换动画（按 Windows 官方 Page Refresh 规范实现）；
 - 电脑页与应用页统一的刷新按钮与在线状态探测；
-- 局域网设备主动发现：进入电脑页自动发送 mDNS 查询（同时支持 `_nvstream._tcp` / `_moonlight._tcp`），排除本机所有网卡地址，列出其他待配对设备，点击即带入地址与端口走现有 PIN 配对流程；已配对设备换了地址时提示更新，不自动信任或写入主机列表；
+- 局域网设备主动发现：进入电脑页自动发送 mDNS 查询（同时支持 `_nvstream._tcp` / `_moonlight._tcp`），排除本机所有网卡地址；未配对电脑并入电脑页统一列表（电脑图标上覆盖同等大小的锁），点击即带入地址与端口走现有 PIN 配对流程；已配对设备换了地址时提示更新，不自动信任或写入主机列表；
 - 配对流程（PIN + 客户端证书）、应用列表与封面、远程结束运行中的应用；网络故障、指纹异常与真正的主机 `401` 分开处理，已知主机缺指纹或指纹异常时需用户显式确认后走 PIN 修复；
 - 已配对主机再次添加时沿用配对身份、把新地址**追加**为备选地址，不再重复配对；
 - 单实例启动：重复启动直接激活已运行窗口；
 - 设置页支持鼠标滚轮、拖条与触屏拖动（带惯性）；
+- 串流预设：设置页可把当前串流参数保存为命名预设并管理；应用页可为每台电脑选择「全局默认」或已有预设，下次新串流生效；串流菜单中的临时调整不覆写使用中的命名预设或全局默认；端口、证书、日志、主题与卡片布局不存入预设；
 - Wake-on-LAN 远程唤醒。
 
 ### 安装与维护
@@ -134,16 +152,16 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 前往 [Releases](https://github.com/Apkeniqo/Moonlight-WinUI/releases/latest) 下载
 `MoonlightForPC-Setup-<version>.exe`，双击安装。
 
-> 安装包**未做代码签名**（Authenticode 状态为 `NotSigned`），Windows 可能提示未知发布者或显示 SmartScreen 警告。请只从本仓库 Releases 页面下载，并核对发布方给出的校验值：可用 `Get-FileHash .\MoonlightForPC-Setup-1.1.80.exe -Algorithm SHA256` 计算 SHA-256 后与发布方公布的校验值比对；来源或校验值不符时请不要运行。
+> 安装包**未做代码签名**（Authenticode 状态为 `NotSigned`），Windows 可能提示未知发布者或显示 SmartScreen 警告。请只从本仓库 Releases 页面下载，并核对发布方给出的校验值：可用 `Get-FileHash .\MoonlightForPC-Setup-1.1.83.exe -Algorithm SHA256` 计算 SHA-256 后与发布方公布的校验值比对；来源或校验值不符时请不要运行。
 
 静默安装与卸载：
 
 ```powershell
 # 静默安装到默认路径
-MoonlightForPC-Setup-1.1.80.exe /silent
+MoonlightForPC-Setup-1.1.83.exe /silent
 
 # 静默安装到指定路径
-MoonlightForPC-Setup-1.1.80.exe /silent /dir="D:\Apps\Moonlight For PC"
+MoonlightForPC-Setup-1.1.83.exe /silent /dir="D:\Apps\Moonlight For PC"
 
 # 卸载
 & "C:\Program Files\Moonlight For PC\Uninstall.exe" /uninstall
@@ -154,7 +172,7 @@ MoonlightForPC-Setup-1.1.80.exe /silent /dir="D:\Apps\Moonlight For PC"
 > 主机端推荐 [Foundation Sunshine](https://github.com/AlkaidLab/foundation-sunshine)（见上方对比表）。
 
 1. 在**主机**上安装并启动 Sunshine，添加需要串流的应用；
-2. 打开 Moonlight For PC → 电脑页自动搜索同一局域网内的 Sunshine 主机，点击「局域网设备」里的设备即可配对；也可以点「配对电脑」手动输入主机 IP；
+2. 打开 Moonlight For PC → 电脑页的统一列表会显示已配对电脑和同一局域网内发现的电脑；未配对电脑的图标上覆盖着同等大小的锁，点击它即可进入配对，也可以点「配对电脑」手动输入主机 IP；
 3. 客户端会显示 4 位 PIN，请在主机端的 Sunshine 网页界面输入该 PIN 完成配对；
 4. 在电脑页确认主机在线 → 进入主机详情页 → 选择应用开始串流；
 5. 串流中把鼠标移到画面右上角唤出齿轮菜单，或使用性能浮窗观察指标。
@@ -297,7 +315,7 @@ HTTP 侧接口：
 ## 已知限制
 
 - **仅支持 Windows x64**；
-- **手柄**：震动回传与 DualSense 触控板取决于主机是否支持；**不提供自适应扳机 / 触觉反馈、陀螺仪与 DualSense PCM 音频触觉**。未接手柄可在串流中随时热插拔接入；只有 SDL3 初始化失败时才禁用手柄输入，串流照常进行（设置页可关闭任一类手柄）；
+- **手柄**：普通震动回传与 DualSense 触控板取决于主机是否支持。自适应扳机（仅真实 DualSense / DualSense Edge 且 DS5 身份有效）、LED、体感与电量上报按真实设备能力提供；USB 四声道 48 kHz 原始 PCM 触觉仅为实验性，须确认实体端点匹配且就绪，并依赖游戏输出及 Foundation Sunshine 原生 DualSense 组件与配套传输配合；蓝牙连接不提供原始 PCM，仅普通马达回退。灯光转发不代表自适应扳机已发送或生效，相关高级能力不宣称已完成实机验证。未接手柄仍可随时热插拔；SDL3 初始化失败才禁用手柄输入，串流照常（设置页的统一「启用手柄」开关可关闭手柄）；
 - **局域网发现仅支持常规 IPv4 网络**（不含 `169.254/16` 链路本地地址）；路由器隔离 mDNS 或防火墙拦截 UDP 5353 时发现不到，仍可手动输入地址配对；
 - **麦克风**尚未支持（扬声器输出已支持）；
 - **PyroWave GPU 零拷贝默认启用**：想强制走 CPU 回读设环境变量 `ML_PYROWAVE_GPU=0`；
@@ -313,7 +331,7 @@ HTTP 侧接口：
 | 功能 | 状态 |
 |---|---|
 | 代码签名（SignPath / Azure Trusted Signing） | 准备中 |
-| 手柄支持（Xbox / PlayStation） | **已完成**（1.1.80）：最多 4 槽，按键 / 摇杆 / 扳机 / 震动回传，DualSense 触控板；设置页可分别开关 Xbox / DualSense（后者同时覆盖 DualShock 等 PlayStation 手柄） |
+| 手柄支持（Xbox / PlayStation） | **已完成**（1.1.83）：最多 4 槽，按键 / 摇杆 / 扳机 / 震动回传，DualSense 触控板；统一「启用手柄」开关，按设备真实能力提供自适应扳机 / LED / 体感 / 电量，USB 四声道 48 kHz 原始 PCM 触觉（实验性，不宣称实机验证） |
 | HDR 支持（HDR10 / HLG） | **已完成**（1.1.72.1）；HDR 全屏闪白修复（1.1.73） |
 | 主机多地址（换 IP / 域名） | **已完成**（1.1.74） |
 | 主机证书 pinning | **已完成**（1.1.72.1） |
