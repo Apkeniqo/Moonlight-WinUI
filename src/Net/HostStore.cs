@@ -33,6 +33,12 @@ public sealed class HostEntry
     public string ServerCertSha256 { get; set; } = string.Empty;
 
     /// <summary>
+    /// 该电脑在应用页选用的串流预设 Id；null = 使用全局默认设置。
+    /// 预设校验与选择由设置页负责，这里只随电脑记录一起保存。
+    /// </summary>
+    public string? StreamPresetId { get; set; }
+
+    /// <summary>
     /// 同一台电脑的其他可用地址（换了 IP / 又加了域名后，旧地址不丢）。
     /// <see cref="Address"/> 是首选；连接时按 Address → AltAddresses 顺序探测，谁可达用谁。
     /// </summary>

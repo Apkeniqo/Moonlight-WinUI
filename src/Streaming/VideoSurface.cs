@@ -93,15 +93,47 @@ public sealed class VideoSurface : IDisposable
     /// <summary>建纯 Win32 串流窗口（Mica 背景 + 视频子窗口）。</summary>
     public int CreateStreamWindow(string title, int width, int height) => SUI_Create(title, width, height);
 
-    /// <summary>HDR 输出开关：必须在 <see cref="CreateStreamWindow"/> 之前调用（决定交换链格式/色彩空间）。</summary>
-    public void SetHdrOutput(bool enabled)
+    /// <summary>
+    /// HDR 输出开关（UI 线程）：0=请求生效（建窗前表示已记录请求），+1=已成功降级 SDR，
+    /// 负数/其它值=交换链重建失败（调用方必须检查：失败要安全关窗，绝不再启动/重试）。
+    /// </summary>
+    public int SetHdrOutput(bool enabled)
     {
-        ML_SetHdrOutput(enabled ? 1 : 0);
+        int result;
+        try
+        {
+            result = ML_SetHdrOutput(enabled ? 1 : 0);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            // 旧原生库缺少导出：按输出初始化失败处理（-1000），由调用方安全关窗，不启动/不重试。
+            return -1000;
+        }
 
-        // HDR 下 DWM 的「独立翻转/MPO ↔ 合成」两条路径色彩处理不一致，切换或偶发提升时会闪一帧白。
-        // 用一个 1x1 置顶穿透窗口让 DWM 每帧都合成，强制走同一条路径（代价约 +1 帧延迟）。
-        // 想关掉：%LOCALAPPDATA%\MoonlightForPC\no-force-composed 或 MOONLIGHT_FORCE_COMPOSED=0。
-        SUI_SetComposedLock(enabled ? 1 : 0);
+        // 0 不等于实际 HDR：窗口刚创建时原生可能在 CreateHostSwapChain 内静默降级为 SDR。
+        // 强制合成只跟随实际输出；旧原生库缺少 ML_GetHdrOutput 时保持原行为（按 0 信任）。
+        var actualHdr = enabled && result == 0 && (GetHdrOutputEnabled() ?? true);
+        // HDR 下强制 DWM 合成，避开独立翻转/合成两路色彩处理不一致导致的偶发白帧。
+        // 降级 SDR 时不开启这个额外合成窗口。
+        SUI_SetComposedLock(actualHdr ? 1 : 0);
+        return result;
+    }
+
+    /// <summary>原生交换链当前是否实际启用 HDR 输出；旧原生库缺少查询导出时返回 null。</summary>
+    public bool? GetHdrOutputEnabled()
+    {
+        try
+        {
+            return ML_GetHdrOutput() != 0;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     /// <summary>取一条 native 侧的待提示消息（GPU 解码回退等），没有则返回 null。</summary>
@@ -420,7 +452,10 @@ public sealed class VideoSurface : IDisposable
     private static extern void MS_SetHdrMode(int mode);
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
-    private static extern int ML_SetHdrOutput(int enabled);
+    private static extern int ML_SetHdrOutput(int enabled); // 0=生效/已记录请求, 1=已降级 SDR, <0=交换链重建失败
+
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int ML_GetHdrOutput(); // 0=交换链实际 SDR, 1=实际 HDR
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
     private static extern void SUI_SetToast(string text, int durationMs);
@@ -429,7 +464,7 @@ public sealed class VideoSurface : IDisposable
     private static extern int ML_PollNotice(byte[] buf, int cap);
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
-    private static extern int ML_GetHdrFormat();
+    private static extern int ML_GetHdrFormat(); // Returns: 0=SDR, 1=HDR10/PQ, 2=HLG
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern int ML_IsDeviceLost();
@@ -468,6 +503,17 @@ public sealed class VideoSurface : IDisposable
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern void MS_Stats(out long packets, out long bytes, out int connected);
+
+    /// <summary>原生 mlsession 的最近一次会话结束分类（kind 0..8，见 StreamEndKind），独立于 Phase/stage。</summary>
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int MS_GetEndInfo(out int kind, out int errorCode, out int hostNotified);
+
+    /// <summary>仅 resume 的自动重连启动：参数同 MS_Start；绝不 /launch，也不做 launch↔resume 回退。</summary>
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    private static extern int MS_StartReconnect(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string host,
+        int width, int height, int fps, int bitrateKbps, int appId, int httpPort,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string serverCertSha256);
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern void MS_Perf(out PerfStats stats);
@@ -875,19 +921,12 @@ public sealed class VideoSurface : IDisposable
     /// 立即返回，之后用 <see cref="StreamStatus"/> 轮询阶段。
     /// 返回 0 表示已开始；非 0 见 native/mlsession.cpp 顶部注释。
     /// </summary>
-    public int StartStream(string host, int width = 1920, int height = 1080,
-                           int fps = 60, int bitrateKbps = 20000, int appId = 1, int codec = 0,
-                           int hdrMode = 0, int httpPort = 47989, string serverCertSha256 = "")
+    /// <summary>第一次连接 / 手动参数重启共用的原生初始化；不触碰原生 EndInfo（由 MS_Start/MS_StartReconnect 自己管理）。</summary>
+    private int PrepareNativeSession(int codec, int hdrMode)
     {
-        if (!_initialized)
-        {
-            return -100;
-        }
-
         // 演示流和真串流共用同一个解码队列，先停掉喂文件的线程
         ML_StopFile();
 
-        var dir = AppContext.BaseDirectory;
         var cert = CredStore.CrtPath;
         var key = CredStore.KeyPath;
 
@@ -907,6 +946,25 @@ public sealed class VideoSurface : IDisposable
 
         // 原生计数由 MS_Start 重置；下一次 Render 采样前也不能复用旧帧数。
         DecodedFrames = 0;
+        return 0;
+    }
+
+    public int StartStream(string host, int width = 1920, int height = 1080,
+                           int fps = 60, int bitrateKbps = 20000, int appId = 1, int codec = 0,
+                           int hdrMode = 0, int httpPort = 47989, string serverCertSha256 = "")
+    {
+        if (!_initialized)
+        {
+            return -100;
+        }
+
+        var init = PrepareNativeSession(codec, hdrMode);
+        if (init != 0)
+        {
+            return init;
+        }
+
+        // 首连/手动改参：保留原生 MS_Start 原来的 /launch↔/resume、/applist 逻辑不变。
         var rc2 = MS_Start(host, width, height, fps, bitrateKbps, appId, httpPort, serverCertSha256 ?? string.Empty);
 
         // 起来之后把渲染泵交给 native 专用线程（UI 线程驱动实测只能到 ~85fps）
@@ -916,6 +974,72 @@ public sealed class VideoSurface : IDisposable
         }
 
         return rc2;
+    }
+
+    /// <summary>
+    /// 自动重连专用启动：调用原生 MS_StartReconnect，只允许 /resume 原会话 appId，永不 /launch。
+    /// 返回 0 已启动；其它 rc 见 native（-6 上一轮终态不允许重连）；原生缺少此导出时返回 -1000，
+    /// 绝不回退到可能 /launch 的 MS_Start。
+    /// </summary>
+    public int StartReconnectStream(string host, int width = 1920, int height = 1080,
+                                    int fps = 60, int bitrateKbps = 20000, int appId = 1, int codec = 0,
+                                    int hdrMode = 0, int httpPort = 47989, string serverCertSha256 = "")
+    {
+        if (!_initialized)
+        {
+            return -100;
+        }
+
+        var init = PrepareNativeSession(codec, hdrMode);
+        if (init != 0)
+        {
+            return init;
+        }
+
+        // 网络重连不应再次发出新的重连请求，保留现有网络重连保护
+
+        int rc2;
+        try
+        {
+            rc2 = MS_StartReconnect(host, width, height, fps, bitrateKbps, appId, httpPort, serverCertSha256 ?? string.Empty);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return -1000;   // 原生不支持仅 resume：宁可失败也不重新拉起应用
+        }
+
+        if (rc2 == 0)
+        {
+            SetNativeRenderThread(true, fps > 0 ? fps : 60);
+        }
+
+        return rc2;
+    }
+
+    /// <summary>
+    /// 读原生最近一次会话结束/中断分类（MS_GetEndInfo，独立于 MS_Status 的 Phase/stage）。
+    /// 旧原生缺少导出或异常时按 None 处理（上层走保守的 Unknown 查询路径）。
+    /// </summary>
+    public (StreamEndKind Kind, int ErrorCode, bool HostNotified) GetEndInfo()
+    {
+        try
+        {
+            MS_GetEndInfo(out var kind, out var errorCode, out var hostNotified);
+            if (kind < 0 || kind > (int)StreamEndKind.ServiceStopped)
+            {
+                return (StreamEndKind.Unknown, errorCode, false);
+            }
+
+            return ((StreamEndKind)kind, errorCode, hostNotified != 0);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return (StreamEndKind.None, 0, false);
+        }
+        catch
+        {
+            return (StreamEndKind.None, 0, false);
+        }
     }
 
     public void StopStream()

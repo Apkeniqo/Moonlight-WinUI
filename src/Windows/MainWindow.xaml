@@ -63,7 +63,16 @@
                     <Grid Grid.Row="0">
                         <StackPanel Spacing="2" VerticalAlignment="Center">
                             <TextBlock Text="电脑" FontSize="28" FontWeight="SemiBold" />
-                            <TextBlock Text="选择一台已配对的电脑开始串流" FontSize="12" Opacity="0.6" />
+                            <TextBlock Text="选择电脑开始串流；带锁图标的是未配对电脑，点击即可配对" FontSize="12" Opacity="0.6" />
+                            <!-- 精简发现状态：重试已整合到右上角「刷新」按钮；不再单独设「局域网设备」标题和第二个列表 -->
+                            <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,4,110,0"
+                                        VerticalAlignment="Center">
+                                <ProgressRing x:Name="LanDiscoveryRing" Width="14" Height="14"
+                                              IsActive="False" VerticalAlignment="Center" />
+                                <TextBlock x:Name="LanDiscoveryStatus" Text="正在搜索局域网设备…"
+                                           FontSize="12" Opacity="0.65" VerticalAlignment="Center"
+                                           TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
                         </StackPanel>
                     </Grid>
                     <!-- 卡片宽度为 NaN 时悬浮会按 1.05 倍向 slot 外左右各溢出 7.5 DIP：
@@ -73,7 +82,7 @@
                                   HorizontalScrollBarVisibility="Disabled" HorizontalScrollMode="Disabled"
                                   VerticalScrollBarVisibility="Auto" VerticalScrollMode="Auto">
                         <StackPanel Spacing="20" Padding="12,4,24,20">
-                    <!-- 电脑卡片：保持原容器结构，不把 DeviceList 夹进额外的 Grid/StackPanel -->
+                    <!-- 电脑卡片：已配对（保存）卡片在前，局域网发现的未配对卡片紧接其后，共用这一套 DeviceList/AdaptiveWrapPanel -->
                     <ItemsControl x:Name="DeviceList" HorizontalContentAlignment="Stretch"
                                   HorizontalAlignment="Stretch" VerticalAlignment="Top">
                         <!-- 重排动画：位置变化时由系统补间（拖动窗口换行也走这个） -->
@@ -94,54 +103,6 @@
                             </ItemsPanelTemplate>
                         </ItemsControl.ItemsPanel>
                     </ItemsControl>
-
-                    <!-- 主动 mDNS 发现：只展示，不自动信任/写入已配对列表，点卡片再走现有配对流程 -->
-                    <StackPanel x:Name="LanDiscoverySection" Spacing="8" VerticalAlignment="Top">
-                        <Grid ColumnSpacing="10">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Text="局域网设备" FontSize="16" FontWeight="SemiBold"
-                                       VerticalAlignment="Center" />
-                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8"
-                                        VerticalAlignment="Center">
-                                <ProgressRing x:Name="LanDiscoveryRing" Width="16" Height="16"
-                                              IsActive="False" VerticalAlignment="Center" />
-                                <TextBlock x:Name="LanDiscoveryStatus" Text="正在搜索局域网设备…"
-                                           FontSize="12" Opacity="0.65" VerticalAlignment="Center"
-                                           TextTrimming="CharacterEllipsis" />
-                            </StackPanel>
-                            <Button x:Name="LanDiscoveryRetryButton" Grid.Column="2"
-                                    Click="LanDiscoveryRetryButton_Click" FontSize="12"
-                                    Padding="10,4,10,4" VerticalAlignment="Center">
-                                <StackPanel Orientation="Horizontal" Spacing="5">
-                                    <FontIcon Glyph="&#xE721;" FontSize="12" />
-                                    <TextBlock Text="重新发现" />
-                                </StackPanel>
-                            </Button>
-                        </Grid>
-                        <ItemsControl x:Name="DiscoveredList" HorizontalContentAlignment="Stretch"
-                                      HorizontalAlignment="Stretch">
-                            <ItemsControl.ItemContainerTransitions>
-                                <TransitionCollection>
-                                    <RepositionThemeTransition />
-                                </TransitionCollection>
-                            </ItemsControl.ItemContainerTransitions>
-                            <ItemsControl.ItemsPanel>
-                                <ItemsPanelTemplate>
-                                    <local:AdaptiveWrapPanel ItemWidth="300" MaxPanelWidth="0" Spacing="10">
-                                        <local:AdaptiveWrapPanel.ChildrenTransitions>
-                                            <TransitionCollection>
-                                                <RepositionThemeTransition />
-                                            </TransitionCollection>
-                                        </local:AdaptiveWrapPanel.ChildrenTransitions>
-                                    </local:AdaptiveWrapPanel>
-                                </ItemsPanelTemplate>
-                            </ItemsControl.ItemsPanel>
-                        </ItemsControl>
-                    </StackPanel>
                         </StackPanel>
                     </ScrollViewer>
                 </Grid>
@@ -154,23 +115,55 @@
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
 
-                    <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="10">
-                        <Button Content="← 返回" Click="HostBackButton_Click" />
-                        <TextBlock x:Name="HostTitle" FontSize="20" FontWeight="SemiBold"
-                                   VerticalAlignment="Center" />
-                        <TextBlock x:Name="HostStatus" Opacity="0.6" VerticalAlignment="Center" />
-                    </StackPanel>
+                    <!-- 标题区单行：窄窗优先压缩主机标题/状态，返回、预设、保存和刷新保持可用。 -->
+                    <Grid Grid.Row="0" ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
 
-                    <!-- 应用页的刷新按钮：与电脑页一样贴右上角、同样式 -->
-                    <Button Grid.Row="0"
-                            HorizontalAlignment="Right" VerticalAlignment="Center"
-                            Click="HostRefreshButton_Click"
-                            ToolTipService.ToolTip="重新读取应用列表">
-                        <StackPanel Orientation="Horizontal" Spacing="6">
-                            <FontIcon Glyph="&#xE72C;" FontSize="14" />
-                            <TextBlock Text="刷新" />
+                        <Button Grid.Column="0" Content="← 返回" Click="HostBackButton_Click"
+                                VerticalAlignment="Center" />
+
+                        <Grid Grid.Column="1" ColumnSpacing="10" VerticalAlignment="Center">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" MaxWidth="280" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="HostTitle" FontSize="20" FontWeight="SemiBold"
+                                       VerticalAlignment="Center" MaxLines="1"
+                                       TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="HostStatus" Grid.Column="1" Opacity="0.6"
+                                       VerticalAlignment="Center" MaxLines="1"
+                                       TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
+                        </Grid>
+
+                        <!-- 右侧工具区：预设选择、紧凑保存和应用列表刷新；宽度不随标题区变化。 -->
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6"
+                                    VerticalAlignment="Center">
+                            <TextBlock Text="预设" FontSize="12" Opacity="0.75"
+                                       VerticalAlignment="Center" />
+                            <ComboBox x:Name="HostPresetPicker" Width="156" MinWidth="0"
+                                      AutomationProperties.Name="串流预设"
+                                      SelectionChanged="HostPresetPicker_SelectionChanged" />
+                            <Button x:Name="HostSavePresetButton" MinWidth="0" Padding="8,6"
+                                    VerticalAlignment="Center"
+                                    Click="SavePresetButton_Click"
+                                    AutomationProperties.Name="保存为预设"
+                                    ToolTipService.ToolTip="将当前全局串流设置保存为预设">
+                                <FontIcon Glyph="&#xE74E;" FontSize="14" />
+                            </Button>
+                            <Button VerticalAlignment="Center"
+                                    Click="HostRefreshButton_Click"
+                                    ToolTipService.ToolTip="重新读取应用列表">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <FontIcon Glyph="&#xE72C;" FontSize="14" />
+                                    <TextBlock Text="刷新" />
+                                </StackPanel>
+                            </Button>
                         </StackPanel>
-                    </Button>
+                    </Grid>
 
                     <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8">
                         <ProgressRing x:Name="HostLoading" IsActive="False" Width="20" Height="20" />
@@ -178,10 +171,15 @@
                                    TextWrapping="Wrap" VerticalAlignment="Center" />
                     </StackPanel>
 
-                    <!-- 单行横向卡片：内容垂直居中；滚轮横滚；两侧渐隐见 UpdateEdgeFade
-                         ScrollViewer 必须 Stretch（视口高度只由窗口决定，不能随内容变化），
+                    <!-- 横向卡片：内容垂直居中；滚轮横滚。两侧的光学效果只采样 AppScroll 视口，
+                         合成输出放在同级非命中 Canvas。源层单独包在 AppContentHost 里：
+                         保留原布局、悬停与命中；启用光学层时仅用合成 Clip 裁掉实际启用的窄带。 -->
+                    <Grid x:Name="AppViewportHost" Grid.Row="0" Grid.RowSpan="3" Margin="0,44,0,0"
+                          VerticalAlignment="Stretch">
+                        <Grid x:Name="AppContentHost">
+                    <!-- ScrollViewer 必须 Stretch（视口高度只由窗口决定，不能随内容变化），
                          垂直居中交给内部 ItemsControl —— 否则卡片尺寸和视口高互相影响会 LayoutCycle -->
-                    <ScrollViewer x:Name="AppScroll" Grid.Row="0" Grid.RowSpan="3" Margin="0,44,0,0"
+                    <ScrollViewer x:Name="AppScroll"
                                   VerticalAlignment="Stretch"
                                   HorizontalScrollBarVisibility="Hidden"
                                   VerticalScrollBarVisibility="Disabled"
@@ -247,15 +245,50 @@
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
                     </ScrollViewer>
+                        </Grid>
+                        <Canvas x:Name="AppEdgeCanvas" IsHitTestVisible="False" />
+                    </Grid>
                 </Grid>
 
                 <!-- ================= 设置页 ================= -->
                 <!-- 自绘滚动：Grid + 原生 ScrollBar + TranslateTransform 平移内容
                      （参考 Ghost-Downloader 的平滑滚动：唯一状态是滚动条的值，
-                       滚轮只改目标值，动画负责插值；不用 ScrollViewer 避免滚轮双处理） -->
+                       滚轮只改目标值，动画负责插值；不用 ScrollViewer 避免滚轮双处理）
+                     三列布局：内容（*）、分类导航（132）、滚动条（14），避免指示条与文字重叠。 -->
                 <Grid x:Name="SettingsHost" Visibility="Collapsed"
                       SizeChanged="SettingsHost_SizeChanged">
-                    <Grid x:Name="SettingsViewport"
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="132" />
+                        <ColumnDefinition Width="14" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- 预设工具栏：固定顶行，不参与 SettingsPage 的分类标题与滚动内容。 -->
+                    <Grid x:Name="PresetBar" Grid.Row="0" Grid.ColumnSpan="3"
+                          Margin="0,0,0,12" ColumnSpacing="8" Loaded="PresetBar_Loaded">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="串流预设" FontSize="14" FontWeight="SemiBold"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="PresetBarHint" Grid.Column="1" MinWidth="0"
+                                   VerticalAlignment="Center" FontSize="12" Opacity="0.6"
+                                   MaxLines="1" TextWrapping="NoWrap"
+                                   TextTrimming="CharacterEllipsis" />
+                        <Button x:Name="SavePresetButton" Grid.Column="2" Content="保存为预设"
+                                VerticalAlignment="Center" Click="SavePresetButton_Click" />
+                        <Button x:Name="ManagePresetsButton" Grid.Column="3" Content="管理预设"
+                                VerticalAlignment="Center" Click="ManagePresetsButton_Click" />
+                    </Grid>
+
+                    <Grid x:Name="SettingsViewport" Grid.Row="1" Grid.Column="0"
                           Background="Transparent"
                           PointerPressed="SettingsViewport_PointerPressed"
                           PointerMoved="SettingsViewport_PointerMoved"
@@ -268,238 +301,402 @@
                                 <EntranceThemeTransition FromVerticalOffset="24" IsStaggeringEnabled="False" />
                             </TransitionCollection>
                         </Grid.Transitions>
-                        <StackPanel x:Name="SettingsPage" Spacing="16"
+                        <StackPanel x:Name="SettingsPage" Spacing="24"
                                     SizeChanged="SettingsPage_SizeChanged">
                             <StackPanel.RenderTransform>
                                 <TranslateTransform x:Name="SettingsTranslate" />
                             </StackPanel.RenderTransform>
-                    <StackPanel Spacing="4">
-                        <TextBlock Text="串流设置" FontSize="20" FontWeight="SemiBold" />
-                        <TextBlock Text="下一次连接生效。主机会按自己的能力调整实际编码参数。"
-                                   Opacity="0.6" FontSize="12" />
-                    </StackPanel>
 
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <TextBlock Text="窗口材质" Width="110" VerticalAlignment="Center" />
-                        <ComboBox x:Name="BackdropBox" Width="200" SelectedIndex="0"
-                                  SelectionChanged="BackdropBox_SelectionChanged">
-                            <ComboBoxItem Content="Mica" />
-                            <ComboBoxItem Content="Mica Alt" />
-                            <ComboBoxItem Content="Acrylic" />
-                            <ComboBoxItem Content="Solid" />
-                        </ComboBox>
-                    </StackPanel>
+                            <!-- 常规 -->
+                            <StackPanel x:Name="SectionGeneral" Spacing="8">
+                                <TextBlock Text="常规" FontSize="18" FontWeight="SemiBold" />
 
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <TextBlock Text="显示缩放" Width="110" VerticalAlignment="Center" />
-                        <ComboBox x:Name="HostScaleBox" Width="110"
-                                  SelectionChanged="HostScaleBox_SelectionChanged" />
-                        <ProgressRing x:Name="HostScaleRing" Width="16" Height="16" IsActive="False" />
-                    </StackPanel>
-                    <TextBlock x:Name="HostScaleHint" Opacity="0.6" FontSize="12" TextWrapping="Wrap"
-                               Margin="0,-8,0,0"
-                               Text="调整主机 Windows 的显示缩放（DPI），对所有已配对的电脑生效，立即生效，不需要重连。" />
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" MaxWidth="200" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="窗口材质" Width="110" VerticalAlignment="Center" />
+                                    <ComboBox x:Name="BackdropBox" Grid.Column="1" HorizontalAlignment="Stretch" SelectedIndex="0"
+                                              SelectionChanged="BackdropBox_SelectionChanged">
+                                        <ComboBoxItem Content="Mica" />
+                                        <ComboBoxItem Content="Mica Alt" />
+                                        <ComboBoxItem Content="Acrylic" />
+                                        <ComboBoxItem Content="Solid" />
+                                    </ComboBox>
+                                </Grid>
 
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <TextBlock Text="应用卡片行数" Width="110" VerticalAlignment="Center" />
-                        <ComboBox x:Name="AppRowsBox" Width="200" SelectedIndex="1"
-                                  SelectionChanged="AppRowsBox_SelectionChanged">
-                            <ComboBoxItem Content="单行" />
-                            <ComboBoxItem Content="双行" />
-                        </ComboBox>
-                    </StackPanel>
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" MaxWidth="200" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="应用卡片行数" Width="110" VerticalAlignment="Center" />
+                                    <ComboBox x:Name="AppRowsBox" Grid.Column="1" HorizontalAlignment="Stretch" SelectedIndex="1"
+                                              SelectionChanged="AppRowsBox_SelectionChanged">
+                                        <ComboBoxItem Content="单行" />
+                                        <ComboBoxItem Content="双行" />
+                                    </ComboBox>
+                                </Grid>
 
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <TextBlock Text="分辨率" Width="110" VerticalAlignment="Center" />
-                        <ComboBox x:Name="ResolutionBox" Width="200"
-                                  SelectionChanged="ResolutionBox_SelectionChanged" />
-                        <Button Content="&#xE710;" FontFamily="Segoe MDL2 Assets"
-                                ToolTipService.ToolTip="添加自定义分辨率"
-                                Click="CustomResolutionButton_Click" />
-                        <Button Content="&#xE74D;" FontFamily="Segoe MDL2 Assets"
-                                ToolTipService.ToolTip="删除当前自定义分辨率"
-                                Click="DeleteResolutionButton_Click" />
-                    </StackPanel>
+                                <ToggleSwitch x:Name="KeepAwakeSwitch" Header="串流时保持屏幕常亮"
+                                              OnContent="开" OffContent="关"
+                                              Toggled="KeepAwakeSwitch_Toggled" />
 
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <TextBlock Text="刷新率" Width="110" VerticalAlignment="Center" />
-                        <ComboBox x:Name="FpsBox" Width="200"
-                                  SelectionChanged="FpsBox_SelectionChanged" />
-                        <Button Content="&#xE710;" FontFamily="Segoe MDL2 Assets"
-                                ToolTipService.ToolTip="添加自定义刷新率"
-                                Click="CustomFpsButton_Click" />
-                        <Button Content="&#xE74D;" FontFamily="Segoe MDL2 Assets"
-                                ToolTipService.ToolTip="删除当前自定义刷新率"
-                                Click="DeleteFpsButton_Click" />
-                    </StackPanel>
+                                <ToggleSwitch x:Name="QuitAfterSwitch" Header="串流结束后退出应用"
+                                              OnContent="开" OffContent="关"
+                                              Toggled="QuitAfterSwitch_Toggled" />
+                            </StackPanel>
 
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <TextBlock Text="文件传输上限" Width="110" VerticalAlignment="Center" />
-                        <NumberBox x:Name="FileTransferMaxBox" Width="200" Minimum="0" Maximum="1048576"
-                                   SmallChange="256" SpinButtonPlacementMode="Compact"
-                                   ValueChanged="FileTransferMaxBox_ValueChanged" />
-                        <TextBlock x:Name="FileTransferMaxText" VerticalAlignment="Center" Opacity="0.8"
-                                   Text="1024 MB" />
-                    </StackPanel>
-                    <TextBlock Text="主机发来的文件超过该大小会被直接忽略；0 = 不限制"
-                               Opacity="0.55" FontSize="12" Margin="0,-8,0,0" />
+                            <!-- 画面与显示 -->
+                            <StackPanel x:Name="SectionVideo" Spacing="8">
+                                <TextBlock Text="画面与显示" FontSize="18" FontWeight="SemiBold" />
 
-                    <ToggleSwitch x:Name="FileTransferNotifySwitch" Header="文件传输成功提示"
-                                  OnContent="开启" OffContent="关闭"
-                                  Toggled="FileTransferNotifySwitch_Toggled" />
-                    <TextBlock Text="只影响「已通知主机可粘贴 / 主机发来文件」这类成功提示；超过上限的提示始终显示"
-                               Opacity="0.55" FontSize="12" Margin="0,-8,0,0" />
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" MaxWidth="200" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="分辨率" Width="110" VerticalAlignment="Center" />
+                                    <ComboBox x:Name="ResolutionBox" Grid.Column="1" HorizontalAlignment="Stretch"
+                                              SelectionChanged="ResolutionBox_SelectionChanged" />
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6"
+                                                VerticalAlignment="Center">
+                                        <Button Content="&#xE710;" FontFamily="Segoe MDL2 Assets"
+                                                ToolTipService.ToolTip="添加自定义分辨率"
+                                                Click="CustomResolutionButton_Click" />
+                                        <Button Content="&#xE74D;" FontFamily="Segoe MDL2 Assets"
+                                                ToolTipService.ToolTip="删除当前自定义分辨率"
+                                                Click="DeleteResolutionButton_Click" />
+                                    </StackPanel>
+                                </Grid>
 
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <TextBlock Text="诊断日志目录" Width="110" VerticalAlignment="Center" />
-                        <TextBox x:Name="LogDirBox" Width="320" PlaceholderText="留空 = %LOCALAPPDATA%\MoonlightForPC"
-                                 TextChanged="LogDirBox_TextChanged" />
-                    </StackPanel>
-                    <TextBlock Text="排障用：填写后 native/C# 日志写到该目录（可设为对方机器能读的共享路径）"
-                               Opacity="0.55" FontSize="12" Margin="0,-8,0,0" />
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" MaxWidth="200" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="刷新率" Width="110" VerticalAlignment="Center" />
+                                    <ComboBox x:Name="FpsBox" Grid.Column="1" HorizontalAlignment="Stretch"
+                                              SelectionChanged="FpsBox_SelectionChanged" />
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6"
+                                                VerticalAlignment="Center">
+                                        <Button Content="&#xE710;" FontFamily="Segoe MDL2 Assets"
+                                                ToolTipService.ToolTip="添加自定义刷新率"
+                                                Click="CustomFpsButton_Click" />
+                                        <Button Content="&#xE74D;" FontFamily="Segoe MDL2 Assets"
+                                                ToolTipService.ToolTip="删除当前自定义刷新率"
+                                                Click="DeleteFpsButton_Click" />
+                                    </StackPanel>
+                                </Grid>
 
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <TextBlock Text="码率" Width="110" VerticalAlignment="Center" />
-                        <NumberBox x:Name="BitrateBox" Width="200" Minimum="1" Maximum="1000"
-                                   SpinButtonPlacementMode="Compact" ValueChanged="BitrateBox_ValueChanged" />
-                        <TextBlock x:Name="BitrateText" VerticalAlignment="Center" Opacity="0.8"
-                                   Text="20 Mbps" />
-                    </StackPanel>
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" MaxWidth="200" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="码率" Width="110" VerticalAlignment="Center" />
+                                    <NumberBox x:Name="BitrateBox" Grid.Column="1" Minimum="1" Maximum="1000"
+                                               SpinButtonPlacementMode="Compact" ValueChanged="BitrateBox_ValueChanged" />
+                                    <TextBlock x:Name="BitrateText" Grid.Column="2" VerticalAlignment="Center" Opacity="0.8"
+                                               Text="20 Mbps" />
+                                </Grid>
 
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <TextBlock Text="指针灵敏度" Width="110" VerticalAlignment="Center" />
-                        <Slider x:Name="MouseSensitivitySlider" Width="200" Minimum="0.3" Maximum="2.0"
-                                StepFrequency="0.05" ValueChanged="MouseSensitivitySlider_ValueChanged" />
-                        <TextBlock x:Name="MouseSensitivityText" VerticalAlignment="Center" Opacity="0.8"
-                                   Text="1.00×" />
-                    </StackPanel>
-                    <TextBlock Text="只影响游戏内指针锁定时的鼠标；主机开了系统鼠标加速时可调小"
-                               Opacity="0.55" FontSize="12" Margin="0,-8,0,0" />
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" MaxWidth="200" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="编码" Width="110" VerticalAlignment="Center" />
+                                    <ComboBox x:Name="CodecBox" Grid.Column="1" HorizontalAlignment="Stretch"
+                                              SelectionChanged="CodecBox_SelectionChanged">
+                                        <ComboBoxItem Content="自动" />
+                                        <ComboBoxItem Content="H.264 (AVC)" />
+                                        <ComboBoxItem Content="HEVC (H.265)" />
+                                        <ComboBoxItem Content="AV1（软件解码）" />
+                                        <ComboBoxItem Content="PyroWave（实验，需主机支持）" />
+                                    </ComboBox>
+                                </Grid>
 
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <TextBlock Text="编码" Width="110" VerticalAlignment="Center" />
-                        <ComboBox x:Name="CodecBox" Width="200"
-                                  SelectionChanged="CodecBox_SelectionChanged">
-                            <ComboBoxItem Content="自动" />
-                            <ComboBoxItem Content="H.264 (AVC)" />
-                            <ComboBoxItem Content="HEVC (H.265)" />
-                            <ComboBoxItem Content="AV1（软件解码）" />
-                            <ComboBoxItem Content="PyroWave（实验，需主机支持）" />
-                        </ComboBox>
-                    </StackPanel>
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" MaxWidth="200" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="HDR" Width="110" VerticalAlignment="Center" />
+                                    <ComboBox x:Name="HdrModeBox" Grid.Column="1" HorizontalAlignment="Stretch"
+                                              SelectionChanged="HdrModeBox_SelectionChanged">
+                                        <ComboBoxItem Content="关闭（SDR）" />
+                                        <ComboBoxItem Content="HDR10（PQ）" />
+                                        <ComboBoxItem Content="HLG" />
+                                    </ComboBox>
+                                </Grid>
+                                <TextBlock Opacity="0.55" FontSize="12" TextWrapping="Wrap" Margin="0,-2,0,2"
+                                           Text="需要主机支持 HEVC Main10，并在 Windows 中为当前显示器开启 HDR。兼容时可输出 HDR10（PQ）或 HLG；关闭 HDR 或不满足条件时本次使用 SDR，不会改动这里的设置。" />
 
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <TextBlock Text="HDR" Width="110" VerticalAlignment="Center" />
-                        <ComboBox x:Name="HdrModeBox" Width="200"
-                                  SelectionChanged="HdrModeBox_SelectionChanged">
-                            <ComboBoxItem Content="关闭（SDR）" />
-                            <ComboBoxItem Content="HDR10（PQ）" />
-                            <ComboBoxItem Content="HLG" />
-                        </ComboBox>
-                    </StackPanel>
-                    <TextBlock Opacity="0.55" FontSize="12" TextWrapping="Wrap" Margin="0,-8,0,0"
-                               Text="开启后会声明 HEVC Main10 并让主机按 HDR 编码。需要主机（Sunshine）开启 HDR、显示器支持 HDR；当前版本按 SDR 显示 HDR 内容，真正 HDR 输出在后续版本接入。" />
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" MaxWidth="200" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="窗口模式" Width="110" VerticalAlignment="Center" />
+                                    <ComboBox x:Name="WindowModeBox" Grid.Column="1" HorizontalAlignment="Stretch"
+                                              SelectionChanged="WindowModeBox_SelectionChanged">
+                                        <ComboBoxItem Content="窗口" />
+                                        <ComboBoxItem Content="全屏" />
+                                    </ComboBox>
+                                </Grid>
 
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <TextBlock Text="窗口模式" Width="110" VerticalAlignment="Center" />
-                        <ComboBox x:Name="WindowModeBox" Width="200"
-                                  SelectionChanged="WindowModeBox_SelectionChanged">
-                            <ComboBoxItem Content="窗口" />
-                            <ComboBoxItem Content="全屏" />
-                        </ComboBox>
-                    </StackPanel>
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" MaxWidth="110" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="主机显示缩放" Width="110" VerticalAlignment="Center" />
+                                    <ComboBox x:Name="HostScaleBox" Grid.Column="1" HorizontalAlignment="Stretch"
+                                              SelectionChanged="HostScaleBox_SelectionChanged" />
+                                    <ProgressRing x:Name="HostScaleRing" Grid.Column="2" Width="16" Height="16"
+                                                  IsActive="False" VerticalAlignment="Center" />
+                                </Grid>
+                                <TextBlock x:Name="HostScaleHint" Opacity="0.55" FontSize="12" TextWrapping="Wrap"
+                                           Margin="0,-2,0,2"
+                                           Text="调整主机 Windows 的显示缩放（DPI），对所有已配对的电脑生效，立即生效，不需要重连。" />
+                            </StackPanel>
 
+                            <!-- 鼠标 -->
+                            <StackPanel x:Name="SectionMouse" Spacing="8">
+                                <TextBlock Text="鼠标" FontSize="18" FontWeight="SemiBold" />
 
-                    <ToggleSwitch x:Name="SwapMouseSwitch" Header="交换鼠标左右键"
-                                  OnContent="开" OffContent="关"
-                                  Toggled="SwapMouseSwitch_Toggled" />
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" MaxWidth="200" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="指针灵敏度" Width="110" VerticalAlignment="Center" />
+                                    <Slider x:Name="MouseSensitivitySlider" Grid.Column="1" Minimum="0.3" Maximum="2.0"
+                                            StepFrequency="0.05" ValueChanged="MouseSensitivitySlider_ValueChanged" />
+                                    <TextBlock x:Name="MouseSensitivityText" Grid.Column="2" VerticalAlignment="Center" Opacity="0.8"
+                                               Text="1.00×" />
+                                </Grid>
+                                <TextBlock Text="只影响游戏内指针锁定时的鼠标；主机开了系统鼠标加速时可调小"
+                                           Opacity="0.55" FontSize="12" TextWrapping="Wrap" Margin="0,-2,0,2" />
 
+                                <ToggleSwitch x:Name="SwapMouseSwitch" Header="交换鼠标左右键"
+                                              OnContent="开" OffContent="关"
+                                              Toggled="SwapMouseSwitch_Toggled" />
 
-                    <ToggleSwitch x:Name="ReverseScrollSwitch" Header="反转滚轮方向"
-                                  OnContent="开" OffContent="关"
-                                  Toggled="ReverseScrollSwitch_Toggled" />
+                                <ToggleSwitch x:Name="ReverseScrollSwitch" Header="反转滚轮方向"
+                                              OnContent="开" OffContent="关"
+                                              Toggled="ReverseScrollSwitch_Toggled" />
+                            </StackPanel>
 
+                            <!-- 手柄 -->
+                            <StackPanel x:Name="SectionGamepad" Spacing="8">
+                                <TextBlock Text="手柄" FontSize="18" FontWeight="SemiBold" />
 
-                    <ToggleSwitch x:Name="ClipboardImageSwitch" Header="同步剪贴板图片（PNG）"
-                                  OnContent="开" OffContent="关"
-                                  Toggled="ClipboardImageSwitch_Toggled" />
+                                <ToggleSwitch x:Name="GamepadSwitch" Header="启用手柄"
+                                              OnContent="开" OffContent="关"
+                                              Toggled="GamepadSwitch_Toggled" />
+                                <TextBlock Opacity="0.55" FontSize="12" TextWrapping="Wrap" Margin="0,-2,0,2"
+                                           Text="支持 Xbox、DualShock 和 DualSense，最多可同时连接 4 个手柄，支持热插拔。震动和触控板功能取决于主机支持。" />
 
-                    <ToggleSwitch x:Name="PerfOverlaySwitch" Header="显示性能信息"
-                                  OnContent="开" OffContent="关"
-                                  Toggled="PerfOverlaySwitch_Toggled" />
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" MaxWidth="220" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="虚拟手柄类型" Width="110" VerticalAlignment="Center" />
+                                    <ComboBox x:Name="GamepadModeBox" Grid.Column="1" HorizontalAlignment="Stretch"
+                                              SelectionChanged="GamepadModeBox_SelectionChanged">
+                                        <ComboBoxItem Content="自动识别" />
+                                        <ComboBoxItem Content="Xbox 360" />
+                                        <ComboBoxItem Content="DualShock 4 (DS4)" />
+                                        <ComboBoxItem Content="DualSense (DS5)" />
+                                    </ComboBox>
+                                </Grid>
+                                <TextBlock Opacity="0.55" FontSize="12" TextWrapping="Wrap" Margin="0,-2,0,2"
+                                           Text="自动识别可混用不同类型的手柄。手动选择时，所有手柄统一使用所选类型。DualSense 需要主机安装对应组件。设置在下次串流时生效。" />
 
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <TextBlock Text="性能信息透明度" Width="110" VerticalAlignment="Center" />
-                        <Slider x:Name="OverlayOpacitySlider" Width="200" Minimum="20" Maximum="100"
-                                StepFrequency="5" ValueChanged="OverlayOpacitySlider_ValueChanged" />
-                        <TextBlock x:Name="OverlayOpacityText" VerticalAlignment="Center" Opacity="0.8"
-                                   Text="100%" />
-                    </StackPanel>
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button x:Name="TestDualSenseRumbleButton" Content="测试手柄震动"
+                                            VerticalAlignment="Center"
+                                            Click="TestDualSenseRumbleButton_Click" />
+                                    <TextBlock x:Name="TestDualSenseRumbleText" Grid.Column="1" VerticalAlignment="Center"
+                                               Opacity="0.8" FontSize="12" TextWrapping="Wrap" />
+                                </Grid>
+                            </StackPanel>
 
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <TextBlock Text="性能信息位置" Width="110" VerticalAlignment="Center" />
-                        <ComboBox x:Name="OverlayPositionBox" Width="200"
-                                  SelectionChanged="OverlayPositionBox_SelectionChanged">
-                            <ComboBoxItem Content="左上" />
-                            <ComboBoxItem Content="上中" />
-                            <ComboBoxItem Content="右上" />
-                            <ComboBoxItem Content="左下" />
-                            <ComboBoxItem Content="下中" />
-                            <ComboBoxItem Content="右下" />
-                        </ComboBox>
-                    </StackPanel>
+                            <!-- 剪贴板与文件 -->
+                            <StackPanel x:Name="SectionTransfer" Spacing="8">
+                                <TextBlock Text="剪贴板与文件" FontSize="18" FontWeight="SemiBold" />
 
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <Button Content="显示项目…" Click="OverlayItemsButton_Click" />
-                        <StackPanel x:Name="CornerRow" Orientation="Horizontal" Spacing="8">
-                            <TextBlock Text="四角" VerticalAlignment="Center" Opacity="0.8" />
-                            <ComboBox x:Name="CornerStyleBox" Width="120" SelectedIndex="0"
-                                      SelectionChanged="CornerStyleBox_SelectionChanged">
-                                <ComboBoxItem Content="单行" />
-                                <ComboBoxItem Content="多行" />
-                            </ComboBox>
-                        </StackPanel>
-                    </StackPanel>
+                                <ToggleSwitch x:Name="ClipboardImageSwitch" Header="同步剪贴板图片（PNG）"
+                                              OnContent="开" OffContent="关"
+                                              Toggled="ClipboardImageSwitch_Toggled" />
 
-                    <ToggleSwitch x:Name="KeepAwakeSwitch" Header="串流时保持屏幕常亮"
-                                  OnContent="开" OffContent="关"
-                                  Toggled="KeepAwakeSwitch_Toggled" />
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" MaxWidth="200" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="文件传输上限" Width="110" VerticalAlignment="Center" />
+                                    <NumberBox x:Name="FileTransferMaxBox" Grid.Column="1" Minimum="0" Maximum="1048576"
+                                               SmallChange="256" SpinButtonPlacementMode="Compact"
+                                               ValueChanged="FileTransferMaxBox_ValueChanged" />
+                                    <TextBlock x:Name="FileTransferMaxText" Grid.Column="2" VerticalAlignment="Center" Opacity="0.8"
+                                               Text="1024 MB" />
+                                </Grid>
+                                <TextBlock Text="主机发来的文件超过该大小会被直接忽略；0 = 不限制"
+                                           Opacity="0.55" FontSize="12" TextWrapping="Wrap" Margin="0,-2,0,2" />
 
-                    <ToggleSwitch x:Name="XboxGamepadSwitch" Header="Xbox 手柄"
-                                  OnContent="开" OffContent="关"
-                                  Toggled="XboxGamepadSwitch_Toggled" />
+                                <ToggleSwitch x:Name="FileTransferNotifySwitch" Header="文件传输成功提示"
+                                              OnContent="开启" OffContent="关闭"
+                                              Toggled="FileTransferNotifySwitch_Toggled" />
+                                <TextBlock Text="只影响「已通知主机可粘贴 / 主机发来文件」这类成功提示；超过上限的提示始终显示"
+                                           Opacity="0.55" FontSize="12" TextWrapping="Wrap" Margin="0,-2,0,2" />
+                            </StackPanel>
 
-                    <ToggleSwitch x:Name="DualSenseGamepadSwitch" Header="DualSense 手柄"
-                                  OnContent="开" OffContent="关"
-                                  Toggled="DualSenseGamepadSwitch_Toggled" />
-                    <TextBlock Opacity="0.55" FontSize="12" TextWrapping="Wrap"
-                               Margin="0,-8,0,0"
-                               Text="串流时转发手柄输入，支持 4 个手柄槽与热插拔：Xbox / XInput 兼容手柄与 PlayStation 手柄（DualShock、DualSense）的按键、摇杆、扳机；震动回传与 DualSense 触控板取决于主机支持。DualSense 开关同时覆盖 DualShock 等 PlayStation 手柄。开关在下一次开始串流时生效，未连接手柄或初始化失败不影响串流。" />
+                            <!-- 性能信息 -->
+                            <StackPanel x:Name="SectionOverlay" Spacing="8">
+                                <TextBlock Text="性能信息" FontSize="18" FontWeight="SemiBold" />
 
-                    <ToggleSwitch x:Name="QuitAfterSwitch" Header="串流结束后退出应用"
-                                  OnContent="开" OffContent="关"
-                                  Toggled="QuitAfterSwitch_Toggled" />
+                                <ToggleSwitch x:Name="PerfOverlaySwitch" Header="显示性能信息"
+                                              OnContent="开" OffContent="关"
+                                              Toggled="PerfOverlaySwitch_Toggled" />
 
-                    <ToggleSwitch x:Name="EnableLoggingSwitch" Header="记录诊断日志"
-                                  OnContent="开" OffContent="关"
-                                  Toggled="EnableLoggingSwitch_Toggled" />
-                    <TextBlock Opacity="0.55" FontSize="12" TextWrapping="Wrap"
-                               Margin="0,-8,0,0"
-                               Text="关闭后不再写入 app.log、childdiag.log 和原生层日志，遇到问题排查时建议打开。" />
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" MaxWidth="200" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="性能信息透明度" Width="110" VerticalAlignment="Center" />
+                                    <Slider x:Name="OverlayOpacitySlider" Grid.Column="1" Minimum="20" Maximum="100"
+                                            StepFrequency="5" ValueChanged="OverlayOpacitySlider_ValueChanged" />
+                                    <TextBlock x:Name="OverlayOpacityText" Grid.Column="2" VerticalAlignment="Center" Opacity="0.8"
+                                               Text="100%" />
+                                </Grid>
 
-                    <StackPanel Orientation="Horizontal" Spacing="8">
-                        <Button Content="恢复默认" Click="ResetSettings_Click" />
-                        <TextBlock x:Name="SettingsStatusText" VerticalAlignment="Center"
-                                   Opacity="0.7" FontSize="12" />
-                    </StackPanel>
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" MaxWidth="200" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="性能信息位置" Width="110" VerticalAlignment="Center" />
+                                    <ComboBox x:Name="OverlayPositionBox" Grid.Column="1" HorizontalAlignment="Stretch"
+                                              SelectionChanged="OverlayPositionBox_SelectionChanged">
+                                        <ComboBoxItem Content="左上" />
+                                        <ComboBoxItem Content="上中" />
+                                        <ComboBoxItem Content="右上" />
+                                        <ComboBoxItem Content="左下" />
+                                        <ComboBoxItem Content="下中" />
+                                        <ComboBoxItem Content="右下" />
+                                    </ComboBox>
+                                </Grid>
 
-                    <TextBlock x:Name="SettingsPathText" Opacity="0.45" FontSize="12"
-                               TextWrapping="Wrap" />
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button Content="显示项目…" VerticalAlignment="Center"
+                                            Click="OverlayItemsButton_Click" />
+                                    <!-- CornerRow 改用 Grid：下拉在剩余宽度内收缩，窄窗口不挤出内容区 -->
+                                    <Grid x:Name="CornerRow" Grid.Column="1" ColumnSpacing="8" VerticalAlignment="Center">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" MaxWidth="120" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="四角" VerticalAlignment="Center" Opacity="0.8" />
+                                        <ComboBox x:Name="CornerStyleBox" Grid.Column="1" HorizontalAlignment="Stretch" SelectedIndex="0"
+                                                  SelectionChanged="CornerStyleBox_SelectionChanged">
+                                            <ComboBoxItem Content="单行" />
+                                            <ComboBoxItem Content="多行" />
+                                        </ComboBox>
+                                    </Grid>
+                                </Grid>
+                            </StackPanel>
 
+                            <!-- 诊断与重置 -->
+                            <StackPanel x:Name="SectionDiagnostics" Spacing="8">
+                                <TextBlock Text="诊断与重置" FontSize="18" FontWeight="SemiBold" />
+
+                                <ToggleSwitch x:Name="EnableLoggingSwitch" Header="记录诊断日志"
+                                              OnContent="开" OffContent="关"
+                                              Toggled="EnableLoggingSwitch_Toggled" />
+                                <TextBlock Opacity="0.55" FontSize="12" TextWrapping="Wrap" Margin="0,-2,0,2"
+                                           Text="关闭后不再写入 app.log、childdiag.log 和原生层日志，遇到问题排查时建议打开。" />
+
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" MaxWidth="320" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="诊断日志目录" Width="110" VerticalAlignment="Center" />
+                                    <TextBox x:Name="LogDirBox" Grid.Column="1" PlaceholderText="留空 = %LOCALAPPDATA%\MoonlightForPC"
+                                             TextChanged="LogDirBox_TextChanged" />
+                                </Grid>
+                                <TextBlock Text="排障用：填写后 native/C# 日志写到该目录（可设为对方机器能读的共享路径）"
+                                           Opacity="0.55" FontSize="12" TextWrapping="Wrap" Margin="0,-2,0,2" />
+
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button Content="恢复默认" VerticalAlignment="Center" Click="ResetSettings_Click" />
+                                    <TextBlock x:Name="SettingsStatusText" Grid.Column="1" VerticalAlignment="Center"
+                                               Opacity="0.7" FontSize="12" TextWrapping="Wrap" />
+                                </Grid>
+
+                                <TextBlock x:Name="SettingsPathText" Opacity="0.45" FontSize="12"
+                                           TextWrapping="Wrap" />
+                            </StackPanel>
                         </StackPanel>
                     </Grid>
 
-                    <ScrollBar x:Name="SettingsScrollBar" Orientation="Vertical"
+                    <!-- 外包 Grid 负责垂直居中：高度随父级收缩，最高 286（13 行 × 22）。
+                         内部 Rail 拉伸，即使只有第 6 行有内容，13 个星号行仍均分全部高度。 -->
+                    <Grid Grid.Row="1" Grid.Column="1" VerticalAlignment="Stretch" MaxHeight="286">
+                        <Grid x:Name="SettingsCategoryRail" Background="Transparent"
+                              Width="132" HorizontalAlignment="Center" VerticalAlignment="Stretch">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <!-- 固定的分类名：与指示条当前项同处第 6 行（纵向居中），在其左侧；右侧留给动态按钮 -->
+                            <TextBlock x:Name="SettingsCategoryLabel" Grid.Row="6"
+                                       Text="常规"
+                                       HorizontalAlignment="Right" VerticalAlignment="Center"
+                                       Margin="0,0,48,0"
+                                       FontSize="13" FontWeight="SemiBold"
+                                       Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                       IsHitTestVisible="False" />
+                        </Grid>
+                    </Grid>
+
+                    <ScrollBar x:Name="SettingsScrollBar" Grid.Row="1" Grid.Column="2" Orientation="Vertical"
                                HorizontalAlignment="Right" VerticalAlignment="Stretch"
                                Width="12" Margin="0,4,2,4"
                                IndicatorMode="MouseIndicator"
@@ -551,7 +748,7 @@
                                   VerticalAlignment="Center" />
                     <Button x:Name="RefreshHostsButton" Click="RefreshHostsButton_Click"
                             VerticalAlignment="Center"
-                            ToolTipService.ToolTip="重新探测每台电脑是否在线">
+                            ToolTipService.ToolTip="重新探测电脑在线状态，并重新搜索局域网设备">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <FontIcon Glyph="&#xE72C;" FontSize="14" />
                             <TextBlock Text="刷新" />

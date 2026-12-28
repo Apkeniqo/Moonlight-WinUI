@@ -80,37 +80,45 @@ VSOut VS(uint id : SV_VertexID)
 Texture2D<float>  texY  : register(t0);
 Texture2D<float2> texUV : register(t1);
 SamplerState      samp  : register(s0);
-cbuffer SwapCB : register(b0) { float swapUV; float3 pad0; };
+// b0: x=swapUV, y=hdrFormat, z=sampleKind(0=normalized8,1=P010,2=Pyro normalized), w=flags(bit0=fullRange,bit1=matrix2020)
+cbuffer SwapCB : register(b0) { float4 b0; };
 
-float4 PS(VSOut i) : SV_Target
+float3 decodeYuv(float yRaw, float uRaw, float vRaw)
 {
-    float  y  = texY.Sample(samp, i.uv).r;
-    float2 uv = texUV.Sample(samp, i.uv).rg;
-
-    float u;
-    float v;
-
-    if (swapUV > 0.5)
+    const bool full = ((uint)b0.w & 1u) != 0;
+    const bool bt2020 = ((uint)b0.w & 2u) != 0;
+    const int kind = (int)b0.z;
+    float y, cb, cr;
+    if (kind == 1)
     {
-        // PyroWave 双平面：色度是 (V,U)；契约 BT.709 / limited
-        y = (y - 16.0 / 255.0) * 1.164383;
-        u = uv.g - 128.0 / 255.0;
-        v = uv.r - 128.0 / 255.0;
+        // P010 复用 R16_UNORM 视图：10-bit 码值放在高 10 位。
+        const float scale = 65535.0 / 64.0;
+        float Y = yRaw * scale, U = uRaw * scale, V = vRaw * scale;
+        if (full) { y = Y / 1023.0; cb = (U - 512.0) / 1023.0; cr = (V - 512.0) / 1023.0; }
+        else { y = (Y - 64.0) / 876.0; cb = (U - 512.0) / 896.0; cr = (V - 512.0) / 896.0; }
+    }
+    else if (kind == 2)
+    {
+        // PyroWave R16_UNORM：解码器输出已是归一化分量，不按 P010 左对齐码值换算。
+        if (full) { y = yRaw; cb = uRaw - 512.0 / 1023.0; cr = vRaw - 512.0 / 1023.0; }
+        else { y = (yRaw - 64.0 / 1023.0) * (1023.0 / 876.0); cb = (uRaw - 512.0 / 1023.0) * (1023.0 / 896.0); cr = (vRaw - 512.0 / 1023.0) * (1023.0 / 896.0); }
     }
     else
     {
-        // NV12 / P010（HEVC、H.264）：limited range BT.709
-        y = (y - 16.0 / 255.0) * 1.164383;
-        u = uv.r - 128.0 / 255.0;
-        v = uv.g - 128.0 / 255.0;
+        if (full) { y = yRaw; cb = uRaw - 0.5; cr = vRaw - 0.5; }
+        else { y = (yRaw - 16.0 / 255.0) * (255.0 / 219.0); cb = (uRaw - 128.0 / 255.0) * (255.0 / 224.0); cr = (vRaw - 128.0 / 255.0) * (255.0 / 224.0); }
     }
+    return bt2020 ? float3(y + 1.4746 * cr, y - 0.164553 * cb - 0.571353 * cr, y + 1.8814 * cb)
+                  : float3(y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb);
+}
 
-    float3 rgb;
-    // BT.709 系数（主机两条路径的契约都是 BT.709；原来用的 BT.601 会偏色）
-    rgb.r = y + 1.5748 * v;
-    rgb.g = y - 0.1873 * u - 0.4681 * v;
-    rgb.b = y + 1.8556 * u;
-    return float4(saturate(rgb), 1.0);
+float4 PS(VSOut i) : SV_Target
+{
+    float yRaw = texY.Sample(samp, i.uv).r;
+    float2 c = texUV.Sample(samp, i.uv).rg;
+    float uRaw = (b0.x > 0.5) ? c.g : c.r;
+    float vRaw = (b0.x > 0.5) ? c.r : c.g;
+    return float4(saturate(decodeYuv(yRaw, uRaw, vRaw)), 1.0);
 }
 )";
 
@@ -131,8 +139,8 @@ VSOut VS(uint id : SV_VertexID)
 Texture2D<float>  texY  : register(t0);
 Texture2D<float2> texUV : register(t1);
 SamplerState      samp  : register(s0);
-// swapUV: PyroWave 双平面色度是 (V,U)；hdrFormat: 0=SDR 1=HDR10/PQ 2=HLG
-cbuffer SwapCB : register(b0) { float swapUV; float hdrFormat; float2 pad0; };
+// b0: x=swapUV, y=hdrFormat, z=sampleKind, w=flags（bit0=fullRange, bit1=matrix2020）
+cbuffer SwapCB : register(b0) { float4 b0; };
 
 // SMPTE ST 2084 PQ OETF：输入是"显示参考线性亮度"（0..1 = 0..10000 nits）
 float3 linearToPq(float3 lin)
@@ -146,43 +154,60 @@ float3 linearToPq(float3 lin)
     return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
 }
 
+float3 decodeYuv(float yRaw, float uRaw, float vRaw)
+{
+    const bool full = ((uint)b0.w & 1u) != 0;
+    const bool bt2020 = true; // HDR10/HLG 均以 BT.2020 原色输出
+    const int kind = (int)b0.z;
+    float y, cb, cr;
+    if (kind == 1)
+    {
+        const float scale = 65535.0 / 64.0;
+        float Y = yRaw * scale, U = uRaw * scale, V = vRaw * scale;
+        if (full) { y = Y / 1023.0; cb = (U - 512.0) / 1023.0; cr = (V - 512.0) / 1023.0; }
+        else { y = (Y - 64.0) / 876.0; cb = (U - 512.0) / 896.0; cr = (V - 512.0) / 896.0; }
+    }
+    else if (kind == 2)
+    {
+        if (full) { y = yRaw; cb = uRaw - 512.0 / 1023.0; cr = vRaw - 512.0 / 1023.0; }
+        else { y = (yRaw - 64.0 / 1023.0) * (1023.0 / 876.0); cb = (uRaw - 512.0 / 1023.0) * (1023.0 / 896.0); cr = (vRaw - 512.0 / 1023.0) * (1023.0 / 896.0); }
+    }
+    else
+    {
+        if (full) { y = yRaw; cb = uRaw - 0.5; cr = vRaw - 0.5; }
+        else { y = (yRaw - 16.0 / 255.0) * (255.0 / 219.0); cb = (uRaw - 128.0 / 255.0) * (255.0 / 224.0); cr = (vRaw - 128.0 / 255.0) * (255.0 / 224.0); }
+    }
+    return bt2020 ? float3(y + 1.4746 * cr, y - 0.164553 * cb - 0.571353 * cr, y + 1.8814 * cb)
+                  : float3(y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb);
+}
+
 float4 PS(VSOut i) : SV_Target
 {
-    // BT.2020 limited range 反量化（与 BT.709 的 1.164383 不同）
-    float y = (texY.Sample(samp, i.uv).r - 16.0 / 255.0) * 1.1689;
+    float yRaw = texY.Sample(samp, i.uv).r;
+    float2 c = texUV.Sample(samp, i.uv).rg;
+    float uRaw = (b0.x > 0.5) ? c.g : c.r;
+    float vRaw = (b0.x > 0.5) ? c.r : c.g;
+    float3 rgb = saturate(decodeYuv(yRaw, uRaw, vRaw));
 
-    float2 uv = texUV.Sample(samp, i.uv).rg;
-    float u = (swapUV > 0.5 ? uv.g : uv.r) - 128.0 / 255.0;
-    float v = (swapUV > 0.5 ? uv.r : uv.g) - 128.0 / 255.0;
-
-    float3 rgb;
-    rgb.r = y + 1.67867 * v;
-    rgb.g = y - 0.18733 * u - 0.65042 * v;
-    rgb.b = y + 1.85564 * u;
-    rgb = saturate(rgb);
-
-    // hdrFormat == 2：内容是 HLG（主机 dynamicRange=2），交换链是 PQ。
-    // 必须先把 HLG 的 gamma 转成显示参考线性，再按 1000 nits 归一到 PQ 域，
-    // 否则 HLG 值被当成 PQ 直接输出 → 整屏过曝。
-    if (hdrFormat > 1.5)
+    if (b0.y > 1.5)
     {
+        // BT.2100 HLG：反 OETF 得场景线性光；再施加 BT.2020 亮度导向 OOTF（1000 nit 参考峰值，gamma 1.2）。
         const float hl_a = 0.17883277;
         const float hl_b = 0.28466892;
         const float hl_c = 0.55991073;
-
         float3 lin;
         [unroll]
         for (int ch = 0; ch < 3; ch++)
         {
             float e = saturate(rgb[ch]);
-            // HLG 反 OETF → 显示参考线性（1.0 = 1000 nits）
             lin[ch] = e <= 0.5 ? (e * e / 3.0) : ((exp((e - hl_c) / hl_a) + hl_b) / 12.0);
         }
-
-        // 1000 nits / 10000 nits → PQ 归一化亮度，再走 PQ OETF
-        return float4(linearToPq(saturate(lin * 0.1)), 1.0);
+        float Ys = max(0.0, dot(lin, float3(0.2627, 0.6780, 0.0593)));
+        float3 nits = lin * (1000.0 * pow(Ys, 0.2));
+        return float4(linearToPq(saturate(nits / 10000.0)), 1.0);
     }
 
+    // HDR10：YUV 已重建为 BT.2020 原色上的 PQ 码值，交换链使用 PQ 输出，不再做 EOTF/OETF。
     return float4(rgb, 1.0);
 }
 )";
@@ -204,7 +229,8 @@ VSOut VS(uint id : SV_VertexID)
 Texture2D<float>  texY  : register(t0);
 Texture2D<float2> texUV : register(t1);
 SamplerState      samp  : register(s0);
-cbuffer SwapCB : register(b0) { float swapUV; float3 pad0; };
+// b0: x=swapUV, y=hdrFormat, z=sampleKind, w=flags
+cbuffer SwapCB : register(b0) { float4 b0; };
 
 float3 linearToPq(float3 lin)
 {
@@ -219,22 +245,42 @@ float3 linearToPq(float3 lin)
 
 float4 PS(VSOut i) : SV_Target
 {
-    // 源是 SDR：BT.709 limited range 反量化
-    float y = (texY.Sample(samp, i.uv).r - 16.0 / 255.0) * 1.164383;
-
-    float2 uv = texUV.Sample(samp, i.uv).rg;
-    float u = (swapUV > 0.5 ? uv.g : uv.r) - 128.0 / 255.0;
-    float v = (swapUV > 0.5 ? uv.r : uv.g) - 128.0 / 255.0;
-
-    float3 rgb;
-    rgb.r = y + 1.792741 * v;
-    rgb.g = y - 0.213249 * u - 0.532909 * v;
-    rgb.b = y + 2.112402 * u;
+    const bool full = ((uint)b0.w & 1u) != 0;
+    const bool bt2020 = ((uint)b0.w & 2u) != 0;
+    const int kind = (int)b0.z;
+    float yRaw = texY.Sample(samp, i.uv).r;
+    float2 c = texUV.Sample(samp, i.uv).rg;
+    float uRaw = (b0.x > 0.5) ? c.g : c.r;
+    float vRaw = (b0.x > 0.5) ? c.r : c.g;
+    float y, cb, cr;
+    if (kind == 1)
+    {
+        const float scale = 65535.0 / 64.0;
+        float Y = yRaw * scale, U = uRaw * scale, V = vRaw * scale;
+        if (full) { y = Y / 1023.0; cb = (U - 512.0) / 1023.0; cr = (V - 512.0) / 1023.0; }
+        else { y = (Y - 64.0) / 876.0; cb = (U - 512.0) / 896.0; cr = (V - 512.0) / 896.0; }
+    }
+    else if (kind == 2)
+    {
+        if (full) { y = yRaw; cb = uRaw - 512.0 / 1023.0; cr = vRaw - 512.0 / 1023.0; }
+        else { y = (yRaw - 64.0 / 1023.0) * (1023.0 / 876.0); cb = (uRaw - 512.0 / 1023.0) * (1023.0 / 896.0); cr = (vRaw - 512.0 / 1023.0) * (1023.0 / 896.0); }
+    }
+    else
+    {
+        if (full) { y = yRaw; cb = uRaw - 0.5; cr = vRaw - 0.5; }
+        else { y = (yRaw - 16.0 / 255.0) * (255.0 / 219.0); cb = (uRaw - 128.0 / 255.0) * (255.0 / 224.0); cr = (vRaw - 128.0 / 255.0) * (255.0 / 224.0); }
+    }
+    float3 rgb = bt2020 ? float3(y + 1.4746 * cr, y - 0.164553 * cb - 0.571353 * cr, y + 1.8814 * cb)
+                        : float3(y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb);
     rgb = saturate(rgb);
-
-    // sRGB → 线性（约 gamma 2.2）→ 按 203 nits 白点映射到 PQ 绝对亮度
-    float3 lin = pow(rgb, 2.2) * (203.0 / 10000.0);
-    return float4(linearToPq(lin), 1.0);
+    // 显示 SDR 参考传递到线性后，将 BT.709 广色域转换到 HDR 交换链的 BT.2020 原色。
+    float3 lin = pow(rgb, 2.2);
+    if (!bt2020)
+        lin = float3(dot(lin, float3(0.6274, 0.3293, 0.0433)),
+                     dot(lin, float3(0.0691, 0.9195, 0.0114)),
+                     dot(lin, float3(0.0164, 0.0880, 0.8956)));
+    lin *= 203.0 / 10000.0; // BT.2408 HDR Reference White
+    return float4(linearToPq(max(lin, 0.0)), 1.0);
 }
 )";
 
@@ -254,23 +300,36 @@ Texture2D<float> texY  : register(t0);
 Texture2D<float> texU  : register(t1);
 Texture2D<float> texV  : register(t2);
 SamplerState     samp  : register(s0);
+// b0: x=swapUV, y=hdrFormat, z=sampleKind, w=flags（Pyro 为归一化分量；bit0=fullRange, bit1=matrix2020）
+cbuffer SwapCB : register(b0) { float4 b0; };
 
 float4 PS(VSOut i) : SV_Target
 {
-    float y = texY.Sample(samp, i.uv).r;
-    float u = texU.Sample(samp, i.uv).r;
-    float v = texV.Sample(samp, i.uv).r;
-
-    // 主机 PyroWaveSession 契约是 BT.709 / limited（日志 encode color contract），
-    // 所以这里按 limited 反量化 + BT.709 系数（原来错用了 BT.601）。
-    y = (y - 16.0 / 255.0) * 1.164383;
-    u -= 128.0 / 255.0;
-    v -= 128.0 / 255.0;
-
-    float3 rgb;
-    rgb.r = y + 1.5748 * v;
-    rgb.g = y - 0.1873 * u - 0.4681 * v;
-    rgb.b = y + 1.8556 * u;
+    float yRaw = texY.Sample(samp, i.uv).r;
+    float uRaw = texU.Sample(samp, i.uv).r;
+    float vRaw = texV.Sample(samp, i.uv).r;
+    const bool full = ((uint)b0.w & 1u) != 0;
+    const bool bt2020 = ((uint)b0.w & 2u) != 0;
+    const bool tenBit = (int)b0.z == 2;
+    const float yBase = tenBit ? 64.0 / 1023.0 : 16.0 / 255.0;
+    const float yRange = tenBit ? 1023.0 / 876.0 : 255.0 / 219.0;
+    const float cBase = tenBit ? 512.0 / 1023.0 : 128.0 / 255.0;
+    const float cRange = tenBit ? 1023.0 / 896.0 : 255.0 / 224.0;
+    float y, cb, cr;
+    if (full)
+    {
+        y = yRaw;
+        cb = uRaw - cBase;
+        cr = vRaw - cBase;
+    }
+    else
+    {
+        y = (yRaw - yBase) * yRange;
+        cb = (uRaw - cBase) * cRange;
+        cr = (vRaw - cBase) * cRange;
+    }
+    float3 rgb = bt2020 ? float3(y + 1.4746 * cr, y - 0.164553 * cb - 0.571353 * cr, y + 1.8814 * cb)
+                        : float3(y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb);
     return float4(saturate(rgb), 1.0);
 }
 )";
@@ -294,7 +353,8 @@ Texture2D<float> texY  : register(t0);
 Texture2D<float> texU  : register(t1);
 Texture2D<float> texV  : register(t2);
 SamplerState     samp  : register(s0);
-cbuffer SwapCB : register(b0) { float swapUV; float hdrFormat; float2 pad0; };
+// b0: x=swapUV, y=hdrFormat(0=SDR,1=PQ,2=HLG,3=BT.2020 SDR), z=sampleKind, w=flags
+cbuffer SwapCB : register(b0) { float4 b0; };
 
 float3 linearToPq(float3 lin)
 {
@@ -310,31 +370,29 @@ float3 linearToPq(float3 lin)
 float4 PS(VSOut i) : SV_Target
 {
     float yRaw = texY.Sample(samp, i.uv).r;
-    float uRaw = texU.Sample(samp, i.uv).r - 128.0 / 255.0;
-    float vRaw = texV.Sample(samp, i.uv).r - 128.0 / 255.0;
-
-    float3 rgb;
-    if (hdrFormat > 0.5)
+    float uRaw = texU.Sample(samp, i.uv).r;
+    float vRaw = texV.Sample(samp, i.uv).r;
+    const bool full = ((uint)b0.w & 1u) != 0;
+    const bool bt2020 = ((uint)b0.w & 2u) != 0;
+    float y, cb, cr;
+    if (full)
     {
-        // 非零内容格式都是 BT.2020 原色（HDR10/HLG/主机降级后的 10-bit SDR）
-        float y = (yRaw - 16.0 / 255.0) * 1.1689;
-        rgb.r = y + 1.67867 * vRaw;
-        rgb.g = y - 0.18733 * uRaw - 0.65042 * vRaw;
-        rgb.b = y + 1.85564 * uRaw;
+        y = yRaw;
+        cb = uRaw - 512.0 / 1023.0;
+        cr = vRaw - 512.0 / 1023.0;
     }
     else
     {
-        // BT.709 limited（SDR 会话契约）
-        float y = (yRaw - 16.0 / 255.0) * 1.164383;
-        rgb.r = y + 1.5748 * vRaw;
-        rgb.g = y - 0.1873 * uRaw - 0.4681 * vRaw;
-        rgb.b = y + 1.8556 * uRaw;
+        y = (yRaw - 64.0 / 1023.0) * (1023.0 / 876.0);
+        cb = (uRaw - 512.0 / 1023.0) * (1023.0 / 896.0);
+        cr = (vRaw - 512.0 / 1023.0) * (1023.0 / 896.0);
     }
+    float3 rgb = bt2020 ? float3(y + 1.4746 * cr, y - 0.164553 * cb - 0.571353 * cr, y + 1.8814 * cb)
+                        : float3(y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb);
     rgb = saturate(rgb);
-
-    if (hdrFormat > 1.5 && hdrFormat < 2.5)
+    if (b0.y > 1.5 && b0.y < 2.5)
     {
-        // HLG：反 OETF 到显示参考线性（1.0 = 1000 nits），再按 1000/10000 归一到 PQ
+        // BT.2100 HLG：反 OETF 得到场景线性光，再施加 BT.2020 亮度导向 OOTF（1000 nit，gamma 1.2）。
         const float hl_a = 0.17883277;
         const float hl_b = 0.28466892;
         const float hl_c = 0.55991073;
@@ -345,17 +403,19 @@ float4 PS(VSOut i) : SV_Target
             float e = saturate(rgb[ch]);
             lin[ch] = e <= 0.5 ? (e * e / 3.0) : ((exp((e - hl_c) / hl_a) + hl_b) / 12.0);
         }
-        return float4(linearToPq(saturate(lin * 0.1)), 1.0);
+        float Ys = max(0.0, dot(lin, float3(0.2627, 0.6780, 0.0593)));
+        float3 nits = lin * (1000.0 * pow(Ys, 0.2));
+        return float4(linearToPq(saturate(nits / 10000.0)), 1.0);
     }
+    if (b0.y > 0.5 && b0.y < 1.5)
+        return float4(rgb, 1.0); // PQ 码值直接送 HDR10 交换链
 
-    if (hdrFormat > 0.5 && hdrFormat < 1.5)
-    {
-        // HDR10 / PQ 内容：值已在 PQ 域，直出
-        return float4(rgb, 1.0);
-    }
-
-    // SDR 内容（含主机 PyroWave 的 10-bit SDR）→ 线性 → BT.2408 的 203 nits 参考白 → PQ
-    return float4(linearToPq(pow(rgb, 2.2) * (203.0 / 10000.0)), 1.0);
+    float3 linSdr = pow(rgb, 2.2);
+    if (!bt2020)
+        linSdr = float3(dot(linSdr, float3(0.6274, 0.3293, 0.0433)),
+                        dot(linSdr, float3(0.0691, 0.9195, 0.0114)),
+                        dot(linSdr, float3(0.0164, 0.0880, 0.8956)));
+    return float4(linearToPq(max(linSdr, 0.0) * (203.0 / 10000.0)), 1.0);
 }
 )";
 
@@ -412,8 +472,8 @@ struct Renderer
     int copyH = 0;
     bool copyTenBit = false;   // copyTex 是 P010（HDR/10-bit）还是 NV12
     bool hdrOutput = false;    // 交换链用 10-bit + HDR10 色彩空间（PQ/BT.2020）
-    bool hdrContent = false;   // 当前流内容本身是 HDR（主机发了 HDR 元数据/协商了 HDR）
-    int hdrFormat = 0;         // 内容 HDR 格式：0=SDR 1=HDR10/PQ 2=HLG（性能浮窗用）
+    std::atomic<int> hdrFormat{0};         // 0=SDR 1=HDR10/PQ 2=HLG 3=10-bit SDR/BT.2020
+    std::atomic<int> pyroColorFlags{-1};   // -1=默认；bit0=fullRange，bit1=matrix2020
     std::atomic<bool> deviceLost{false};   // D3D 设备丢失后 Present 全失败，上层要重建视频面
     ID3D11PixelShader* psHdr = nullptr;    // HDR 内容 → PQ 直出
     ID3D11PixelShader* psHdrFromSdr = nullptr;   // SDR 内容 → 转 PQ 输出（避免过曝）
@@ -463,6 +523,7 @@ struct HostWindowState
 };
 
 HostWindowState g_host;
+bool g_hdrDowngraded = false;
 
 // ---- HDR 固定交换链尺寸 ----
 // HDR 下白闪的直接触发点是 ResizeBuffers：新 back buffer 内容未定义、色彩空间要重设，
@@ -474,9 +535,9 @@ HostWindowState g_host;
 static int g_fixedSwapW = 0;
 static int g_fixedSwapH = 0;
 
-static void TargetSwapSize(int* outW, int* outH)
+static void TargetSwapSizeFor(bool hdrOutput, int* outW, int* outH)
 {
-    if (g.hdrOutput && g_fixedSwapW >= 2 && g_fixedSwapH >= 2)
+    if (hdrOutput && g_fixedSwapW >= 2 && g_fixedSwapH >= 2)
     {
         *outW = g_fixedSwapW;
         *outH = g_fixedSwapH;
@@ -487,11 +548,21 @@ static void TargetSwapSize(int* outW, int* outH)
     *outH = g_host.h;
 }
 
+static void TargetSwapSize(int* outW, int* outH)
+{
+    TargetSwapSizeFor(g.hdrOutput, outW, outH);
+}
+
 // 实现在文件后半段
 bool CreateHostSwapChain();
 bool CreateRenderTarget();
-// 给现有交换链重设 HDR10 色彩空间 + 元数据（ResizeBuffers 之后必须重设）
-void ApplyHostHdrColorSpace();
+// 给现有交换链重设 HDR10 色彩空间（ResizeBuffers 之后必须重设）
+bool TargetSupportsHdrOutput();
+bool ApplyHostHdrColorSpace();
+// 仅自建宿主可重建；composition 的外部交换链不可走宿主重建。
+bool CanRebuildHostSwapChain();
+bool RebuildHostSwapChain(int targetW, int targetH, const char* reason);
+void StopPresentation(const char* reason, bool releaseHostSwap);
 
 extern "C" void LiRequestIdrFrame(void);
 
@@ -507,6 +578,12 @@ static std::atomic<int> g_renderThreadFps{ 100 };
 // DWM 忙时下轮先重试同一个后台缓冲；不能跨会话重试。
 static bool g_presentPending = false;
 static long long g_firstFrameTick = 0;
+
+// resize 防抖：ML_Resize 只登记目标尺寸，由 ML_Frame 在稳定 150ms 后执行。
+// 状态提前定义，ML_Init 成功时可一并清除上一会话遗留的待处理尺寸。
+static int g_pendingResizeW = 0;
+static int g_pendingResizeH = 0;
+static ULONGLONG g_pendingResizeSince = 0;
 
 // mlsession 在每次 MS_Start（含重连）时调用：清掉关键帧标志，避免把上一会话的参考帧当有效
 // 每次 MS_Start（含重连）调用：重连复用同一个 AVCodecContext，
@@ -587,6 +664,45 @@ void Log(const char* fmt, ...)
     }
 }
 
+// 交换链/RTV 失效时彻底停止呈现：解绑并释放呈现引用，置 deviceLost 供上层重建。
+// 只有新的 ML_Init 完整成功才会清除 deviceLost。调用方负责用 decodeLock 串行化重建。
+void StopPresentation(const char* reason, bool releaseHostSwap)
+{
+    g_presentPending = false;
+    g.lastPresentOk = false;
+    if (g.ctx)
+    {
+        g.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        g.ctx->Flush();
+    }
+    if (g.rtv) { g.rtv->Release(); g.rtv = nullptr; }
+    if (g.swap) { g.swap->Release(); g.swap = nullptr; }
+    if (releaseHostSwap && g_host.swap)
+    {
+        g_host.swap->Release();
+        g_host.swap = nullptr;
+    }
+    const bool first = !g.deviceLost.exchange(true);
+    Log("!!! 呈现已停止并标记 deviceLost：%s（首次标记=%d releaseHostSwap=%d）",
+        reason ? reason : "未知", first ? 1 : 0, releaseHostSwap ? 1 : 0);
+}
+
+// UI 线程切换交换链时不能无限期阻塞在 decodeLock：渲染线程可能在 PresentFrame → HudDraw
+// 同步等待 UI 线程处理窗口消息。优先抢占锁，短暂重试后放弃，避免互相等待成死锁。
+static bool TryLockRendererForSwap(std::unique_lock<std::mutex>& lock)
+{
+    lock = std::unique_lock<std::mutex>(g.decodeLock, std::try_to_lock);
+    for (int attempt = 0; !lock.owns_lock() && attempt < 20; ++attempt)
+    {
+        Sleep(1);
+        if (lock.try_lock())
+        {
+            break;
+        }
+    }
+    return lock.owns_lock();
+}
+
 // ---------------------------------------------------------------- 崩溃现场
 
 // 未处理异常兜底：写 decoder.log（异常码/地址/模块）+ 生成 minidump。
@@ -640,14 +756,30 @@ LONG WINAPI CrashHandler(EXCEPTION_POINTERS* info)
 
 bool CreateRenderTarget()
 {
-    ID3D11Texture2D* back = nullptr;
-    if (FAILED(g.swap->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back)))
+    if (!g.swap || !g.dev)
     {
+        Log("CreateRenderTarget：交换链或设备为空（swap=%p dev=%p）", (void*)g.swap, (void*)g.dev);
         return false;
     }
-    HRESULT hr = g.dev->CreateRenderTargetView(back, nullptr, &g.rtv);
+    if (g.rtv) { g.rtv->Release(); g.rtv = nullptr; }
+
+    ID3D11Texture2D* back = nullptr;
+    const HRESULT hrGet = g.swap->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back);
+    if (FAILED(hrGet) || !back)
+    {
+        Log("CreateRenderTarget：GetBuffer 失败 hr=0x%08X", (unsigned)hrGet);
+        if (back) { back->Release(); }
+        return false;
+    }
+    const HRESULT hr = g.dev->CreateRenderTargetView(back, nullptr, &g.rtv);
     back->Release();
-    return SUCCEEDED(hr);
+    if (FAILED(hr) || !g.rtv)
+    {
+        Log("CreateRenderTarget：CreateRenderTargetView 失败 hr=0x%08X", (unsigned)hr);
+        if (g.rtv) { g.rtv->Release(); g.rtv = nullptr; }
+        return false;
+    }
+    return true;
 }
 
 bool CreateShaders()
@@ -919,6 +1051,10 @@ bool EnsureCopyTexture(int width, int height, bool tenBit = false)
     td.ArraySize = 1;
     // HDR（HEVC Main10）用 P010：10-bit 左对齐存进 16-bit，归一化后与 8-bit 值域一致，
     // 现有着色器可直接采样（Y: R16_UNORM，UV: R16G16_UNORM）。
+    // 硬解（D3D11VA 纹理本身就是 P010）与软解（sws_scale 输出 P010）共用这一格式，
+    // 因为着色器按 P010 码值反量化（sampleKind=1）：软解 10-bit 帧也必须上传成 P010，
+    // 否则 10-bit 数据塞进 NV12 会被着色器当成 8-bit 截断（画面发灰、色带）。
+    // 两种格式的行距都是"每样本字节数×宽"（NV12=宽，P010=宽×2），UV 平面紧跟 Y 平面。
     td.Format = tenBit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
@@ -971,39 +1107,88 @@ bool EnsureCopyTexture(int width, int height, bool tenBit = false)
     return true;
 }
 
-// 软件解码帧（AV1）→ YUV420P/NV12 → NV12 纹理
+// 10-bit 软解帧：HEVC Main10 用 FFmpeg 软解出来是 YUV420P10LE，
+// 部分路径（hwdownload / 已转换过的帧）给 P010LE。这两种都必须走 P010 上传，
+// 塞进 NV12 纹理会把 10-bit 数据当 8-bit 截断（画面发灰、暗部色带）。
+static bool IsTenBitSoftFormat(int fmt)
+{
+    return fmt == AV_PIX_FMT_YUV420P10LE || fmt == AV_PIX_FMT_P010LE;
+}
+
+// 软件解码帧（AV1 / 软解 HEVC）→ 8-bit YUV420P/NV12 → NV12 纹理；
+// 10-bit YUV420P10LE/P010LE → sws_scale 出 P010 → P010 纹理（与硬解共用着色器路径）。
 bool UploadSoftwareFrame(const AVFrame* frame)
 {
-    const int width = frame->width;
-    const int height = frame->height;
-    if (width <= 0 || height <= 0 || !EnsureCopyTexture(width, height))
+    if (!frame || !frame->data[0] || frame->width <= 0 || frame->height <= 0)
     {
         return false;
     }
+
+    const int width = frame->width;
+    const int height = frame->height;
+    const bool tenBit = IsTenBitSoftFormat(frame->format);
+    // 纹理格式必须跟着帧格式走：8-bit 建 NV12，10-bit 建 P010。
+    // 建不出目标纹理就直接失败，绝不把 10-bit 数据写进 NV12 纹理。
+    if (!EnsureCopyTexture(width, height, tenBit))
+    {
+        return false;
+    }
+
+    // 每样本字节数：8-bit 1 字节（NV12 的 UV 交叠成一个平面），10-bit 2 字节。
+    // 行距按目标纹理算，不照抄 frame->linesize —— 解码器的 linesize 常带对齐填充
+    // （1366 宽的 10-bit 帧有效行距 2732，FFmpeg 对齐后给 2752），照抄会让 UV 平面整体错位（撕裂/偏色），
+    // 也会让 UpdateSubresource 的 RowPitch 大于纹理行距而调用失败。
+    const int bytesPerSample = tenBit ? 2 : 1;
+    const int stride = width * bytesPerSample;
+    const AVPixelFormat dstFormat = tenBit ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
 
     if (!g.sws || g.swW != width || g.swH != height || g.swFormat != frame->format)
     {
         if (g.sws) { sws_freeContext(g.sws); g.sws = nullptr; }
         g.sws = sws_getContext(width, height, (AVPixelFormat)frame->format,
-                               width, height, AV_PIX_FMT_NV12,
+                               width, height, dstFormat,
                                SWS_BILINEAR, nullptr, nullptr, nullptr);
         g.swW = width;
         g.swH = height;
         g.swFormat = frame->format;
         if (!g.sws)
         {
-            Log("sws_getContext 失败");
+            Log("sws_getContext 失败：fmt=%d %dx%d → %s", (int)frame->format, width, height,
+                tenBit ? "P010" : "NV12");
             return false;
         }
     }
 
-    g.nv12.resize((size_t)width * height * 3 / 2);
-    uint8_t* dst[4] = { g.nv12.data(), g.nv12.data() + (size_t)width * height, nullptr, nullptr };
-    int dstStride[4] = { width, width, 0, 0 };
-    sws_scale(g.sws, frame->data, frame->linesize, 0, height, dst, dstStride);
+    // NV12 / P010 布局相同：Y 平面 + 交叠 UV 平面，UV 紧跟 Y 之后，两平面同宽同行距。
+    g.nv12.resize((size_t)stride * height * 3 / 2);
+    uint8_t* dst[4] = { g.nv12.data(), g.nv12.data() + (size_t)stride * height, nullptr, nullptr };
+    int dstStride[4] = { stride, stride, 0, 0 };
+    const int scaled = sws_scale(g.sws, frame->data, frame->linesize, 0, height, dst, dstStride);
+    if (scaled <= 0)
+    {
+        static std::atomic<int> swsFail{ 0 };
+        const int n = swsFail.fetch_add(1) + 1;
+        if (n <= 5 || n % 300 == 0)
+        {
+            Log("sws_scale 失败：fmt=%d %dx%d → %s（linesize=%d/%d/%d 第 %d 次）",
+                (int)frame->format, width, height, tenBit ? "P010" : "NV12",
+                frame->linesize[0], frame->linesize[1], frame->linesize[2], n);
+        }
+        return false;
+    }
 
-    // NV12 的 Y 和 UV 一起上传到子资源 0。
-    g.ctx->UpdateSubresource(g.copyTex, 0, nullptr, g.nv12.data(), width, 0);
+    // Y 和 UV 一起上传到子资源 0；RowPitch = 平面行距（NV12=宽，P010=宽×2）。
+    g.ctx->UpdateSubresource(g.copyTex, 0, nullptr, g.nv12.data(), (UINT)stride, 0);
+
+    // 10-bit 首次上传记一条：一次运行就能确认走了 P010、行距对不对
+    static int lastTenBitLog = -1;
+    const int tenBitSig = (int)frame->format * 10000 + width;
+    if (tenBit && lastTenBitLog != tenBitSig)
+    {
+        lastTenBitLog = tenBitSig;
+        Log("软解 10-bit 上传：fmt=%d %dx%d linesize=%d → P010 stride=%d",
+            (int)frame->format, width, height, frame->linesize[0], stride);
+    }
     return true;
 }
 
@@ -1114,6 +1299,12 @@ void PresentFrame()
         return;
     }
 
+    // deviceLost 后或交换链/RTV 未就绪时绝不碰旧对象：等待新的 ML_Init 成功恢复。
+    if (g.deviceLost.load() || !g.swap || !g.ctx || !g.rtv)
+    {
+        return;
+    }
+
     // 停流中：不碰交换链/共享纹理，让渲染线程尽快退出（否则 join 会卡几秒）
     if (g_renderPaused.load())
     {
@@ -1146,7 +1337,33 @@ void PresentFrame()
     g.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     g.ctx->VSSetShader(g.vs, nullptr, 0);
 
-    if (g.pyrowaveActive.load() == 2 && g.psPyro && g.srvCb && g.srvCr)
+    const int hdrFormat = g.hdrFormat.load();
+    const int pyroMode = g.pyrowaveActive.load();
+    // PyroWave 三平面：SDR 会话为归一化 R8（8-bit 锚点），HDR/10-bit 会话为归一化 R16（10-bit 锚点）。
+    const int sampleKind = pyroMode == 2 ? (hdrFormat == 0 ? 0 : 2) : (g.copyTenBit ? 1 : 0);
+    int colorFlags = pyroMode == 2 ? g.pyroColorFlags.load() : 0;
+    if (colorFlags < 0)
+        colorFlags = (hdrFormat == 1 || hdrFormat == 2 || hdrFormat == 3) ? 2 : 0;
+    if (sampleKind != 2 && (hdrFormat == 1 || hdrFormat == 2))
+        colorFlags |= 2; // HDR10/HLG 码流采用 BT.2020 非恒定亮度 YCbCr 矩阵
+    if (!g.swapCb)
+    {
+        D3D11_BUFFER_DESC bd = {};
+        bd.ByteWidth = 16;
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        g.dev->CreateBuffer(&bd, nullptr, &g.swapCb);
+    }
+    if (g.swapCb)
+    {
+        const float params[4] = { pyroMode == 2 ? 1.0f : 0.0f, (float)hdrFormat,
+                                  (float)sampleKind, (float)colorFlags };
+        g.ctx->UpdateSubresource(g.swapCb, 0, nullptr, params, 0, 0);
+        ID3D11Buffer* cbs[1] = { g.swapCb };
+        g.ctx->PSSetConstantBuffers(0, 1, cbs);
+    }
+
+    if (pyroMode == 2 && g.psPyro && g.srvCb && g.srvCr)
     {
         // PyroWave GPU 三平面路径：Y / Cb / Cr 各自一张单通道纹理。
         // HDR 交换链下必须换 HDR 版 PS：三平面里是 SDR/HLG 编码值，
@@ -1155,22 +1372,22 @@ void PresentFrame()
         {
             // 诊断：记录本条路径的实际条件（一次运行就能判定是否走了 HDR 版 PS）
             static int diagKey = -1;
-            const int key = (g.hdrOutput ? 100 : 0) + g.hdrFormat * 10 + (g.psPyroHdr ? 1 : 0);
+            const int key = (g.hdrOutput ? 100 : 0) + hdrFormat * 10 + (g.psPyroHdr ? 1 : 0);
             if (diagKey != key)
             {
                 diagKey = key;
                 Log("Pyro 渲染路径：hdrOutput=%d hdrFormat=%d psPyroHdr=%d → %s",
-                    g.hdrOutput ? 1 : 0, g.hdrFormat, g.psPyroHdr ? 1 : 0,
+                    g.hdrOutput ? 1 : 0, hdrFormat, g.psPyroHdr ? 1 : 0,
                     usePyroHdr ? "PyroHdr" : "Pyro");
             }
         }
         if (usePyroHdr)
         {
             static int pyroHdrLogged = -1;
-            if (pyroHdrLogged != g.hdrFormat)
+            if (pyroHdrLogged != hdrFormat)
             {
-                pyroHdrLogged = g.hdrFormat;
-                Log("PyroWave HDR 输出：PS=PyroHdr 内容格式=%d（0=SDR 1=HDR10 2=HLG）", g.hdrFormat);
+                pyroHdrLogged = hdrFormat;
+                Log("PyroWave HDR 输出：PS=PyroHdr 内容格式=%d（0=SDR 1=HDR10 2=HLG）", hdrFormat);
             }
             g.ctx->PSSetShader(g.psPyroHdr, nullptr, 0);
         }
@@ -1189,10 +1406,11 @@ void PresentFrame()
     else
     {
     // HDR 输出时按内容类型选 PS：
-    //   内容 HDR → PQ 直出；内容 SDR → SDR→PQ 转换（否则会过曝）
+    //   内容 HDR（PQ/HLG）→ PQ 直出；内容 SDR → SDR→PQ 转换（否则会过曝）
+    // hdrFormat 是本帧开头读取的快照，不再另存 hdrContent 原子（避免两原子错拍）。
     if (g.hdrOutput)
     {
-        if (g.hdrContent && g.psHdr) { g.ctx->PSSetShader(g.psHdr, nullptr, 0); }
+        if ((hdrFormat == 1 || hdrFormat == 2) && g.psHdr) { g.ctx->PSSetShader(g.psHdr, nullptr, 0); }
         else if (g.psHdrFromSdr) { g.ctx->PSSetShader(g.psHdrFromSdr, nullptr, 0); }
         else { g.ctx->PSSetShader(g.ps, nullptr, 0); }
     }
@@ -1203,30 +1421,6 @@ void PresentFrame()
     g.ctx->PSSetShaderResources(0, 1, &g.srvY);
     g.ctx->PSSetShaderResources(1, 1, &g.srvUV);
     g.ctx->PSSetSamplers(0, 1, &g.samp);
-
-    // PyroWave GPU 双平面路径的色度是 (V,U)，需要交换；其它路径（NV12）保持原样
-    {
-        if (!g.swapCb)
-        {
-            D3D11_BUFFER_DESC bd = {};
-            bd.ByteWidth = 16;
-            bd.Usage = D3D11_USAGE_DEFAULT;
-            bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-            g.dev->CreateBuffer(&bd, nullptr, &g.swapCb);
-        }
-        if (g.swapCb)
-        {
-            // [0] swapUV：PyroWave 双平面色度是 (V,U)
-            // [1] hdrFormat：0=SDR 1=HDR10/PQ 2=HLG（着色器据此做传输函数转换，否则过曝）
-            const float swap[4] = {
-                g.pyrowaveActive.load() == 2 ? 1.0f : 0.0f,
-                (float)g.hdrFormat,
-                0.0f, 0.0f };
-            g.ctx->UpdateSubresource(g.swapCb, 0, nullptr, swap, 0, 0);
-            ID3D11Buffer* cbs[1] = { g.swapCb };
-            g.ctx->PSSetConstantBuffers(0, 1, cbs);
-        }
-    }
 
     g.ctx->Draw(3, 0);
     g.ctx->OMSetRenderTargets(0, nullptr, nullptr);
@@ -1320,7 +1514,7 @@ void DrawFrame(AVFrame* frame)
             Log("DrawFrame: fmt=%d %dx%d key=%d hdr=%d hdrFmt=%d copyW=%d copyH=%d",
                 fmtNow, frame->width, frame->height,
                 (frame->flags & AV_FRAME_FLAG_KEY) ? 1 : 0,
-                g.hdrOutput ? 1 : 0, g.hdrFormat, g.copyW, g.copyH);
+                g.hdrOutput ? 1 : 0, g.hdrFormat.load(), g.copyW, g.copyH);
         }
     }
     if (frame->width > 0 && frame->height > 0)
@@ -1377,9 +1571,10 @@ void DrawFrame(AVFrame* frame)
         return;
     }
 
-    // 软件解码出来的 YUV420P（AV1/软解 HEVC）/ NV12
+    // 软件解码出来的 YUV420P / NV12（AV1、软解 HEVC 8-bit），
+    // 以及 10-bit 的 YUV420P10LE / P010LE（软解 HEVC Main10，内部按 P010 上传）。
     if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_NV12 ||
-        frame->format == AV_PIX_FMT_YUVJ420P)
+        frame->format == AV_PIX_FMT_YUVJ420P || IsTenBitSoftFormat(frame->format))
     {
         if (UploadSoftwareFrame(frame))
         {
@@ -1478,6 +1673,18 @@ __declspec(dllexport) int ML_Init(void* device, void* context, void* swapChain, 
         crashHandlerInstalled = true;
     }
 
+    if (!device || !context || !swapChain)
+    {
+        Log("ML_Init 失败：参数为空 device=%p context=%p swapChain=%p", device, context, swapChain);
+        StopPresentation("ML_Init 参数无效", false);
+        return -1;
+    }
+
+    // 初始化完整成功前禁止呈现；失败则保持 deviceLost，等待下一次成功的 ML_Init 重置。
+    g.deviceLost.store(true);
+    g_presentPending = false;
+    g.lastPresentOk = false;
+
     g.dev = (ID3D11Device*)device;
     g.ctx = (ID3D11DeviceContext*)context;
     g.swap = (IDXGISwapChain1*)swapChain;
@@ -1516,27 +1723,40 @@ __declspec(dllexport) int ML_Init(void* device, void* context, void* swapChain, 
     g.ctx->AddRef();
     g.swap->AddRef();
 
-    if (!CreateRenderTarget() || !CreateShaders())
+    if (!CreateRenderTarget())
     {
+        Log("ML_Init 失败：RTV 创建失败，停止呈现并标记 deviceLost");
+        StopPresentation("ML_Init RTV 创建失败", false);
+        return -1;
+    }
+    if (!CreateShaders())
+    {
+        Log("ML_Init 失败：着色器创建失败");
+        StopPresentation("ML_Init 着色器创建失败", false);
         return -1;
     }
 
     D3D11_SAMPLER_DESC sd = {};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    if (FAILED(g.dev->CreateSamplerState(&sd, &g.samp)))
+    const HRESULT hrSampler = g.dev->CreateSamplerState(&sd, &g.samp);
+    if (FAILED(hrSampler))
     {
+        Log("ML_Init 失败：采样器创建失败 hr=0x%08X", (unsigned)hrSampler);
+        StopPresentation("ML_Init 采样器创建失败", false);
         return -1;
     }
 
     const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
     if (!codec)
     {
+        StopPresentation("ML_Init 找不到 H.264 解码器", false);
         return -10;
     }
 
     if (!OpenDecoder(AV_CODEC_ID_H264))
     {
+        StopPresentation("ML_Init 打开解码器失败", false);
         return -12;
     }
 
@@ -1545,9 +1765,15 @@ __declspec(dllexport) int ML_Init(void* device, void* context, void* swapChain, 
     g.hold = av_frame_alloc();
     if (!g.pkt || !g.frame)
     {
+        StopPresentation("ML_Init 解码帧分配失败", false);
         return -16;
     }
 
+    g_presentPending = false;
+    g.lastPresentOk = true;
+    g_pendingResizeW = g_pendingResizeH = 0;
+    g_pendingResizeSince = 0;
+    g.deviceLost.store(false);
     return 0;
 }
 
@@ -1558,10 +1784,9 @@ __declspec(dllexport) int ML_Init(void* device, void* context, void* swapChain, 
 __declspec(dllexport) int ML_SetHdrContent(int mode)
 {
     const int next = (mode < 0 || mode > 3) ? 0 : mode;
-    if (g.hdrFormat != next)
+    const int previous = g.hdrFormat.exchange(next);
+    if (previous != next)
     {
-        g.hdrFormat = next;
-        g.hdrContent = (next == 1 || next == 2);
         Log("ML_SetHdrContent: %d（内容%s）", next,
             next == 1 ? "HDR10/PQ" : next == 2 ? "HLG" :
             next == 3 ? "10bit SDR/BT.2020" : "SDR");
@@ -1572,7 +1797,23 @@ __declspec(dllexport) int ML_SetHdrContent(int mode)
     // 当前内容 HDR 格式：0=SDR 1=HDR10/PQ 2=HLG（性能浮窗显示用）
 __declspec(dllexport) int ML_GetHdrFormat(void)
 {
-    return g.hdrFormat;
+    return g.hdrFormat.load();
+}
+
+extern "C" __declspec(dllexport) int ML_GetHdrOutput(void)
+{
+    return g.hdrOutput ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) void ML_SetPyroColorFlags(int flags)
+{
+    // 只保留 full-range 与 matrix2020 两位；负值恢复默认推断。
+    g.pyroColorFlags.store(flags < 0 ? -1 : (flags & 3));
+}
+
+extern "C" __declspec(dllexport) int ML_GetPyroColorFlags(void)
+{
+    return g.pyroColorFlags.load();
 }
 
 // D3D 设备是否已丢失（丢了之后 Present 全部失败，上层应重建视频面）
@@ -1586,67 +1827,108 @@ __declspec(dllexport) int ML_IsDeviceLost(void)
 __declspec(dllexport) int ML_SetHdrOutput(int enabled)
 {
     const bool wantHdr = enabled != 0;
-    g.hdrOutput = wantHdr;
 
     if (!g_host.swap)
     {
+        // composition 的交换链由外部创建/管理。宿主设备为空时绝不能调用 CreateHostSwapChain 重建。
+        if (!g_host.dev && g.swap)
+        {
+            std::unique_lock<std::mutex> lock;
+            if (!TryLockRendererForSwap(lock))
+            {
+                Log("ML_SetHdrOutput: %d（渲染线程正忙，composition 输出保持原状态）", enabled);
+                return wantHdr ? -1 : 0;
+            }
+            g_hdrDowngraded = false;
+            g.hdrOutput = false;
+            Log("ML_SetHdrOutput: %d（composition 交换链由外部管理，不重建宿主输出；仅 SDR）", enabled);
+            return wantHdr ? -1 : 0;
+        }
+
+        g_hdrDowngraded = false;
+        g.hdrOutput = wantHdr;
         Log("ML_SetHdrOutput: %d（%s）窗口未创建，下次按此格式建", enabled,
             wantHdr ? "10-bit + BT.2020/PQ" : "8-bit SDR");
         return 0;
     }
 
+    // 只有活跃宿主交换链才受旧 deviceLost 阻挡；窗口未创建/无交换链时仍可记录下次创建格式，
+    // 待新的 ML_Init 完整成功清除 deviceLost 后生效。
+    if (g.deviceLost.load())
+    {
+        Log("ML_SetHdrOutput: %d（deviceLost 已置位，等待新的 ML_Init 成功重置）", enabled);
+        return -1;
+    }
+
+    // 重建/切换期间与渲染线程及 PyroWave 解码线程串行；用 TryLockRendererForSwap 防 UI 死锁。
+    std::unique_lock<std::mutex> lock;
+    if (!TryLockRendererForSwap(lock))
+    {
+        Log("ML_SetHdrOutput: %d（渲染线程正忙，放弃本次交换链切换以避免死锁）", enabled);
+        return -1;
+    }
+    if (g.deviceLost.load())
+    {
+        Log("ML_SetHdrOutput: %d（deviceLost 已置位，等待新的 ML_Init 成功重置）", enabled);
+        return -1;
+    }
+    g_hdrDowngraded = false;
+
+    if (!g_host.swap || !CanRebuildHostSwapChain())
+    {
+        Log("ML_SetHdrOutput: %d（宿主设备/窗口/上下文不可用，拒绝重建交换链）", enabled);
+        return -1;
+    }
+
+    if (wantHdr && !TargetSupportsHdrOutput())
+    {
+        Log("ML_SetHdrOutput: 目标显示输出未启用 HDR10/PQ，回到 8-bit SDR");
+        g.hdrOutput = false;
+        g_hdrDowngraded = true;
+    }
+    else
+    {
+        g.hdrOutput = wantHdr;
+    }
+
     // 不信标志，直接看交换链实际格式：标志和格式可能不同步
     // （窗口复用 + 之前重建过时会这样，结果是 SDR 内容画到 10-bit 交换链上黑屏）
     DXGI_SWAP_CHAIN_DESC1 desc = {};
-    const bool currentHdr = SUCCEEDED(g_host.swap->GetDesc1(&desc)) &&
-                            desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
-
-    if (currentHdr == wantHdr)
+    if (FAILED(g_host.swap->GetDesc1(&desc)))
     {
-        Log("ML_SetHdrOutput: %d（已经是 %s，无需重建）", enabled, wantHdr ? "10-bit HDR" : "8-bit SDR");
-        return 0;
+        Log("ML_SetHdrOutput: 读取当前交换链格式失败，停止呈现");
+        StopPresentation("ML_SetHdrOutput GetDesc1 失败", true);
+        return -1;
+    }
+    const bool currentHdr = desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+
+    if (currentHdr == g.hdrOutput)
+    {
+        Log("ML_SetHdrOutput: %d（已经是 %s，无需重建）", enabled, g.hdrOutput ? "10-bit HDR" : "8-bit SDR");
+        return g_hdrDowngraded ? 1 : 0;
     }
 
     Log("ML_SetHdrOutput: %d（%s）→ 重建交换链", enabled, wantHdr ? "10-bit + BT.2020/PQ" : "8-bit SDR");
 
-    // 重建交换链前必须先解绑：上下文里还引用着旧 RTV/旧 swap 就 Release，
-    // 会让设备进入 DXGI_ERROR_DEVICE_REMOVED，之后所有 Present 全部失败（画面冻结/黑屏）
-    g.ctx->OMSetRenderTargets(0, nullptr, nullptr);
-    g.ctx->Flush();
-
-    if (g.rtv) { g.rtv->Release(); g.rtv = nullptr; }
-    if (g.swap) { g.swap->Release(); g.swap = nullptr; }
-    g_host.swap->Release();
-    g_host.swap = nullptr;
-
-    if (!CreateHostSwapChain())
+    // SDR 以真实窗口/视频区尺寸为准；HDR 仍由 TargetSwapSize 按固定尺寸防白闪。
+    RECT client = {};
+    int targetW = g_host.w;
+    int targetH = g_host.h;
+    if (GetClientRect(g_host.child, &client) && client.right >= 2 && client.bottom >= 2)
     {
-        Log("HDR 切换：交换链重建失败");
+        targetW = client.right;
+        targetH = client.bottom;
+    }
+
+    if (!RebuildHostSwapChain(targetW, targetH, "HDR 输出切换"))
+    {
+        Log("HDR 切换：交换链重建失败，呈现已停止并标记 deviceLost");
         return -1;
     }
 
-    g.swap = g_host.swap;
-    g.swap->AddRef();
-
-    if (!CreateRenderTarget())
-    {
-        Log("HDR 切换：RTV 重建失败");
-        return -1;
-    }
-
-    // 新 back buffer 的内容是未定义的（常见呈现为绿色），而重连后往往要等主机发 IDR
-    // 才有第一帧 —— 这里先清黑并显示，避免"重连恢复后大面积绿幕"。
-    if (g.rtv && g.ctx && g.swap)
-    {
-        const float clear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-        g.ctx->OMSetRenderTargets(1, &g.rtv, nullptr);
-        g.ctx->ClearRenderTargetView(g.rtv, clear);
-        g.ctx->OMSetRenderTargets(0, nullptr, nullptr);
-        g.swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-    }
-
-    Log("交换链已重建：%s", wantHdr ? "10-bit HDR" : "8-bit SDR");
-    return 0;
+    Log("交换链已重建：%s（实际 %dx%d%s）", g.hdrOutput ? "10-bit HDR" : "8-bit SDR",
+        g.w, g.h, g_hdrDowngraded ? "，已降级 SDR" : "");
+    return g_hdrDowngraded ? 1 : 0;
 }
 
 // mlsession 在视频协商（setup 回调）里调它切编码器。
@@ -2105,7 +2387,7 @@ __declspec(dllexport) int ML_Frame(void)
         {
             Log("present: dn=%llu key=%d hdr=%d hdrFmt=%d copy=%dx%d",
                 (unsigned long long)dn, g.sawKeyFrame.load() ? 1 : 0,
-                g.hdrOutput ? 1 : 0, g.hdrFormat, g.copyW, g.copyH);
+                g.hdrOutput ? 1 : 0, g.hdrFormat.load(), g.copyW, g.copyH);
             // 无条件打一条：软解不出画面时用它区分"没到上屏这一层"还是"上传/格式不对"
             Log("draw=%llu queue=%d fmt=%d %dx%d",
                 (unsigned long long)dn, (int)g.queueDepth,
@@ -2123,17 +2405,17 @@ __declspec(dllexport) int ML_Frame(void)
     }
 }
 
-// resize 防抖：窗口动画/全屏切换期间尺寸每帧都在变，
-// 每帧调 ResizeBuffers 会把交换链内容全部丢光（画面黑/卡）。
-// ML_Resize 只登记目标尺寸，由 ML_Frame 在尺寸稳定 150ms 后真正执行一次。
-static int g_pendingResizeW = 0;
-static int g_pendingResizeH = 0;
-static ULONGLONG g_pendingResizeSince = 0;
-
+// ML_Resize 只登记目标尺寸；这里在尺寸稳定 150ms 后真正执行一次（失败则走统一宿主重建）。
 static void ApplyPendingResize()
 {
     if (g_pendingResizeW <= 0 || g_pendingResizeH <= 0 || !g.swap)
     {
+        return;
+    }
+
+    if (g.deviceLost.load())
+    {
+        g_pendingResizeW = g_pendingResizeH = 0;
         return;
     }
 
@@ -2154,6 +2436,13 @@ static void ApplyPendingResize()
     g_pendingResizeW = g_pendingResizeH = 0;
 
     std::lock_guard<std::mutex> lock(g.decodeLock);
+    if (g.deviceLost.load() || !g.swap || !g.ctx)
+    {
+        return;
+    }
+    // 进入实际 resize（已在 decodeLock 内、任何释放/格式修改之前）先记录原始输出语义。
+    // 运行中的 HDR 流主机持续发送 PQ/HLG 码值，SDR shader 不做 tone map，不能静默降级成 SDR 继续上屏。
+    const bool resizeWasHdr = g.hdrOutput;
     // 必须用交换链**实际**格式去 resize：HDR 是 R10G10B10A2，
     // 之前硬编码 B8G8R8A8 会让 ResizeBuffers 直接失败（窗口↔全屏切换尺寸不跟、HDR 色彩空间失效发灰）。
     // 对齐 moonlight-qt：传 DXGI_FORMAT_UNKNOWN 表示“沿用现有格式”，
@@ -2172,11 +2461,35 @@ static void ApplyPendingResize()
     const HRESULT hr = g.swap->ResizeBuffers(0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0);
     if (SUCCEEDED(hr))
     {
-        g.w = w;
-        g.h = h;
-        CreateRenderTarget();
-        // resize 之后重设 HDR 色彩空间/元数据：否则全屏会发灰（窗口模式正常）
-        ApplyHostHdrColorSpace();
+        // 成功也必须回读实际尺寸，不能把请求值当作交换链真实尺寸。
+        DXGI_SWAP_CHAIN_DESC1 actualDesc = {};
+        if (FAILED(g.swap->GetDesc1(&actualDesc)) || actualDesc.Width < 2 || actualDesc.Height < 2)
+        {
+            Log("交换链 resize 成功但读取实际尺寸失败（目标 %dx%d fmt=%d）", w, h, (int)format);
+            StopPresentation("resize 后读取实际尺寸失败", g_host.swap != nullptr);
+            return;
+        }
+        g.w = (int)actualDesc.Width;
+        g.h = (int)actualDesc.Height;
+
+        if (!CreateRenderTarget())
+        {
+            Log("交换链 resize 后 RTV 重建失败（实际 %dx%d fmt=%d）", g.w, g.h, (int)actualDesc.Format);
+            StopPresentation("resize 后 RTV 重建失败", g_host.swap != nullptr);
+            return;
+        }
+
+        // resize 之后重设 HDR 色彩空间：否则全屏会发灰（窗口模式正常）。
+        // 运行中原为 HDR：主机仍在发送 PQ/HLG 码值，SDR shader 又不做 tone map；
+        // 重设失败绝不能降级重建 SDR 后继续提交，直接安全停呈并标记 deviceLost。
+        if (g.hdrOutput && !ApplyHostHdrColorSpace())
+        {
+            Log("交换链 resize 后 PQ 色彩空间重设失败（实际 %dx%d，原 HDR=%d）：运行中禁止降级 SDR，停止呈现并标记 deviceLost",
+                g.w, g.h, resizeWasHdr ? 1 : 0);
+            StopPresentation("resize 后 HDR PQ 重设失败（运行中禁止降级 SDR）", g_host.swap != nullptr);
+            return;
+        }
+
         // resize 之后立刻把**现有画面**重绘一帧：重排瞬间窗口已有有效内容，
         // 不会出现一帧空/白/黑（清黑只能把白闪换成黑闪，治标不治本）。
         // GPU PyroWave 的纹理可能正在由 Vulkan 写入，等解码线程同步后上屏。
@@ -2194,42 +2507,55 @@ static void ApplyPendingResize()
                 g.swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
             }
         }
-        Log("交换链 resize：%dx%d fmt=%d hdr=%d", w, h, (int)format, g.hdrOutput ? 1 : 0);
+        Log("交换链 resize：%dx%d fmt=%d hdr=%d", g.w, g.h, (int)actualDesc.Format, g.hdrOutput ? 1 : 0);
         return;
     }
 
-    // 兜底：整条重建
+    // 兜底：整条重建（统一入口会重新释放旧引用、CreateHostSwapChain、AddRef 绑定 g.swap、建 RTV 并回读实际尺寸）。
     Log("交换链 resize 失败 hr=0x%08X（%dx%d fmt=%d），重建交换链",
         (unsigned)hr, w, h, (int)format);
 
-    if (g.rtv) { g.rtv->Release(); g.rtv = nullptr; }
-    if (g.swap) { g.swap->Release(); g.swap = nullptr; }
-    if (g_host.swap) { g_host.swap->Release(); g_host.swap = nullptr; }
-
-    g_host.w = w;
-    g_host.h = h;
-    if (CreateHostSwapChain())
+    if (!CanRebuildHostSwapChain())
     {
-        g.w = w;
-        g.h = h;
-        CreateRenderTarget();
+        Log("交换链 resize 失败：composition（g_host.dev 为空）不可重建宿主交换链，停止呈现");
+        StopPresentation("resize 失败且无宿主可重建", false);
+        return;
     }
+    if (!RebuildHostSwapChain(w, h, "resize 失败重建"))
+    {
+        Log("交换链 resize 失败后的统一重建失败，呈现保持停止并标记 deviceLost");
+        return;
+    }
+    // 原为 HDR 的活跃流若重建结果已降级为 SDR：主机仍在发送 PQ/HLG，SDR shader 无 tone map。
+    // 不进入重绘/PresentFrame，立即停止呈现并标记 deviceLost，等待新的 ML_Init/会话。
+    if (resizeWasHdr && !g.hdrOutput)
+    {
+        Log("交换链 resize 失败重建后变成 8-bit SDR（原 HDR=1）：运行中禁止降级继续输出 PQ/HLG，停止呈现并标记 deviceLost");
+        StopPresentation("resize 重建由 HDR 变为 SDR（运行中禁止降级）", g_host.swap != nullptr);
+        return;
+    }
+    Log("交换链 resize 失败后已重建：实际 %dx%d hdr=%d downgraded=%d",
+        g.w, g.h, g.hdrOutput ? 1 : 0, g_hdrDowngraded ? 1 : 0);
 }
 
-// 查询当前显示器（第一个可用输出）的 HDR 亮度能力，供 launch 时上报给主机做亮度校准。
-// Sunshine 用 launch 的 maxBrightness/minBrightness/maxAverageBrightness 设置 HDR 亮度目标；
-// 不传会退回 safe_defaults（1000/0.001/1000 nits），显示器峰值不匹配时画面发灰/偏暗。
-extern "C" __declspec(dllexport) int ML_GetMonitorHdrNits(float* maxNits, float* minNits, float* maxFullNits)
+// 亮度探针与 HDR 能力判断共用同一输出选择：有真实宿主窗口就查它当前所在输出；
+// 只有没有宿主窗口的探针/待建路径才退回枚举第一个可用输出。
+static bool QueryHostOutputDesc1(DXGI_OUTPUT_DESC1* outDesc)
 {
-    if (!maxNits || !minNits || !maxFullNits)
+    if (!outDesc) return false;
+
+    HWND host = g_host.child;
+    HMONITOR target = nullptr;
+    if (host)
     {
-        return 0;
+        target = MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST);
+        if (!target) return false;
     }
 
     IDXGIFactory1* factory = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory)) || !factory)
     {
-        return 0;
+        return false;
     }
 
     bool found = false;
@@ -2253,11 +2579,9 @@ extern "C" __declspec(dllexport) int ML_GetMonitorHdrNits(float* maxNits, float*
             if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6), (void**)&out6)) && out6)
             {
                 DXGI_OUTPUT_DESC1 desc = {};
-                if (SUCCEEDED(out6->GetDesc1(&desc)))
+                if (SUCCEEDED(out6->GetDesc1(&desc)) && (!target || desc.Monitor == target))
                 {
-                    *maxNits = desc.MaxLuminance;
-                    *minNits = desc.MinLuminance;
-                    *maxFullNits = desc.MaxFullFrameLuminance;
+                    *outDesc = desc;
                     found = true;
                 }
                 out6->Release();
@@ -2267,7 +2591,28 @@ extern "C" __declspec(dllexport) int ML_GetMonitorHdrNits(float* maxNits, float*
         adapter->Release();
     }
     factory->Release();
-    return found ? 1 : 0;
+    return found;
+}
+
+// 查询真实串流窗口所在显示的 HDR 亮度能力，供 launch 时上报给主机做亮度校准。
+// Sunshine 用 launch 的 maxBrightness/minBrightness/maxAverageBrightness 设置 HDR 亮度目标；
+// 不传会退回 safe_defaults（1000/0.001/1000 nits），显示器峰值不匹配时画面发灰/偏暗。
+extern "C" __declspec(dllexport) int ML_GetMonitorHdrNits(float* maxNits, float* minNits, float* maxFullNits)
+{
+    if (!maxNits || !minNits || !maxFullNits)
+    {
+        return 0;
+    }
+
+    DXGI_OUTPUT_DESC1 desc = {};
+    if (!QueryHostOutputDesc1(&desc))
+    {
+        return 0;
+    }
+    *maxNits = desc.MaxLuminance;
+    *minNits = desc.MinLuminance;
+    *maxFullNits = desc.MaxFullFrameLuminance;
+    return 1;
 }
 
 // ---- 渲染线程（把 ML_Frame 从 WinUI UI 线程搬到专用线程，稳定泵帧）----
@@ -3253,61 +3598,74 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-// 给交换链应用 HDR10 色彩空间与元数据。创建后、以及每次 ResizeBuffers 之后都必须调用：
+// 与 ML_GetMonitorHdrNits 共用同一输出选择：有宿主按真实窗口所在输出，不拿第一台顶替。
+bool TargetSupportsHdrOutput()
+{
+    DXGI_OUTPUT_DESC1 desc = {};
+    if (!QueryHostOutputDesc1(&desc))
+    {
+        return false;
+    }
+    return desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+}
+
+// 给交换链应用 HDR10 色彩空间。创建后、以及每次 ResizeBuffers 之后都必须调用：
 // 部分驱动在 resize 后会重置色彩空间，而窗口↔全屏切换正是走 resize 这条路，
 // 不重设就会出现「全屏发灰、切回窗口正常」。
-void ApplyHostHdrColorSpace()
+bool ApplyHostHdrColorSpace()
 {
     if (!g_host.swap || !g.hdrOutput)
     {
-        return;
+        return false;
     }
 
     IDXGISwapChain3* sc3 = nullptr;
-    if (FAILED(g_host.swap->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc3)) || !sc3)
+    const HRESULT hrQi = g_host.swap->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc3);
+    if (FAILED(hrQi) || !sc3)
     {
-        Log("HDR 交换链：SetColorSpace1 不可用（QueryInterface IDXGISwapChain3 失败）");
-        return;
+        Log("HDR 交换链：SetColorSpace1 不可用（QueryInterface IDXGISwapChain3 失败 hr=0x%08X）", (unsigned)hrQi);
+        Notify("显示器无法切换到 HDR 输出，本次串流使用 SDR");
+        return false;
+    }
+
+    UINT support = 0;
+    const HRESULT hrCheck = sc3->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, &support);
+    if (FAILED(hrCheck) || (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0)
+    {
+        Log("HDR 交换链：CheckColorSpaceSupport(PQ) 不支持 hr=0x%08X support=0x%X", (unsigned)hrCheck, (unsigned)support);
+        sc3->Release();
+        Notify("显示器无法切换到 HDR 输出，本次串流使用 SDR");
+        return false;
     }
 
     const HRESULT hrcs = sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
-
-    // HDR10 静态元数据只对「PQ 编码的内容」有意义。这条交换链还承载 HLG（主机 dynamicRange=2）
-    // 和 10-bit SDR 内容，这两种内容里没有 MaxCLL/MaxFALL 这种 PQ 元数据；硬塞 1000 nits 的
-    // 静态元数据后，显示器在「独立翻转直通」时按 1000 nits 母版 tone map，而 DWM 合成时按
-    // 实测的 408 nits 校准，两条路径亮度不一致 —— 切换/偶发提升的那一帧就会整屏过白。
-    // 对齐 moonlight-qt：它只用 SetColorSpace1，从不调 SetHDRMetaData。
-    HRESULT hrmd = S_FALSE;
-    if (g.hdrFormat == 1)
-    {
-        IDXGISwapChain4* sc4 = nullptr;
-        if (SUCCEEDED(g_host.swap->QueryInterface(__uuidof(IDXGISwapChain4), (void**)&sc4)) && sc4)
-        {
-            DXGI_HDR_METADATA_HDR10 meta = {};
-            meta.RedPrimary[0] = 70800; meta.RedPrimary[1] = 29200;
-            meta.GreenPrimary[0] = 17000; meta.GreenPrimary[1] = 79700;
-            meta.BluePrimary[0] = 13100; meta.BluePrimary[1] = 4600;
-            meta.WhitePoint[0] = 31270; meta.WhitePoint[1] = 32900;
-            meta.MaxMasteringLuminance = 10000000u;   // 1000 nits（单位 0.0001 nit）
-            meta.MinMasteringLuminance = 50u;         // 0.005 nits
-            meta.MaxContentLightLevel = 1000;
-            meta.MaxFrameAverageLightLevel = 400;
-
-            hrmd = sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(meta), &meta);
-            sc4->Release();
-        }
-    }
-
     sc3->Release();
-    Log("HDR 交换链：10-bit + BT.2020/PQ（colorspace hr=0x%08X, metadata hr=0x%08X 内容格式=%d）",
-        (unsigned)hrcs, (unsigned)hrmd, g.hdrFormat);
+    if (FAILED(hrcs))
+    {
+        Log("HDR 交换链：SetColorSpace1(PQ) 失败 hr=0x%08X（support=0x%X）", (unsigned)hrcs, (unsigned)support);
+        Notify("显示器无法切换到 HDR 输出，本次串流使用 SDR");
+        return false;
+    }
+    // 不用伪造的静态母版/CLL 元数据：当前流仅有帧级传输格式，没有可信的 HDR10 母版信息。
+    // 对齐 moonlight-qt，仅将交换链标记为 BT.2020/PQ，由 DWM 按显示器能力映射。
+    Log("HDR 交换链：10-bit + BT.2020/PQ（CheckColorSpaceSupport hr=0x%08X support=0x%X SetColorSpace1 hr=0x%08X 内容格式=%d）",
+        (unsigned)hrCheck, (unsigned)support, (unsigned)hrcs, g.hdrFormat.load());
+    return true;
 }
 
 bool CreateHostSwapChain()
 {
-    IDXGIDevice* dxgiDev = nullptr;
-    if (FAILED(g_host.dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev)))
+    if (!g_host.dev || !g_host.child)
     {
+        Log("交换链创建：宿主设备或窗口未就绪（dev=%p child=%p）", (void*)g_host.dev, (void*)g_host.child);
+        return false;
+    }
+
+    IDXGIDevice* dxgiDev = nullptr;
+    const HRESULT hrQi = g_host.dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev);
+    if (FAILED(hrQi) || !dxgiDev)
+    {
+        Log("交换链创建：QueryInterface(IDXGIDevice) 失败 hr=0x%08X", (unsigned)hrQi);
         return false;
     }
 
@@ -3315,17 +3673,10 @@ bool CreateHostSwapChain()
     dxgiDev->GetAdapter(&adapter);
     IDXGIFactory2* factory = nullptr;
     bool ok = false;
-    if (adapter && SUCCEEDED(adapter->GetParent(__uuidof(IDXGIFactory2), (void**)&factory)))
+    if (adapter && SUCCEEDED(adapter->GetParent(__uuidof(IDXGIFactory2), (void**)&factory)) && factory)
     {
         DXGI_SWAP_CHAIN_DESC1 desc = {};
-        // HDR 会话用固定尺寸（见 TargetSwapSize 的注释）：窗口尺寸变化不再重建交换链
-        int swapW = 0;
-        int swapH = 0;
-        TargetSwapSize(&swapW, &swapH);
-        desc.Width = (UINT)swapW;
-        desc.Height = (UINT)swapH;
         // HDR 输出必须是 10-bit 交换链（DXGI 不会把 8-bit 交换链当 HDR）
-        desc.Format = g.hdrOutput ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.SampleDesc.Count = 1;
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         // 对齐 moonlight-qt：5 个缓冲（3 前置 + 1 back + 1 给 DWM）。
@@ -3338,28 +3689,169 @@ bool CreateHostSwapChain()
         desc.Scaling = DXGI_SCALING_STRETCH;
         desc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
 
-        ok = SUCCEEDED(factory->CreateSwapChainForHwnd(
-            g_host.dev, g_host.child, &desc, nullptr, nullptr, &g_host.swap));
+        const bool requestedHdr = g.hdrOutput;
+        bool tryHdr = requestedHdr;
+        if (tryHdr && !TargetSupportsHdrOutput())
+        {
+            Log("HDR 输出：目标显示器未启用 HDR10/PQ，降级为 8-bit SDR");
+            tryHdr = false;
+        }
+        for (int attempt = 0; attempt < 2; ++attempt)
+        {
+            // 每次尝试按本次格式重算尺寸：HDR 用固定防白闪尺寸；HDR→SDR 回退用真实窗口/视频区尺寸。
+            int swapW = 0;
+            int swapH = 0;
+            TargetSwapSizeFor(tryHdr, &swapW, &swapH);
+            desc.Width = (UINT)swapW;
+            desc.Height = (UINT)swapH;
+            desc.Format = tryHdr ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+            IDXGISwapChain1* created = nullptr;
+            const HRESULT hrCreate = factory->CreateSwapChainForHwnd(
+                g_host.dev, g_host.child, &desc, nullptr, nullptr, &created);
+            if (FAILED(hrCreate) || !created)
+            {
+                Log("交换链创建失败：%s fmt=%d hr=0x%08X（%dx%d）",
+                    tryHdr ? "10-bit HDR" : "8-bit SDR", (int)desc.Format,
+                    (unsigned)hrCreate, swapW, swapH);
+                if (created) { created->Release(); }
+                if (!tryHdr)
+                {
+                    break;
+                }
+                Log("10-bit 交换链创建失败，尝试回退 8-bit SDR");
+                tryHdr = false;
+                continue;
+            }
 
-        // 别让 DXGI 自己动窗口模式：Alt+Enter / DXGI 的自动全屏会绕过我们的状态机，
-        // 把 DWM 合成与 HDR 管线整个掀翻（对齐 moonlight-qt 的 MakeWindowAssociation 做法）。
+            g_host.swap = created;
+            // 别让 DXGI 自动切全屏，绕过应用状态机。
+            factory->MakeWindowAssociation(g_host.child, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+            if (tryHdr && !ApplyHostHdrColorSpace())
+            {
+                Log("HDR 交换链创建：PQ 色彩空间标记失败，尝试回退 8-bit SDR");
+                g_host.swap->Release();
+                g_host.swap = nullptr;
+                tryHdr = false;
+                continue;
+            }
+            ok = true;
+            break;
+        }
+
         if (ok)
         {
-            factory->MakeWindowAssociation(g_host.child, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+            g.hdrOutput = tryHdr;
+            if (requestedHdr && !tryHdr)
+            {
+                g_hdrDowngraded = true;
+            }
         }
-
-        factory->Release();
-
-        // 设成 HDR10 色彩空间（BT.2020 + SMPTE ST 2084 / PQ）
-        if (ok && g.hdrOutput)
+        else
         {
-            ApplyHostHdrColorSpace();
+            g.hdrOutput = false;
         }
+        factory->Release();
+    }
+    else
+    {
+        Log("交换链创建：无法取得 IDXGIFactory2（adapter=%p）", (void*)adapter);
     }
 
     if (adapter) { adapter->Release(); }
     dxgiDev->Release();
     return ok;
+}
+
+// composition 路径没有 g_host.dev / ctx / child：外部交换链由调用方持有，不能走宿主重建。
+bool CanRebuildHostSwapChain()
+{
+    return g_host.dev != nullptr && g_host.ctx != nullptr && g_host.child != nullptr;
+}
+
+// 统一宿主交换链重建入口（调用方必须持有 g.decodeLock；仅用于非 composition 的自建宿主）。
+// 顺序固定：解绑 → 释放旧 RTV/旧 swap（含 g_host.swap 的引用）→ CreateHostSwapChain →
+// g.swap = g_host.swap + AddRef → CreateRenderTarget → 回读交换链实际尺寸。
+// swap/RTV 创建失败：解绑并释放全部呈现引用、置 deviceLost，直到新的 ML_Init 成功。
+bool RebuildHostSwapChain(int targetW, int targetH, const char* reason)
+{
+    if (!g_host.dev || !g_host.ctx || !g_host.child)
+    {
+        Log("交换链重建跳过：%s（composition/无宿主设备，禁止直接重建宿主；target=%dx%d dev=%p ctx=%p child=%p）",
+            reason ? reason : "未知", targetW, targetH, (void*)g_host.dev, (void*)g_host.ctx, (void*)g_host.child);
+        return false;
+    }
+    if (targetW < 2 || targetH < 2)
+    {
+        StopPresentation("交换链重建目标尺寸无效", true);
+        return false;
+    }
+
+    if (g.ctx)
+    {
+        g.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        g.ctx->Flush();
+    }
+    if (g.rtv) { g.rtv->Release(); g.rtv = nullptr; }
+    if (g.swap) { g.swap->Release(); g.swap = nullptr; }
+    if (g_host.swap) { g_host.swap->Release(); g_host.swap = nullptr; }
+    g_presentPending = false;
+    g.lastPresentOk = false;
+    // 目标尺寸以真实子窗口客户区为准（Win32 全屏时 g_host.w/h 可能落后）；
+    // GetClientRect 不可用时才使用调用方传入的目标尺寸。HDR 固定尺寸由 TargetSwapSizeFor 单独接管。
+    int windowW = targetW;
+    int windowH = targetH;
+    RECT client = {};
+    if (GetClientRect(g_host.child, &client) && client.right >= 2 && client.bottom >= 2)
+    {
+        windowW = client.right;
+        windowH = client.bottom;
+    }
+    g_host.w = windowW;
+    g_host.h = windowH;
+
+    if (!CreateHostSwapChain())
+    {
+        StopPresentation("交换链重建失败（CreateSwapChain/颜色空间）", true);
+        return false;
+    }
+
+    g.swap = g_host.swap;
+    g.swap->AddRef();
+
+    if (!CreateRenderTarget())
+    {
+        StopPresentation("交换链重建后 RTV 创建失败", true);
+        return false;
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 actual = {};
+    if (FAILED(g_host.swap->GetDesc1(&actual)) || actual.Width < 2 || actual.Height < 2)
+    {
+        StopPresentation("交换链重建后读取实际尺寸失败", true);
+        return false;
+    }
+    g.w = (int)actual.Width;
+    g.h = (int)actual.Height;
+
+    // 新 back buffer 内容未定义（常见绿/白）：先解绑、清黑并提交一帧，避免切换或重建时露出白屏/绿幕。
+    if (g.ctx && g.rtv)
+    {
+        const float clear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        g.ctx->OMSetRenderTargets(1, &g.rtv, nullptr);
+        g.ctx->ClearRenderTargetView(g.rtv, clear);
+        g.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        const HRESULT hrPresent = g.swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        if (hrPresent == DXGI_ERROR_DEVICE_REMOVED || hrPresent == DXGI_ERROR_DEVICE_RESET)
+        {
+            StopPresentation("交换链重建后的首次 Present 遇到设备丢失", true);
+            return false;
+        }
+    }
+
+    Log("交换链已重建（%s）：实际 %dx%d fmt=%d hdr=%d downgraded=%d",
+        reason ? reason : "未知", g.w, g.h, (int)actual.Format,
+        g.hdrOutput ? 1 : 0, g_hdrDowngraded ? 1 : 0);
+    return true;
 }
 
 }  // namespace
@@ -3425,6 +3917,7 @@ extern "C" __declspec(dllexport) int ML_HostChild(void* parent, int x, int y, in
 
     if (!CreateHostSwapChain())
     {
+        StopPresentation("宿主初始交换链创建失败", true);
         return -4;
     }
 
@@ -3643,6 +4136,7 @@ extern "C" __declspec(dllexport) int ML_HostChildWin32(void* parent, int w, int 
 
     if (!CreateHostSwapChain())
     {
+        StopPresentation("宿主初始交换链创建失败", true);
         return -4;
     }
 
@@ -3989,7 +4483,7 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateSharedY(int width, int heigh
     if (g_pyroSharedHandleY) { CloseHandle(g_pyroSharedHandleY); g_pyroSharedHandleY = nullptr; }
     // HDR 会话用 R16_UNORM：pyrowave.h 明确 R16 “more or less required for HDR10”，
     // 而 R8 会走 dithering（纯色区出现噪点/杂色）。
-    const DXGI_FORMAT planeFormat = (g.hdrFormat != 0) ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+    const DXGI_FORMAT planeFormat = (g.hdrFormat.load() != 0) ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
     g_pyroSharedHandleY = CreateSharedPlane(width, height, planeFormat, &g_pyroSharedTexY);
     return g_pyroSharedHandleY;
 }
@@ -4008,7 +4502,7 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCb(int width, int heig
 
     if (g_pyroTexCb) { g_pyroTexCb->Release(); g_pyroTexCb = nullptr; }
     if (g_pyroSharedHandleCb) { CloseHandle(g_pyroSharedHandleCb); }
-    const DXGI_FORMAT chromaFormat = (g.hdrFormat != 0) ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+    const DXGI_FORMAT chromaFormat = (g.hdrFormat.load() != 0) ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
     g_pyroSharedHandleCb = CreateSharedPlane((width + 1) / 2, (height + 1) / 2, chromaFormat, &g_pyroTexCb);
     return g_pyroSharedHandleCb;
 }
@@ -4022,7 +4516,7 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCr(int width, int heig
 
     if (g_pyroTexCr) { g_pyroTexCr->Release(); g_pyroTexCr = nullptr; }
     if (g_pyroSharedHandleCr) { CloseHandle(g_pyroSharedHandleCr); }
-    const DXGI_FORMAT chromaFormatCr = (g.hdrFormat != 0) ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+    const DXGI_FORMAT chromaFormatCr = (g.hdrFormat.load() != 0) ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
     g_pyroSharedHandleCr = CreateSharedPlane((width + 1) / 2, (height + 1) / 2, chromaFormatCr, &g_pyroTexCr);
     return g_pyroSharedHandleCr;
 }

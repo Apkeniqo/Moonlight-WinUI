@@ -59,6 +59,28 @@ internal sealed class SdlGamepad : IDisposable
     public const int CapFlagRumble = 0x02;
     public const int CapFlagTriggerRumble = 0x04;
     public const int CapFlagTouchpad = 0x08;
+    // 上游 Sunshine gamepad_selection.h：LI_CTYPE_PS(2) 且 caps 带 0x0400 即 DualSense 身份位。
+    // 它与 PCM 能力位 0x0200 无关：我们绝不宣称 PCM(0x200)，只在真实 DS5/Edge 上追加此身份位。
+    public const int CapFlagDualSenseIdentity = 0x0400;
+
+    // ---- 高级反馈能力位（Limelight.h LI_CCAP_*）：由 Router 按真实能力组合到通告 caps；
+    //      本类既有 Caps 字段保持原基础位，不自动追加这些位（兼容既有行为）。
+    public const int CapFlagAccel = 0x10;
+    public const int CapFlagGyro = 0x20;
+    public const int CapFlagBattery = 0x40;
+    public const int CapFlagRgbLed = 0x80;
+
+    // ---- SDL3 SDL_SensorType（SDL_sensor.h）----
+    private const int SdlSensorAccel = 1;
+    private const int SdlSensorGyro = 2;
+
+    // ---- SDL3 SDL_PowerState（SDL_power.h）原值 ----
+    public const int PowerStateError = -1;
+    public const int PowerStateUnknown = 0;
+    public const int PowerStateOnBattery = 1;
+    public const int PowerStateNoBattery = 2;
+    public const int PowerStateCharging = 3;
+    public const int PowerStateCharged = 4;
 
     // ---- Limelight.h 控制器类型 ----
     public const int ControllerTypeXbox = 0x01;
@@ -103,14 +125,22 @@ internal sealed class SdlGamepad : IDisposable
 
     private const string PropCapRumble = "SDL.joystick.cap.rumble";
     private const string PropCapTriggerRumble = "SDL.joystick.cap.trigger_rumble";
+    private const string PropCapRgbLed = "SDL.joystick.cap.rgb_led";
+
+    /// <summary>清除扳机效果时使用的 10 字节全零参数（与类型 0x05 配对）。</summary>
+    private static readonly byte[] TriggerZeroPayload = new byte[Ds5Effect.TriggerPayloadSize];
 
     /// <summary>震动持续时间与刷新间隔：持续非零反馈每 500ms 重发一次 1000ms 效果，到期自动衰减为停。</summary>
     public const uint RumbleDurationMs = 1000;
     public const long RumbleRefreshMs = 500;
 
     private readonly (int Button, int Flag)[] _buttonMap;
+    private readonly float[] _sensorBuffer = new float[3];
     private IntPtr _gamepad;
     private IntPtr _joystick;
+    private bool _accelEnabled;
+    private bool _gyroEnabled;
+    private bool _batterySeen;
 
     public uint InstanceId { get; }
     public GamepadKind Kind { get; }
@@ -126,7 +156,42 @@ internal sealed class SdlGamepad : IDisposable
     public bool HasTouch { get; }
     public int TouchFingers { get; }
 
+    /// <summary>
+    /// 打开时从 SDL_GetGamepadPath 取得的 UTF-8 设备路径快照（未确认/失败为空串，绝不伪造）。
+    /// 与当前打开的 SDL 句柄同寿命，打开期间稳定；Dispose 后保留最后一次快照。TryOpen 失败时调用方拿不到实例。
+    /// </summary>
+    public string DevicePath { get; }
+
+    /// <summary>真实加速度计能力：SDL_GamepadHasSensor(ACCEL)。</summary>
+    public bool CapAccel { get; }
+
+    /// <summary>真实陀螺仪能力：SDL_GamepadHasSensor(GYRO)。</summary>
+    public bool CapGyro { get; }
+
+    /// <summary>真实 RGB 灯条能力：SDL 属性 SDL.joystick.cap.rgb_led。</summary>
+    public bool CapRgbLed { get; }
+
+    /// <summary>
+    /// 真实 DualSense / DualSense Edge 自适应扳机能力：仅 Sony VID 0x054C 且 PID 0x0CE6/0x0DF2，
+    /// 并且打开时 SDL_SendGamepadEffect 探测成功（原生驱动支持 PS5 effects）。DS4/Xbox/虚拟设备为 false。
+    /// </summary>
+    public bool CapAdaptiveTriggers { get; }
+
+    /// <summary>
+    /// 可用电量信息：一旦 SDL 报告过可用的电池状态与百分比即保持 true；此前每次查询实时探测。
+    /// 注意打开初期 SDL 可能尚未收到电池包，此属性可能暂时为 false。
+    /// </summary>
+    public bool CapBattery => _batterySeen || TryGetBattery(out _, out _);
+
     public int LimelightType => Kind == GamepadKind.Xbox ? ControllerTypeXbox : ControllerTypePlayStation;
+
+    /// <summary>
+    /// 真实 DualSense / DualSense Edge 硬件识别（按槽自动，与手动模式无关）：
+    /// SDL gamepad 类型为 PS5(6)，或 Sony VID 0x054C 且 PID 为 0x0CE6(DS5)/0x0DF2(Edge)。
+    /// DS4、未知 PS、Xbox 及其他非该 PID 设备一律 false；身份位绝不由模式伪造。
+    /// </summary>
+    public bool IsDualSenseHardware => SdlType == SdlGamepadTypePs5
+        || (Vendor == 0x054C && (Product == 0x0CE6 || Product == 0x0DF2));
 
     private SdlGamepad(GamepadProbe probe, GamepadKind kind, IntPtr gamepad, IntPtr joystick)
     {
@@ -144,11 +209,38 @@ internal sealed class SdlGamepad : IDisposable
             Name = probe.Name;
         }
 
+        DevicePath = ReadDevicePath(gamepad);
+        bool capAccel = false;
+        bool capGyro = false;
+        try
+        {
+            capAccel = Sdl3.GamepadHasSensor(gamepad, SdlSensorAccel);
+            capGyro = Sdl3.GamepadHasSensor(gamepad, SdlSensorGyro);
+        }
+        catch
+        {
+            // 可选能力查询失败按无能力处理，绝不影响手柄本体打开。
+            capAccel = false;
+            capGyro = false;
+        }
+        CapAccel = capAccel;
+        CapGyro = capGyro;
+
         uint props = Sdl3.GetGamepadProperties(gamepad);
         CapRumble = Sdl3.GetBooleanProperty(props, PropCapRumble, false);
         CapTriggerRumble = Sdl3.GetBooleanProperty(props, PropCapTriggerRumble, false);
         CapAnalogTriggers = Sdl3.GamepadHasAxis(gamepad, SdlAxisLeftTrigger)
             && Sdl3.GamepadHasAxis(gamepad, SdlAxisRightTrigger);
+        bool capRgbLed = false;
+        try
+        {
+            capRgbLed = Sdl3.GetBooleanProperty(props, PropCapRgbLed, false);
+        }
+        catch
+        {
+            capRgbLed = false;
+        }
+        CapRgbLed = capRgbLed;
 
         int pads = Sdl3.GetNumGamepadTouchpads(gamepad);
         int fingers = pads > 0 ? Sdl3.GetNumGamepadTouchpadFingers(gamepad, 0) : 0;
@@ -161,6 +253,7 @@ internal sealed class SdlGamepad : IDisposable
         if (CapTriggerRumble) caps |= CapFlagTriggerRumble;
         if (HasTouch) caps |= CapFlagTouchpad;
         Caps = caps;
+        CapAdaptiveTriggers = ProbeAdaptiveTriggers(gamepad);
 
         // 只映射设备真实存在（SDL_GamepadHasButton）的按钮，能力位由同一张表推导。
         var map = new List<(int, int)>(20);
@@ -243,6 +336,40 @@ internal sealed class SdlGamepad : IDisposable
             return GamepadKind.PlayStation;
         }
         return GamepadKind.Unsupported;
+    }
+
+    /// <summary>读取 SDL_GetGamepadPath 的 UTF-8 快照；未确认/失败一律空串，不伪造路径。</summary>
+    private static string ReadDevicePath(IntPtr gamepad)
+    {
+        try
+        {
+            return Sdl3.PointerToString(Sdl3.GetGamepadPath(gamepad));
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    /// <summary>
+    /// 探测 PS5 HIDAPI 是否接受 47 字节效果块。只对真实 Sony DualSense(0x0CE6)/Edge(0x0DF2) 发一个
+    /// 全 0 的中立块（所有有效位为 0，不改变手柄状态）；失败/不支持/异常一律 false。
+    /// </summary>
+    private bool ProbeAdaptiveTriggers(IntPtr gamepad)
+    {
+        if (Vendor != 0x054C || (Product != 0x0CE6 && Product != 0x0DF2))
+        {
+            return false;
+        }
+        try
+        {
+            byte[] probe = Ds5Effect.CreateTriggerState(0, 0, 0, ReadOnlySpan<byte>.Empty, ReadOnlySpan<byte>.Empty);
+            return Sdl3.SendGamepadEffect(gamepad, probe, probe.Length);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>打开并缓存句柄；之后所有读取都复用该句柄。</summary>
@@ -341,17 +468,36 @@ internal sealed class SdlGamepad : IDisposable
         return true;
     }
 
-    /// <summary>双马达。设备不具备能力时直接返回 true（无需下发）。duration=0 时 SDL 视为无限，这里始终用有限时长并周期刷新。</summary>
-    public bool Rumble(ushort low, ushort high)
+    /// <summary>
+    /// 双马达（串流路由用）。仅当 SDL 报告真实能力（cap.rumble）时才下发；无能力直接返回 true（视为无需下发）。
+    /// durationMs 默认 1000ms，路由每 500ms 续期；到期由 SDL 自动停震。
+    /// </summary>
+    public bool Rumble(ushort low, ushort high, uint durationMs = RumbleDurationMs)
     {
         if (!CapRumble || _joystick == IntPtr.Zero)
         {
             return CapRumble ? false : true;
         }
-        return Sdl3.RumbleJoystick(_joystick, low, high, RumbleDurationMs);
+        return Sdl3.RumbleJoystick(_joystick, low, high, durationMs);
     }
 
-    /// <summary>扳机马达（Xbox Elite 等真实支持者）。</summary>
+    /// <summary>
+    /// 仅诊断/应用内自测用：不看能力位，直接调用 SDL_RumbleJoystick 真实下发双马达非零值并返回 SDL 是否接受。
+    /// 串流路由不得使用（不伪造能力）；用于确认“能力位缺失时 SDL 实际能否下发”以及取得 SDL_GetError。
+    /// </summary>
+    public bool RumbleDirect(ushort low, ushort high, uint durationMs)
+    {
+        if (_joystick == IntPtr.Zero)
+        {
+            return false;
+        }
+        return Sdl3.RumbleJoystick(_joystick, low, high, durationMs);
+    }
+
+    /// <summary>
+    /// 普通扳机马达（Xbox Elite 等真实支持者）。DS5 的 SDL PS5 驱动此通道恒返回 Unsupported，
+    /// 绝不把普通扳机震动/CapTriggerRumble 当作自适应扳机；DS5 自适应阻力只走 SetAdaptiveTriggers。
+    /// </summary>
     public bool RumbleTriggers(ushort left, ushort right)
     {
         if (!CapTriggerRumble || _joystick == IntPtr.Zero)
@@ -361,14 +507,17 @@ internal sealed class SdlGamepad : IDisposable
         return Sdl3.RumbleJoystickTriggers(_joystick, left, right, RumbleDurationMs);
     }
 
-    /// <summary>立即清空两路马达；0 强度调用按 SDL 约定立刻停止震动。</summary>
-    public void StopRumble()
+    /// <summary>
+    /// 立即清空马达；0 强度调用按 SDL 约定立刻停止震动。
+    /// 路由/正常路径按真实能力停震；<paramref name="force"/> 仅自测兜底使用：即使未声明双马达能力也直接下发主马达 0（扳机仍仅真实能力才调用）。
+    /// </summary>
+    public void StopRumble(bool force = false)
     {
         if (_joystick == IntPtr.Zero)
         {
             return;
         }
-        if (CapRumble)
+        if (force || CapRumble)
         {
             Sdl3.RumbleJoystick(_joystick, 0, 0, 0);
         }
@@ -378,13 +527,287 @@ internal sealed class SdlGamepad : IDisposable
         }
     }
 
+    // ================= 高级反馈：传感器 / LED / 电量 / 自适应扳机 =================
+
+    /// <summary>
+    /// 设置加速度计/陀螺仪上报开关（初始均关闭）。只对本设备真实存在（CapAccel/CapGyro）的传感器
+    /// 调用 SDL_SetGamepadSensorEnabled；不支持却被要求开启则失败。两个请求都会尝试，全部成功返回 true。
+    /// 原生失败返回 false，错误可用 Sdl3.GetError() 读取。未成功启用的传感器不会被读取。
+    /// </summary>
+    public bool SetSensorEnabled(bool accel, bool gyro)
+    {
+        if (_gamepad == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        bool ok = true;
+        if (CapAccel)
+        {
+            if (accel != _accelEnabled)
+            {
+                bool changed = false;
+                try
+                {
+                    changed = Sdl3.SetGamepadSensorEnabled(_gamepad, SdlSensorAccel, accel);
+                }
+                catch
+                {
+                    changed = false;
+                }
+                if (changed) _accelEnabled = accel;
+                else ok = false;
+            }
+        }
+        else if (accel)
+        {
+            ok = false;
+        }
+
+        if (CapGyro)
+        {
+            if (gyro != _gyroEnabled)
+            {
+                bool changed = false;
+                try
+                {
+                    changed = Sdl3.SetGamepadSensorEnabled(_gamepad, SdlSensorGyro, gyro);
+                }
+                catch
+                {
+                    changed = false;
+                }
+                if (changed) _gyroEnabled = gyro;
+                else ok = false;
+            }
+        }
+        else if (gyro)
+        {
+            ok = false;
+        }
+        return ok;
+    }
+
+    /// <summary>读取加速度计（m/s²，含重力；SDL 轴约定：+X 右、+Y 上、+Z 朝用户）。</summary>
+    /// <remarks>只有成功启用过加速度计才读取 SDL；否则不轮询，输出 0 并返回 false。非有限值按失败处理。</remarks>
+    public bool ReadAccel(out float x, out float y, out float z)
+    {
+        x = y = z = 0f;
+        return ReadSensor(SdlSensorAccel, CapAccel && _accelEnabled, ref x, ref y, ref z);
+    }
+
+    /// <summary>读取陀螺仪（原始 SDL 单位：弧度/秒 rad/s；需要 deg/s 的调用方自行乘 180/π）。</summary>
+    /// <remarks>只有成功启用过陀螺仪才读取 SDL；否则不轮询，输出 0 并返回 false。非有限值按失败处理。</remarks>
+    public bool ReadGyro(out float x, out float y, out float z)
+    {
+        x = y = z = 0f;
+        return ReadSensor(SdlSensorGyro, CapGyro && _gyroEnabled, ref x, ref y, ref z);
+    }
+
+    private bool ReadSensor(int sdlSensorType, bool enabled, ref float x, ref float y, ref float z)
+    {
+        if (!enabled || _gamepad == IntPtr.Zero)
+        {
+            return false;
+        }
+        try
+        {
+            if (!IsConnected)
+            {
+                return false;
+            }
+            float[] buffer = _sensorBuffer;
+            if (!Sdl3.GetGamepadSensorData(_gamepad, sdlSensorType, buffer, 3))
+            {
+                return false;
+            }
+            if (!float.IsFinite(buffer[0]) || !float.IsFinite(buffer[1]) || !float.IsFinite(buffer[2]))
+            {
+                return false;
+            }
+            x = buffer[0];
+            y = buffer[1];
+            z = buffer[2];
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 设置手柄 RGB 灯条（SDL_SetGamepadLED 原生调用）。仅当真实能力 CapRgbLed 且已连接时调用；
+    /// 非支持设备或 SDL 拒绝返回 false（原生失败错误在 Sdl3.GetError()）。
+    /// 只走 SDL 的灯光有效位，不改动扳机阻力或普通马达；持续灯光由手柄保存状态。
+    /// </summary>
+    public bool SetLed(byte r, byte g, byte b)
+    {
+        if (!CapRgbLed || _gamepad == IntPtr.Zero)
+        {
+            return false;
+        }
+        try
+        {
+            if (!IsConnected)
+            {
+                return false;
+            }
+            return Sdl3.SetGamepadLED(_gamepad, r, g, b);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 读取可用电量。sdlPowerState 为 SDL_PowerState 原值（-1 ERROR,0 UNKNOWN,1 ON_BATTERY,
+    /// 2 NO_BATTERY,3 CHARGING,4 CHARGED），sdlPercent 为 SDL 原始百分比（未知为 -1）。
+    /// 仅当状态为 ON_BATTERY/CHARGING/CHARGED 且百分比在 0..100 时返回 true；否则 false（仍尽量输出原值）。
+    /// 成功一次后 CapBattery 保持 true。
+    /// </summary>
+    public bool TryGetBattery(out int sdlPowerState, out int sdlPercent)
+    {
+        sdlPowerState = PowerStateUnknown;
+        sdlPercent = -1;
+        if (_gamepad == IntPtr.Zero)
+        {
+            return false;
+        }
+        try
+        {
+            if (!IsConnected)
+            {
+                return false;
+            }
+            int state = Sdl3.GetGamepadPowerInfo(_gamepad, out int percent);
+            sdlPowerState = state;
+            sdlPercent = percent;
+            bool usable = (state == PowerStateOnBattery || state == PowerStateCharging || state == PowerStateCharged)
+                && percent >= 0 && percent <= 100;
+            if (usable)
+            {
+                _batterySeen = true;
+            }
+            return usable;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 下发 DS5/Edge 自适应扳机整包（Moonlight 协议字段：eventFlags 0x04=右、0x08=左为本次变化侧；
+    /// typeLeft+left[10] 写 offset 21..31，typeRight+right[10] 写 offset 10..20）。
+    /// 仅真实 Sony DualSense/Edge 且 CapAdaptiveTriggers 时可发送 47 字节 DS5EffectsState_t；
+    /// SDL3 驱动负责 USB/BT 封装。只置触发有效位，不置震动/LED 位，故不覆盖 SDL 管理的震动/灯光。
+    /// 被选侧 type==0 规范化为 OFF(0x05)+全 0 参数（兼容“types=0 清阻力”调用约定）；其余类型/参数原样透传。
+    /// 非支持设备/参数不足/未连接/SDL 拒绝/异常返回 false；事件不含触发位时为 true 空操作。
+    /// </summary>
+    public bool SetAdaptiveTriggers(byte eventFlags, byte typeLeft, byte typeRight, byte[] left, byte[] right)
+    {
+        if (!CapAdaptiveTriggers || _gamepad == IntPtr.Zero)
+        {
+            return false;
+        }
+        byte enabled = (byte)(eventFlags & Ds5Effect.TriggerEnableMask);
+        if (enabled == 0)
+        {
+            return true;
+        }
+
+        ReadOnlySpan<byte> leftSpan = left;
+        ReadOnlySpan<byte> rightSpan = right;
+        if ((enabled & Ds5Effect.EnableLeftTrigger) != 0)
+        {
+            if (typeLeft == 0)
+            {
+                typeLeft = Ds5Effect.ClearTriggerType;
+                leftSpan = TriggerZeroPayload;
+            }
+            else if (left is null || left.Length < Ds5Effect.TriggerPayloadSize)
+            {
+                return false;
+            }
+        }
+        if ((enabled & Ds5Effect.EnableRightTrigger) != 0)
+        {
+            if (typeRight == 0)
+            {
+                typeRight = Ds5Effect.ClearTriggerType;
+                rightSpan = TriggerZeroPayload;
+            }
+            else if (right is null || right.Length < Ds5Effect.TriggerPayloadSize)
+            {
+                return false;
+            }
+        }
+
+        try
+        {
+            if (!IsConnected)
+            {
+                return false;
+            }
+            byte[] state = Ds5Effect.CreateTriggerState(enabled, typeLeft, typeRight, leftSpan, rightSpan);
+            return Sdl3.SendGamepadEffect(_gamepad, state, state.Length);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 关闭两侧自适应阻力（OFF=0x05 + 10 个 0，有效位 0x0C）。只在 CapAdaptiveTriggers 时尝试；
+    /// 任何失败/异常都吞掉，适合失焦、流结束、热拔出与 Dispose 清理路径。非支持设备不做任何事。
+    /// </summary>
+    public void ClearAdaptiveTriggers()
+    {
+        if (!CapAdaptiveTriggers || _gamepad == IntPtr.Zero)
+        {
+            return;
+        }
+        try
+        {
+            byte[] clear = Ds5Effect.CreateClearState();
+            Sdl3.SendGamepadEffect(_gamepad, clear, clear.Length);
+        }
+        catch
+        {
+            // 清理路径尽力而为。
+        }
+    }
+
     public void Dispose()
     {
         if (_gamepad != IntPtr.Zero)
         {
-            Sdl3.CloseGamepad(_gamepad);
-            _gamepad = IntPtr.Zero;
-            _joystick = IntPtr.Zero;
+            // 先停传感器上报，再尽量清除自适应阻力，最后才关闭句柄；清理失败不阻止释放。
+            try
+            {
+                if (_accelEnabled)
+                {
+                    try { Sdl3.SetGamepadSensorEnabled(_gamepad, SdlSensorAccel, false); } catch { }
+                }
+                if (_gyroEnabled)
+                {
+                    try { Sdl3.SetGamepadSensorEnabled(_gamepad, SdlSensorGyro, false); } catch { }
+                }
+                _accelEnabled = false;
+                _gyroEnabled = false;
+                ClearAdaptiveTriggers();
+                Sdl3.CloseGamepad(_gamepad);
+            }
+            finally
+            {
+                _accelEnabled = false;
+                _gyroEnabled = false;
+                _gamepad = IntPtr.Zero;
+                _joystick = IntPtr.Zero;
+            }
         }
     }
 }
@@ -518,6 +941,41 @@ internal static class Sdl3
     [return: MarshalAs(UnmanagedType.U1)]
     private static extern bool SDL_RumbleJoystickTriggers(IntPtr joystick, ushort left, ushort right, uint durationMs);
 
+    [DllImport(Dll, CallingConvention = CC, ExactSpelling = true)]
+    private static extern IntPtr SDL_GetGamepadPath(IntPtr gamepad);
+
+    [DllImport(Dll, CallingConvention = CC, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool SDL_SendGamepadEffect(IntPtr gamepad, byte[] data, int size);
+
+    [DllImport(Dll, CallingConvention = CC, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool SDL_SetGamepadLED(IntPtr gamepad, byte red, byte green, byte blue);
+
+    [DllImport(Dll, CallingConvention = CC, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool SDL_GamepadHasSensor(IntPtr gamepad, int type);
+
+    [DllImport(Dll, CallingConvention = CC, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool SDL_SetGamepadSensorEnabled(IntPtr gamepad, int type,
+        [MarshalAs(UnmanagedType.U1)] bool enabled);
+
+    [DllImport(Dll, CallingConvention = CC, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool SDL_GamepadSensorEnabled(IntPtr gamepad, int type);
+
+    [DllImport(Dll, CallingConvention = CC, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool SDL_GetGamepadSensorData(IntPtr gamepad, int type,
+        [Out] float[] data, int numValues);
+
+    [DllImport(Dll, CallingConvention = CC, ExactSpelling = true)]
+    private static extern float SDL_GetGamepadSensorDataRate(IntPtr gamepad, int type);
+
+    [DllImport(Dll, CallingConvention = CC, ExactSpelling = true)]
+    private static extern int SDL_GetGamepadPowerInfo(IntPtr gamepad, out int percent);
+
     public static string GetError()
     {
         try
@@ -567,16 +1025,9 @@ internal static class Sdl3
         }
     }
 
+    /// <summary>只退出本实例调用的那一次 SDL_InitSubSystem（引用计数平衡），不跨线程/跨上下文假设；不恢复全局事件开关（避免影响同进程其它已持有的 SDL 手柄会话）。</summary>
     public static void Shutdown()
     {
-        try
-        {
-            SDL_SetJoystickEventsEnabled(true);
-        }
-        catch
-        {
-            // 退出路径忽略
-        }
         try
         {
             SDL_QuitSubSystem(SdlInitGamepad);
@@ -652,4 +1103,14 @@ internal static class Sdl3
         => SDL_GetGamepadTouchpadFinger(g, touchpad, finger, out down, out x, out y, out pressure);
     public static bool RumbleJoystick(IntPtr j, ushort low, ushort high, uint durationMs) => SDL_RumbleJoystick(j, low, high, durationMs);
     public static bool RumbleJoystickTriggers(IntPtr j, ushort left, ushort right, uint durationMs) => SDL_RumbleJoystickTriggers(j, left, right, durationMs);
+    public static IntPtr GetGamepadPath(IntPtr g) => SDL_GetGamepadPath(g);
+    public static bool SendGamepadEffect(IntPtr g, byte[] data, int size) => SDL_SendGamepadEffect(g, data, size);
+    public static bool SetGamepadLED(IntPtr g, byte r, byte green, byte blue) => SDL_SetGamepadLED(g, r, green, blue);
+    public static bool GamepadHasSensor(IntPtr g, int type) => SDL_GamepadHasSensor(g, type);
+    public static bool SetGamepadSensorEnabled(IntPtr g, int type, bool enabled) => SDL_SetGamepadSensorEnabled(g, type, enabled);
+    public static bool GamepadSensorEnabled(IntPtr g, int type) => SDL_GamepadSensorEnabled(g, type);
+    public static bool GetGamepadSensorData(IntPtr g, int type, float[] data, int numValues)
+        => SDL_GetGamepadSensorData(g, type, data, numValues);
+    public static float GetGamepadSensorDataRate(IntPtr g, int type) => SDL_GetGamepadSensorDataRate(g, type);
+    public static int GetGamepadPowerInfo(IntPtr g, out int percent) => SDL_GetGamepadPowerInfo(g, out percent);
 }

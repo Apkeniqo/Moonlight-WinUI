@@ -31,6 +31,7 @@ namespace MoonlightWinUI;
 public sealed partial class MainWindow : Window
 {
     private StreamWindow? _streamWindow;
+    private bool _rumbleTestRunning;   // 设置页「测试手柄震动」进行中：与串流手柄层互斥（本地 SDL 短震）
     private bool _closeConfirmed;
     private long _splashShownMs;
     private RectInt32 _openTargetRect;
@@ -38,6 +39,8 @@ public sealed partial class MainWindow : Window
     private (string Host, bool Demo, int AppId, string? AppTitle, int HttpPortHint)? _pendingOpen;
     private string? _currentHost;
     private int _currentHostPort = 47984;
+    private HostEntry? _currentHostEntry;   // 当前应用页对应的保存条目（异步回包用来防跨电脑串页）
+    private int _hostPageGeneration;        // 应用页代次：进入/离开/换电脑都递增，作废在途请求
     private string? _lastNavTag;
     private List<HostEntry> _hosts = new();
     private readonly Dictionary<string, TextBlock> _statusLabels = new(StringComparer.OrdinalIgnoreCase);
@@ -79,6 +82,11 @@ public sealed partial class MainWindow : Window
     {
         Instance = this;
         InitializeComponent();
+        InitSettingsNavigation();
+        RefreshHostPresetPicker(null);
+        // 鼠标停在分类指示条（三列中的独立列）上滚轮也要能滚设置页：复用视口的同一个滚轮处理器。
+        // 只在指示条自身绑定，外层不重复绑，避免一次滚轮被处理两次。
+        SettingsCategoryRail.PointerWheelChanged += SettingsPage_PointerWheelChanged;
 
         Title = "Moonlight For PC";
         TitleText.Text = "Moonlight For PC";
@@ -127,11 +135,23 @@ public sealed partial class MainWindow : Window
         // 之前被打断的淡入动画会让页面停在透明状态（看起来整页空白）。
         Activated += (_, _) => NormalizeActivePageOpacity();
 
-        // 单行卡片的两侧渐隐：滚动/改尺寸时重算每张卡的透明度
+        // 应用横向列表：只改视口边缘的光学叠加层，不改卡片自身的不透明度。
         AppScroll.ViewChanged += (_, _) => UpdateEdgeFade();
         AppScroll.SizeChanged += (_, _) => QueueAppCardSizeUpdate();
         HostPage.SizeChanged += (_, _) => QueueAppCardSizeUpdate();
         AppScroll.SizeChanged += (_, _) => UpdateEdgeFade();
+        AppList.SizeChanged += (_, _) => QueueAppEdgeFade();
+        HostPage.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) =>
+        {
+            if (HostPage.Visibility == Visibility.Visible)
+            {
+                QueueAppEdgeFade();
+            }
+            else
+            {
+                try { DeactivateAppEdgeOptics(); } catch { }
+            }
+        });
 
         // 任务栏/窗口图标：输出目录里的原版 moonlight 图标
         try
@@ -215,6 +235,9 @@ public sealed partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _discoveryStopped = true;
+            _mainWindowClosed = true;
+            DisposeAppEdgeOptics();
+            StopSettingsScroll("closed");   // 关闭：卸载唯一的 Rendering 回调，不留悬空驱动
             CancelLanDiscovery();
             var stream = _streamWindow;
             _streamWindow = null;
@@ -430,24 +453,65 @@ public sealed partial class MainWindow : Window
     /// <summary>在线状态的键：同 IP 不同端口是不同机器，不能用地址单独当键。</summary>
     private static string HostKey(HostEntry host) => $"{host.Address}:{host.Port}";
 
-    private FrameworkElement BuildCard(HostEntry host, string status, out TextBlock statusText)
+    /// <summary>
+    /// 统一的 56×56 PC 图标（中性灰底 + 白色显示器字形，FontSize=26）。
+    /// 未配对（locked=true）：在同一个 56×56 底板内，把白色锁标（FontIcon E72E）直接盖在显示器图形上方——
+    /// 两者同为 FontSize=26、同中心、同一格叠放，不偏移、不缩小、不使用小圆底或角标；
+    /// 底层显示器图形降到约 0.3 透明度，前景锁保持白色清晰可见。已配对（locked=false）的图标保持不变。
+    /// 锁层不参与命中测试，不挡整卡点击。
+    /// </summary>
+    private static FrameworkElement BuildDeviceIcon(bool locked)
     {
-        var icon = new Border
+        // 同一格（56×56）叠放显示器与锁：两者都在格子中心，FontSize 均为 26
+        var glyphs = new Grid
+        {
+            Width = 56,
+            Height = 56,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        // 底层显示器字形；未配对时降到 0.3 透明度，让上层白色锁更清晰
+        glyphs.Children.Add(new FontIcon
+        {
+            Glyph = "\uE7F4",     // 统一用 PC 图标，底色区分设备
+            FontSize = 26,
+            Foreground = new SolidColorBrush(Colors.White),
+            Opacity = locked ? 0.3 : 1.0,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false,
+        });
+
+        if (locked)
+        {
+            // 前景白色锁：等大（FontSize=26）、同中心、叠在显示器上方，不缩小、不偏移、不加圆底/角标
+            glyphs.Children.Add(new FontIcon
+            {
+                Glyph = "\uE72E",     // Lock：未配对标记
+                FontSize = 26,
+                Foreground = new SolidColorBrush(Colors.White),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false,
+            });
+        }
+
+        return new Border
         {
             Width = 56,
             Height = 56,
             CornerRadius = new CornerRadius(12),
             // 统一灰色底（微软商店那种中性配色），靠图标本身区分
             Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 58, 58, 58)),
-            Child = new FontIcon
-            {
-                Glyph = "\uE7F4",     // 统一用 PC 图标，底色区分设备
-                FontSize = 26,
-                Foreground = new SolidColorBrush(Colors.White),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            }
+            Child = glyphs,
         };
+    }
+
+    private FrameworkElement BuildCard(HostEntry host, string status, out TextBlock statusText)
+    {
+        // 已保存卡片（已配对，包括离线）统一无锁标
+        var icon = BuildDeviceIcon(locked: false);
 
         statusText = new TextBlock
         {
@@ -498,7 +562,7 @@ public sealed partial class MainWindow : Window
 
     // ---------------- 主动局域网发现（mDNS） ----------------
 
-    /// <summary>进入电脑页时自动查询，手动「重新发现」也走这里；新查询会取消旧查询，旧结果不覆盖界面。</summary>
+    /// <summary>进入电脑页时自动查询，右上角「刷新」也走这里（重试已整合）；新查询会取消旧查询，旧结果不覆盖界面。</summary>
     private void StartLanDiscovery()
     {
         if (_discoveryStopped || ComputersPage.Visibility != Visibility.Visible)
@@ -522,7 +586,6 @@ public sealed partial class MainWindow : Window
             previous.Dispose();
         }
         LanDiscoveryRing.IsActive = true;
-        LanDiscoveryRetryButton.IsEnabled = false;
         LanDiscoveryStatus.Text = "正在搜索局域网设备…";
         LogDiag("lan-discovery: start active query (_nvstream/_moonlight)");
         _ = RunLanDiscoveryAsync(cts, generation, DispatcherQueue);
@@ -581,15 +644,14 @@ public sealed partial class MainWindow : Window
         }
 
         LanDiscoveryRing.IsActive = false;
-        LanDiscoveryRetryButton.IsEnabled = true;
         _lanDiscoveryApplied = true;
         _lanDiscoveryInterfaces = result.InterfaceCount;
         _lanDiscoveryError = result.Error;
         _discoveredLanHosts = result.Hosts.ToList();
-        var (newCount, movedCount, hiddenKnownCount) = RefreshDiscoveredHostCards();
+        var (unpairedCount, sameNameCount, hiddenKnownCount) = RefreshDiscoveredHostCards();
 
         LogDiag($"lan-discovery: done interfaces={result.InterfaceCount} packets={result.PacketsReceived} " +
-                $"queriesSent={result.QueriesSent} hosts={result.Hosts.Count} new={newCount} moved={movedCount} " +
+                $"queriesSent={result.QueriesSent} hosts={result.Hosts.Count} unpaired={unpairedCount} sameName={sameNameCount} " +
                 $"alreadyAtAddress={hiddenKnownCount} error={result.Error}");
     }
 
@@ -605,24 +667,39 @@ public sealed partial class MainWindow : Window
         cts?.Cancel();
         cts?.Dispose();
         LanDiscoveryRing.IsActive = false;
-        LanDiscoveryRetryButton.IsEnabled = true;
     }
 
-    /// <summary>按当前已配对列表重新过滤已经拿到的发现快照（配对成功/删除电脑后不需要重新发网络请求）。</summary>
-    private (int NewCount, int MovedCount, int HiddenKnownCount) RefreshDiscoveredHostCards()
+    /// <summary>
+    /// 按当前已配对列表重新过滤已经拿到的发现快照，并把发现卡片追加到 DeviceList 末尾（已保存卡片之后）。
+    /// 配对成功 / 删除电脑 / 移除备选地址后不需要重新发网络请求，直接调用本方法即可。
+    /// 只替换发现卡片（Tag 为 LanDiscoveredHost）：已保存卡片、在线状态标签、正在进行的在线探测都不受影响
+    /// （不 Clear 整个 DeviceList、不重建已保存卡片、不调用 RefreshHostStatusAsync）。
+    /// 去重只按「地址 + 端口」（含已保存电脑的主地址与备选地址）；同名不代表同一台：
+    /// 同名新地址仍显示为带锁的未配对卡片并提示「待验证」，点击仍走 StartPairingAsync 预填，不自动写入。
+    /// </summary>
+    private (int UnpairedCount, int SameNameCount, int HiddenKnownCount) RefreshDiscoveredHostCards()
     {
-        var newCount = 0;
-        var movedCount = 0;
+        // 只移除上一次异步/同步添加的发现卡片，保留已保存卡片及其状态标签
+        for (var i = DeviceList.Items.Count - 1; i >= 0; i--)
+        {
+            if (DeviceList.Items[i] is FrameworkElement { Tag: LanDiscoveredHost })
+            {
+                DeviceList.Items.RemoveAt(i);
+            }
+        }
+
+        var unpairedCount = 0;
+        var sameNameCount = 0;
         var hiddenKnownCount = 0;
         if (!_lanDiscoveryApplied)
         {
             return (0, 0, 0);
         }
 
-        DiscoveredList.Items.Clear();
         foreach (var host in _discoveredLanHosts)
         {
             var endpoint = host.HttpPort == 47989 ? host.Address : $"{host.Address}:{host.HttpPort}";
+            // 仅按地址 + 端口去重（含备选地址）；同名不参与去重
             if (_hosts.Any(h => h.Port == host.HttpPort &&
                                 h.AllAddresses.Any(a => string.Equals(a, host.Address, StringComparison.OrdinalIgnoreCase))))
             {
@@ -630,47 +707,43 @@ public sealed partial class MainWindow : Window
                 continue;
             }
 
+            // 同名只用于「待验证」提示：不标已配对，不改变其带锁的发现卡片身份；
+            // 点击仍走 StartPairingAsync(host.Address, host.HttpPort) 预填，由用户完成 PIN 配对后才写入。
             var knownName = IsKnownLanName(host);
             var status = knownName
-                ? $"已配对 · 新地址 {endpoint} · 点击更新"
+                ? "待验证 · 与已配对电脑同名"
                 : $"未配对 · {endpoint} · 点击配对";
+            unpairedCount++;
             if (knownName)
             {
-                movedCount++;
-            }
-            else
-            {
-                newCount++;
+                sameNameCount++;
             }
 
-            DiscoveredList.Items.Add(BuildDiscoveredCard(host, status, DiscoveredList.Items.Count));
+            DeviceList.Items.Add(BuildDiscoveredCard(host, status, DeviceList.Items.Count));
             LogDiag($"lan-discovery: host {host.DisplayName} {endpoint} hostname={host.HostName} " +
-                    $"instance={host.InstanceName} knownName={knownName}");
+                    $"instance={host.InstanceName} knownName={knownName} locked=true");
         }
 
         if (_lanDiscoveryError.Length > 0 && _discoveredLanHosts.Count == 0)
         {
             LanDiscoveryStatus.Text = _lanDiscoveryError;
         }
-        else if (newCount == 0 && movedCount == 0)
+        else if (unpairedCount == 0)
         {
             LanDiscoveryStatus.Text = hiddenKnownCount > 0
                 ? $"已发现 {hiddenKnownCount} 台已配对设备"
                 : $"未发现待配对设备 · {_lanDiscoveryInterfaces} 个接口";
         }
-        else if (newCount == 0)
-        {
-            LanDiscoveryStatus.Text = $"发现 {movedCount} 台地址已变化";
-        }
         else
         {
-            LanDiscoveryStatus.Text = $"发现 {newCount} 台待配对设备" +
-                                      (movedCount > 0 ? $" · {movedCount} 台地址已变化" : string.Empty);
+            LanDiscoveryStatus.Text = $"发现 {unpairedCount} 台未配对设备" +
+                                      (sameNameCount > 0 ? $" · {sameNameCount} 台同名待验证" : string.Empty);
         }
 
-        return (newCount, movedCount, hiddenKnownCount);
+        return (unpairedCount, sameNameCount, hiddenKnownCount);
     }
 
+    /// <summary>发现项的电脑名是否与某个已保存条目同名（仅用于「待验证」提示，绝不据此标成已配对或去重）。</summary>
     private bool IsKnownLanName(LanDiscoveredHost host)
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -701,23 +774,15 @@ public sealed partial class MainWindow : Window
         return name.EndsWith(".local", StringComparison.OrdinalIgnoreCase) ? name[..^6] : name;
     }
 
+    /// <summary>
+    /// 局域网发现的未配对电脑卡片：与已保存卡片同一尺寸、同一套 PC 图标（BuildDeviceIcon(locked:true)，
+    /// 即在显示器图形上方叠等大的白色锁标）；去掉旧版右侧的加号（+），整卡点击仍走
+    /// <see cref="DiscoveredCard_Tapped"/> → StartPairingAsync 预填地址与端口，不自动写入。
+    /// </summary>
     private FrameworkElement BuildDiscoveredCard(LanDiscoveredHost host, string status, int index)
     {
-        var icon = new Border
-        {
-            Width = 56,
-            Height = 56,
-            CornerRadius = new CornerRadius(12),
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 58, 58, 58)),
-            Child = new FontIcon
-            {
-                Glyph = "\uE7F4",
-                FontSize = 26,
-                Foreground = new SolidColorBrush(Colors.White),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            }
-        };
+        // 发现卡片一律带锁标（未配对）；同名新地址同样只是待验证，不标已配对
+        var icon = BuildDeviceIcon(locked: true);
 
         var texts = new StackPanel
         {
@@ -740,23 +805,13 @@ public sealed partial class MainWindow : Window
             TextTrimming = TextTrimming.CharacterEllipsis,
         });
 
-        var addIcon = new FontIcon
-        {
-            Glyph = "\uE710",
-            FontSize = 18,
-            Opacity = 0.7,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-
+        // 只保留图标 + 文字两列；原右侧「加号」不再显示（未配对含义由叠在 PC 图标上的锁标表达）
         var row = new Grid();
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.Children.Add(icon);
         Grid.SetColumn(texts, 1);
         row.Children.Add(texts);
-        Grid.SetColumn(addIcon, 2);
-        row.Children.Add(addIcon);
 
         var card = new Border
         {
@@ -772,9 +827,9 @@ public sealed partial class MainWindow : Window
         var slot = FluentCard.CreateSlot(card, index);
         slot.Tag = host;
         slot.Tapped += DiscoveredCard_Tapped;
-        ToolTipService.SetToolTip(slot, $"点击配对 {host.DisplayName}（{host.Address}:{host.HttpPort}）");
+        ToolTipService.SetToolTip(slot, $"未配对：点击配对 {host.DisplayName}（{host.Address}:{host.HttpPort}）");
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(slot,
-            $"配对 {host.DisplayName}，{host.Address}，端口 {host.HttpPort}");
+            $"未配对电脑 {host.DisplayName}，{host.Address}，端口 {host.HttpPort}，点击配对");
         return slot;
     }
 
@@ -786,16 +841,15 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void LanDiscoveryRetryButton_Click(object sender, RoutedEventArgs e)
-    {
-        StartLanDiscovery();
-    }
-
-    /// <summary>电脑页的「刷新」按钮：重新探测所有主机的在线状态（探测期间转圈并禁用按钮）。</summary>
+    /// <summary>
+    /// 电脑页的「刷新」按钮：重新探测所有已保存主机的在线状态，并重新搜索局域网设备（发现重试整合到这里）。
+    /// 发现结果到达后只替换发现卡片（RefreshDiscoveredHostCards）；不重建已保存卡片、不动其状态标签、不重启在线探测。
+    /// </summary>
     private async void RefreshHostsButton_Click(object sender, RoutedEventArgs e)
     {
         RefreshHostsButton.IsEnabled = false;
         HostsProbeRing.IsActive = true;
+        StartLanDiscovery();   // 新扫描会取消旧扫描；旧结果因 generation 不匹配被丢弃
 
         try
         {
@@ -1166,6 +1220,11 @@ public sealed partial class MainWindow : Window
 
         _hosts.Remove(host);
         HostStore.Save(_hosts);
+        if (ReferenceEquals(_currentHostEntry, host))
+        {
+            // 删除的正是应用页正在看的电脑：清掉它对应的预设下拉，不能继续写旧条目
+            ClearHostPageContext();
+        }
         BuildDeviceCards();
 
         // 只删本地这台电脑的记录。客户端证书、私钥、uniqueid 是所有主机共用的配对身份，
@@ -1185,10 +1244,13 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowHostPageAsync(HostEntry host)
     {
+        var generation = ++_hostPageGeneration;
+        _currentHostEntry = host;
         _currentHost = host.Address;
         _currentHostPort = host.HttpsPort;
         SettingsHost.Visibility = Visibility.Collapsed;
         SwitchPage(ComputersPage, HostPage);
+        RefreshHostPresetPicker(host);
         HostTitle.Text = host.DisplayName;
         HostStatus.Text = "正在连接…";
         HostMessage.Text = string.Empty;
@@ -1196,6 +1258,13 @@ public sealed partial class MainWindow : Window
 
         // 同一台电脑可能登记了多个地址（换 IP、又加了域名）：用第一个可达的那条去连
         var reachable = await ProbeHostEntryAsync(host, 1500) ?? host.Address;
+        // 探测期间用户可能已经返回或切到另一台电脑（含同地址不同端口）：旧结果不能再写当前页
+        if (generation != _hostPageGeneration || !ReferenceEquals(_currentHostEntry, host))
+        {
+            LogDiag($"ShowHostPageAsync: 丢弃过期探测 {host.Address}:{host.Port} gen={generation} current={_hostPageGeneration}");
+            return;
+        }
+
         if (!string.Equals(reachable, host.Address, StringComparison.OrdinalIgnoreCase))
         {
             LogDiag($"host 多地址：{host.Address} 不在线，改用 {reachable}（{host.DisplayName}）");
@@ -1204,8 +1273,10 @@ public sealed partial class MainWindow : Window
         _currentHost = reachable;
         await LoadAppsAsync(reachable, host.HttpsPort);
 
-        // 用户可能已经切走（探测期间）——别把状态写回别的主机
-        if (!string.Equals(_currentHost, reachable, StringComparison.OrdinalIgnoreCase))
+        // 用户可能已经切走（加载期间）——别把状态写回别的主机
+        if (generation != _hostPageGeneration ||
+            !ReferenceEquals(_currentHostEntry, host) ||
+            !string.Equals(_currentHost, reachable, StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
@@ -1229,11 +1300,17 @@ public sealed partial class MainWindow : Window
         }
 
         _lastRunningCheckTick = Environment.TickCount64;
+        var generation = _hostPageGeneration;
+        var pageEntry = _currentHostEntry;
+        var httpsPort = _currentHostPort;
 
-        var current = await Task.Run(() => HostApi.GetCurrentGame(host, _currentHostPort));
+        var current = await Task.Run(() => HostApi.GetCurrentGame(host, httpsPort));
 
-        // 等的时候可能已经换主机/离开页面
-        if (!string.Equals(_currentHost, host, StringComparison.OrdinalIgnoreCase) ||
+        // 等的时候可能已经换主机/离开页面（同地址不同端口也是另一台）
+        if (generation != _hostPageGeneration ||
+            !ReferenceEquals(pageEntry, _currentHostEntry) ||
+            httpsPort != _currentHostPort ||
+            !string.Equals(_currentHost, host, StringComparison.OrdinalIgnoreCase) ||
             HostPage.Visibility != Visibility.Visible)
         {
             return;
@@ -1252,6 +1329,9 @@ public sealed partial class MainWindow : Window
     {
         // 记录旧内容：读取失败或中途离开时要恢复，否则页面会变成空白列表
         var previous = AppList.ItemsSource;
+        var generation = _hostPageGeneration;
+        var pageEntry = _currentHostEntry;
+        var pagePort = _currentHostPort;
 
         HostLoading.IsActive = true;
         HostMessage.Text = "正在读取应用列表…";
@@ -1259,16 +1339,24 @@ public sealed partial class MainWindow : Window
 
         var result = await Task.Run(() => HostApi.GetAppList(host, httpsPort));
 
-        LogDiag($"LoadApps: host={host} success={result.Success} apps={result.Apps.Count} hostVisible={HostPage.Visibility}");
+        LogDiag($"LoadApps: host={host} port={httpsPort} success={result.Success} apps={result.Apps.Count} hostVisible={HostPage.Visibility}");
 
-        // 等的时候用户可能已经返回或换了主机：别把列表清空留在界面上
-        if (!string.Equals(_currentHost, host, StringComparison.OrdinalIgnoreCase) ||
+        // 等的时候用户可能已经返回或换了主机（含同地址不同端口）：旧结果不能落到新页面
+        var samePage = generation == _hostPageGeneration &&
+                       ReferenceEquals(pageEntry, _currentHostEntry) &&
+                       pagePort == _currentHostPort;
+        if (!samePage ||
+            !string.Equals(_currentHost, host, StringComparison.OrdinalIgnoreCase) ||
             HostPage.Visibility != Visibility.Visible)
         {
-            HostLoading.IsActive = false;
-            if (previous is not null && AppList.ItemsSource is null)
+            // 同一代页面才恢复旧内容；换页/换电脑时不碰新页面的列表和加载圈
+            if (generation == _hostPageGeneration)
             {
-                AppList.ItemsSource = previous;
+                HostLoading.IsActive = false;
+                if (previous is not null && AppList.ItemsSource is null)
+                {
+                    AppList.ItemsSource = previous;
+                }
             }
             return;
         }
@@ -1281,7 +1369,7 @@ public sealed partial class MainWindow : Window
         ApplyAppCardRows();
         QueueAppCardSizeUpdate();
         AppScroll.ChangeView(0, null, null, disableAnimation: true);
-        DispatcherQueue.TryEnqueue(UpdateEdgeFade);   // 等布局完成再算位置
+        QueueAppEdgeFade();   // 等新列表完成布局后，重新判断两端是否还能滚
 
         if (result.Success)
         {
@@ -1292,6 +1380,8 @@ public sealed partial class MainWindow : Window
     /// <summary>逐张拉主机的封面图（3 路上限）；离开页面或换主机就停。</summary>
     private async Task LoadBoxArtAsync(string host, IReadOnlyList<AppEntry> apps, int httpsPort = 47984)
     {
+        var generation = _hostPageGeneration;
+        var pageEntry = _currentHostEntry;
         using var gate = new SemaphoreSlim(3);
 
         var tasks = apps.Select(async app =>
@@ -1325,6 +1415,9 @@ public sealed partial class MainWindow : Window
         await Task.WhenAll(tasks);
 
         bool IsCurrent(string h) =>
+            generation == _hostPageGeneration &&
+            ReferenceEquals(pageEntry, _currentHostEntry) &&
+            _currentHostPort == httpsPort &&
             string.Equals(_currentHost, h, StringComparison.OrdinalIgnoreCase) &&
             HostPage.Visibility == Visibility.Visible;
     }
@@ -1353,9 +1446,49 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void HostBackButton_Click(object sender, RoutedEventArgs e)
+    /// <summary>当前应用页上下文是否仍是发起异步调用时的那一台（条目引用 + HTTPS 端口 + 代次）。</summary>
+    private bool IsHostPageContextCurrent(HostEntry? pageEntry, int httpsPort, int generation) =>
+        generation == _hostPageGeneration &&
+        ReferenceEquals(pageEntry, _currentHostEntry) &&
+        httpsPort == _currentHostPort;
+
+    /// <summary>离开电脑应用页：作废在途请求并清空预设选择器。只清页面上下文，不动全局默认设置。</summary>
+    private void ClearHostPageContext()
     {
         _currentHost = null;
+        _currentHostEntry = null;
+        _hostPageGeneration++;
+        RefreshHostPresetPicker(null);
+    }
+
+    /// <summary>
+    /// HostStore.Save 失败后整表重载会换掉全部 HostEntry 实例；若应用页还开着，
+    /// 把当前条目重新绑定到新列表中的同一条记录，避免预设选择器写到已脱离 _hosts 的旧对象上。
+    /// </summary>
+    private void RebindHostPageAfterHostsReload()
+    {
+        if (_currentHostEntry is not { } old || _hosts.Contains(old))
+        {
+            return;
+        }
+
+        var replacement = _hosts.FirstOrDefault(h =>
+            h.Port == old.Port &&
+            string.Equals(h.Address, old.Address, StringComparison.OrdinalIgnoreCase));
+        if (replacement is null)
+        {
+            ClearHostPageContext();
+            return;
+        }
+
+        _currentHostEntry = replacement;
+        _currentHostPort = replacement.HttpsPort;
+        RefreshHostPresetPicker(replacement);
+    }
+
+    private void HostBackButton_Click(object sender, RoutedEventArgs e)
+    {
+        ClearHostPageContext();
         SettingsHost.Visibility = Visibility.Collapsed;
         SwitchPage(HostPage, ComputersPage);
     }
@@ -1373,38 +1506,52 @@ public sealed partial class MainWindow : Window
         if (sender is not FrameworkElement element) { return; }
         if (element.DataContext is not AppEntry app) { return; }
         if (_currentHost is not { } host) { return; }
+        var pageEntry = _currentHostEntry;
+        var httpsPort = _currentHostPort;
+        var generation = _hostPageGeneration;
 
         // 正在运行的卡片：先问要做什么（恢复串流 / 结束主机上的应用）
         if (app.IsRunning)
         {
-            ShowRunningAppMenu(element, host, app, e.GetPosition(element));
+            ShowRunningAppMenu(element, host, app, e.GetPosition(element), httpsPort);
             return;
         }
 
         // 主机上已有别的应用在跑：问是恢复它，还是结束它并启动这张卡片
         try
         {
-            var current = await Task.Run(() => HostApi.GetCurrentGame(host, _currentHostPort));
+            var current = await Task.Run(() => HostApi.GetCurrentGame(host, httpsPort));
+            // 等的时候已经返回/换了一台电脑（含同地址不同端口）：旧回包不能弹到新页面或开错主机
+            if (!IsHostPageContextCurrent(pageEntry, httpsPort, generation))
+            {
+                LogDiag($"AppCard_Tapped: 丢弃过期查询 host={host} port={httpsPort} gen={generation} currentGen={_hostPageGeneration}");
+                return;
+            }
             if (current > 0 && current != app.Id)
             {
                 var running = (AppList.ItemsSource as IEnumerable<AppEntry>)?.FirstOrDefault(a => a.Id == current);
-                ShowSwitchAppMenu(element, host, running, app, e.GetPosition(element));
+                ShowSwitchAppMenu(element, host, running, app, e.GetPosition(element), pageEntry, generation);
                 return;
             }
         }
         catch
         {
-            // 查询失败就按普通启动走
+            // 查询失败就按普通启动走（前提是仍停在原来那台电脑的应用页）
+            if (!IsHostPageContextCurrent(pageEntry, httpsPort, generation))
+            {
+                return;
+            }
         }
 
-        OpenStreamWindow(host, demo: false, app.Id, app.Title);
+        OpenStreamWindow(host, demo: false, app.Id, app.Title, httpPortHint: httpsPort + 5);
     }
 
     /// <summary>主机已有应用在跑时点别的卡片：恢复运行中的应用 / 结束它并启动新应用。</summary>
     private void ShowSwitchAppMenu(FrameworkElement target, string host, AppEntry? running, AppEntry targetApp,
-                                   Windows.Foundation.Point position)
+                                   Windows.Foundation.Point position, HostEntry? pageEntry, int generation)
     {
         var flyout = new MenuFlyout();
+        var httpsPort = _currentHostPort;
 
         var runningTitle = running?.Title ?? "正在运行的应用";
         var runningId = running?.Id ?? 0;
@@ -1415,7 +1562,7 @@ public sealed partial class MainWindow : Window
             Icon = new FontIcon { Glyph = "\uE768" },
         };
         resume.Click += (_, _) => OpenStreamWindow(host, demo: false,
-            runningId > 0 ? runningId : targetApp.Id, runningTitle);
+            runningId > 0 ? runningId : targetApp.Id, runningTitle, httpPortHint: httpsPort + 5);
 
         var switchTo = new MenuFlyoutItem
         {
@@ -1424,15 +1571,26 @@ public sealed partial class MainWindow : Window
         };
         switchTo.Click += async (_, _) =>
         {
+            // 菜单是这台电脑的：操作前确认没换页；结束请求也固定用这台电脑的端口
+            if (!IsHostPageContextCurrent(pageEntry, httpsPort, generation))
+            {
+                return;
+            }
+
             HostStatus.Text = $"正在结束「{runningTitle}」…";
             try
             {
-                await Task.Run(() => HostApi.CancelRunningApp(host, _currentHostPort));
+                await Task.Run(() => HostApi.CancelRunningApp(host, httpsPort));
             }
             catch { }
 
             await Task.Delay(600);   // 给主机一点时间回收会话
-            OpenStreamWindow(host, demo: false, targetApp.Id, targetApp.Title);
+            if (!IsHostPageContextCurrent(pageEntry, httpsPort, generation))
+            {
+                return;
+            }
+
+            OpenStreamWindow(host, demo: false, targetApp.Id, targetApp.Title, httpPortHint: httpsPort + 5);
         };
 
         flyout.Items.Add(resume);
@@ -1442,7 +1600,7 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>运行中卡片的菜单：恢复串流 / 让主机退出当前应用。</summary>
-    private void ShowRunningAppMenu(FrameworkElement target, string host, AppEntry app, Windows.Foundation.Point position)
+    private void ShowRunningAppMenu(FrameworkElement target, string host, AppEntry app, Windows.Foundation.Point position, int httpsPort)
     {
         var flyout = new MenuFlyout();
 
@@ -1451,14 +1609,14 @@ public sealed partial class MainWindow : Window
             Text = "恢复串流",
             Icon = new FontIcon { Glyph = "\uE768" },   // ▶
         };
-        resume.Click += (_, _) => OpenStreamWindow(host, demo: false, app.Id, app.Title);
+        resume.Click += (_, _) => OpenStreamWindow(host, demo: false, app.Id, app.Title, httpPortHint: httpsPort + 5);
 
         var stop = new MenuFlyoutItem
         {
             Text = "退出当前应用并结束串流",
             Icon = new FontIcon { Glyph = "\uE71A" },   // 取消
         };
-        stop.Click += async (_, _) => await EndRunningAppAsync(host, app);
+        stop.Click += async (_, _) => await EndRunningAppAsync(host, app, httpsPort);
 
         flyout.Items.Add(resume);
         flyout.Items.Add(stop);
@@ -1467,66 +1625,32 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>让主机结束当前应用（Sunshine /cancel），然后把"运行中"标记刷新掉。</summary>
-    private async Task EndRunningAppAsync(string host, AppEntry app)
+    private async Task EndRunningAppAsync(string host, AppEntry app, int httpsPort)
     {
+        var pageEntry = _currentHostEntry;
+        var generation = _hostPageGeneration;
+        if (!IsHostPageContextCurrent(pageEntry, httpsPort, generation))
+        {
+            return;
+        }
+
         HostStatus.Text = $"正在让主机退出「{app.Title}」…";
 
         bool ok;
         try
         {
-            ok = await Task.Run(() => HostApi.CancelRunningApp(host, _currentHostPort));
+            ok = await Task.Run(() => HostApi.CancelRunningApp(host, httpsPort));
         }
         catch
         {
             ok = false;
         }
 
-        if (!string.Equals(_currentHost, host, StringComparison.OrdinalIgnoreCase)) { return; }
+        if (!IsHostPageContextCurrent(pageEntry, httpsPort, generation) ||
+            !string.Equals(_currentHost, host, StringComparison.OrdinalIgnoreCase)) { return; }
 
         HostStatus.Text = ok ? $"已请求主机退出「{app.Title}」" : $"让主机退出「{app.Title}」失败";
         await RefreshRunningFlagsAsync(host);
-    }
-
-    /// <summary>
-    /// 两侧渐隐：按卡片在视口里露出的比例给透明度（完全在视口里 = 1，
-    /// 被边缘裁掉越多越淡），滚动时实时更新，视觉上就是两端淡出。
-    /// </summary>
-    /// <summary>
-    /// 滚动区两侧渐隐：贴边的一侧淡出覆盖层（Opacity 跟着滚动距离过渡），
-    /// 滚到最左/最右时对应那侧完全不显示。
-    /// </summary>
-    /// <summary>
-    /// 两侧渐隐：按卡片在视口里露出的比例给透明度（完全在视口里 = 1，
-    /// 被边缘裁掉越多越淡），滚动时实时更新，视觉上就是两端淡出。
-    /// </summary>
-    private void UpdateEdgeFade()
-    {
-        var viewport = AppScroll.ActualWidth;
-        if (viewport <= 1)
-        {
-            return;
-        }
-
-        foreach (var item in AppList.Items)
-        {
-            if (AppList.ContainerFromItem(item) is not FrameworkElement container)
-            {
-                continue;
-            }
-
-            var left = container.TransformToVisual(AppScroll).TransformPoint(new Windows.Foundation.Point(0, 0)).X;
-            var width = container.ActualWidth;
-            if (width <= 0)
-            {
-                continue;
-            }
-
-            var visible = Math.Min(left + width, viewport) - Math.Max(left, 0);
-            var fraction = Math.Clamp(visible / width, 0, 1);
-
-            // smoothstep，进出边缘时过渡更软
-            container.Opacity = fraction * fraction * (3 - 2 * fraction);
-        }
     }
 
     /// <summary>单行卡片：一格滚轮横移一张卡（170 + 32 间距），带平滑动画。</summary>
@@ -1556,6 +1680,19 @@ public sealed partial class MainWindow : Window
     {
         try
         {
+            // 手柄震动测试占用本地 SDL 手柄层：测试进行中不创建串流窗口，避免与串流输入互相干扰
+            if (_rumbleTestRunning)
+            {
+                LogDiag("OpenStreamWindow: 手柄震动测试进行中，暂不开始串流");
+                try
+                {
+                    HostStatus.Text = "手柄震动测试进行中，请稍候再开始串流。";
+                    TestDualSenseRumbleText.Text = "手柄震动测试进行中，请稍候再开始串流。";
+                }
+                catch { }
+                return;
+            }
+
             LogDiag($"OpenStreamWindow: host={host} demo={demo} appId={appId} title={appTitle} existing={_streamWindow?.Host ?? "null"}");
 
             if (httpPortHint <= 0 && !demo)
@@ -1593,7 +1730,8 @@ public sealed partial class MainWindow : Window
             }
 
             // 按这次实际要连的目标 host + HTTP 端口取端口/证书指纹（不是当前页面残留的 _currentHost/_currentHostPort）
-            var window = new StreamWindow(host, demo, MakeStreamSettings(host, httpPortHint), appId, appTitle);
+            var launchSettings = MakeStreamSettings(host, httpPortHint, out bool usesPreset);
+            var window = new StreamWindow(host, demo, launchSettings, appId, appTitle, usesPreset);
             window.Closed += OnStreamWindowClosed;
             _streamWindow = window;
             window.Activate();
@@ -1631,15 +1769,16 @@ public sealed partial class MainWindow : Window
     /// 复制一份设置并带上**这次实际串流目标**的 HTTP 端口和主机证书指纹
     /// （非 47989 的主机要按它的端口算 HTTPS/RTSP；native 串流也要用对这台主机的 pin）。
     /// </summary>
-    private StreamSettings MakeStreamSettings(string host, int httpPortHint = 0)
+    private StreamSettings MakeStreamSettings(string host, int httpPortHint, out bool usesPreset)
     {
-        var copy = _settings.Clone();
-
         // 不能用当前页面残留的 _currentHost/_currentHostPort：ML_AUTOSTART 自动启动串流时
         // 根本没进过主机页（_currentHost 为 null、_currentHostPort 是默认值），旧代码按空地址查 pin
         // 永远查不到 → 串流被 native 的 pin 校验直接挡掉（还会误提示"删除后重新配对"）。
         // 这里按实际目标 host 在电脑列表里找条目，用条目的 HTTP 端口 + 实际目标 host 查 pin。
         var entry = FindHostForTarget(host, httpPortHint);
+        var preset = _presetStore.Find(entry?.StreamPresetId);
+        usesPreset = preset != null;
+        var copy = preset?.ApplyTo(_settings) ?? _settings.Clone();
         if (entry is not null)
         {
             copy.HostPort = entry.Port;
@@ -1764,7 +1903,7 @@ public sealed partial class MainWindow : Window
         // 只有当前页不可见时才回退到电脑页兜底。
         if (_activePage is not { } current || current.Visibility != Visibility.Visible)
         {
-            _currentHost = null;
+            ClearHostPageContext();
             HostPage.Visibility = Visibility.Collapsed;
             SwitchPage(_activePage, ComputersPage);
         }
@@ -2316,8 +2455,8 @@ public sealed partial class MainWindow : Window
         OverlayOpacityText.Text = $"{OverlayOpacitySlider.Value:F0}%";
         OverlayPositionBox.SelectedIndex = Math.Clamp(_settings.OverlayPosition, 0, 5);
         KeepAwakeSwitch.IsOn = _settings.KeepAwake;
-        XboxGamepadSwitch.IsOn = _settings.XboxGamepadEnabled;
-        DualSenseGamepadSwitch.IsOn = _settings.DualSenseGamepadEnabled;
+        GamepadSwitch.IsOn = _settings.GamepadEnabled;
+        GamepadModeBox.SelectedIndex = Math.Clamp((int)(_settings.VirtualGamepadMode ?? GamepadMode.Auto), 0, (int)GamepadMode.DualSense);
         QuitAfterSwitch.IsOn = _settings.QuitAfterStream;
         EnableLoggingSwitch.IsOn = _settings.EnableLogging;
         LoggingEnabled = _settings.EnableLogging;
@@ -2356,7 +2495,10 @@ public sealed partial class MainWindow : Window
         PersistSettings($"{_settings.Width}×{_settings.Height}");
 
         // 立刻生效：串流中直接把新分辨率/码率/全屏推给当前会话
-        _streamWindow?.ApplyStreamSettings(_settings.Width, _settings.Height, _settings.BitrateKbps, _settings.FullScreen);
+        if (_streamWindow is { UsesPreset: false } streamWindow)
+        {
+            streamWindow.ApplyStreamSettings(_settings.Width, _settings.Height, _settings.BitrateKbps, _settings.FullScreen);
+        }
     }
 
     private void FpsBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -2484,7 +2626,10 @@ public sealed partial class MainWindow : Window
         UpdateBitrateText();
         if (changed)
         {
-            _streamWindow?.ApplyStreamSettings(resolution: null, bitrate: kbps);
+            if (_streamWindow is { UsesPreset: false } streamWindow)
+            {
+                streamWindow.ApplyStreamSettings(resolution: null, bitrate: kbps);
+            }
             PersistSettings($"{kbps / 1000.0:F0} Mbps");
         }
     }
@@ -2601,7 +2746,10 @@ public sealed partial class MainWindow : Window
 
         _settings.FullScreen = WindowModeBox.SelectedIndex == 1;
         PersistSettings(WindowModeBox.SelectedIndex == 1 ? "窗口模式：全屏" : "窗口模式：窗口");
-        _streamWindow?.ApplyStreamSettings(_settings.Width, _settings.Height, _settings.BitrateKbps, _settings.FullScreen);
+        if (_streamWindow is { UsesPreset: false } streamWindow)
+        {
+            streamWindow.ApplyStreamSettings(_settings.Width, _settings.Height, _settings.BitrateKbps, _settings.FullScreen);
+        }
     }
 
     private void SwapMouseSwitch_Toggled(object sender, RoutedEventArgs e)
@@ -2695,27 +2843,83 @@ public sealed partial class MainWindow : Window
         PersistSettings(KeepAwakeSwitch.IsOn ? "保持屏幕常亮：开" : "保持屏幕常亮：关");
     }
 
-    private void XboxGamepadSwitch_Toggled(object sender, RoutedEventArgs e)
+    /// <summary>
+    /// 统一的手柄支持开关（Xbox / XInput 与 PlayStation 手柄共用，DualSense 开关同时覆盖 DualShock 等）。
+    /// 只在本次保存设置；正在进行的串流使用启动时的快照，下次开始串流生效。
+    /// 自动识别仍由虚拟手柄类型下拉框负责；振动测试按钮与游戏手柄类型选择不受影响。
+    /// </summary>
+    private void GamepadSwitch_Toggled(object sender, RoutedEventArgs e)
     {
-        if (!_settingsReady)
+        if (!_settingsReady || GamepadSwitch is null)
         {
             return;
         }
 
-        // 只在本次保存设置；正在进行的串流使用启动时的快照，下次开始串流生效。
-        _settings.XboxGamepadEnabled = XboxGamepadSwitch.IsOn;
-        PersistSettings(XboxGamepadSwitch.IsOn ? "Xbox 手柄：开（下次串流生效）" : "Xbox 手柄：关（下次串流生效）");
+        _settings.GamepadEnabled = GamepadSwitch.IsOn;
+        PersistSettings(GamepadSwitch.IsOn ? "手柄支持：开（下次串流生效）" : "手柄支持：关（下次串流生效）");
     }
 
-    private void DualSenseGamepadSwitch_Toggled(object sender, RoutedEventArgs e)
+    private void GamepadModeBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!_settingsReady)
+        if (!_settingsReady || GamepadModeBox.SelectedIndex < 0)
         {
             return;
         }
 
-        _settings.DualSenseGamepadEnabled = DualSenseGamepadSwitch.IsOn;
-        PersistSettings(DualSenseGamepadSwitch.IsOn ? "DualSense 手柄：开（下次串流生效）" : "DualSense 手柄：关（下次串流生效）");
+        // 下拉顺序与 GamepadMode 枚举一致：0 自动识别 / 1 Xbox 360 / 2 DualShock 4 / 3 DualSense。
+        // 写入新偏好后即以新偏好为准（旧 DualSenseAsXboxMode 字段仅作迁移来源，不再回写）；持久化，下次开始串流生效。
+        var mode = (GamepadMode)Math.Clamp(GamepadModeBox.SelectedIndex, 0, (int)GamepadMode.DualSense);
+        _settings.VirtualGamepadMode = mode;
+        var name = mode switch
+        {
+            GamepadMode.Xbox360 => "Xbox 360",
+            GamepadMode.DualShock4 => "DualShock 4 (DS4)",
+            GamepadMode.DualSense => "DualSense (DS5)",
+            _ => "自动识别",
+        };
+        PersistSettings($"虚拟手柄类型：{name}（下次串流生效）");
+    }
+
+    /// <summary>设置页「测试手柄震动」：本地短震自测（仅 UI 线程）；执行期间禁用按钮，异常只写入结果文本。</summary>
+    private async void TestDualSenseRumbleButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_rumbleTestRunning)
+        {
+            return;
+        }
+
+        // 本机串流（含上一个串流窗口的清理阶段）会占用 SDL 手柄层：此时不做本地测试，避免互相干扰
+        if (_streamWindow is not null)
+        {
+            TestDualSenseRumbleText.Text = "正在串流，暂时无法测试手柄震动；请先结束串流后再试。";
+            LogDiag("rumble-test: 已跳过（本机串流进行中）");
+            return;
+        }
+
+        _rumbleTestRunning = true;
+        TestDualSenseRumbleButton.IsEnabled = false;
+        TestDualSenseRumbleText.Text = "正在测试手柄震动…";
+        LogDiag("rumble-test: 开始");
+        try
+        {
+            // 由 GamepadInput 执行本地 SDL 短震（不发往主机）；await 期间按钮保持禁用，UI 仍可响应
+            var result = await GamepadInput.TestDualSenseRumbleAsync();
+            TestDualSenseRumbleText.Text = string.IsNullOrWhiteSpace(result) ? "手柄震动测试结束。" : result;
+            LogDiag($"rumble-test: 结束 result={result}");
+        }
+        catch (Exception ex)
+        {
+            TestDualSenseRumbleText.Text = "手柄震动测试失败：" + ex.Message;
+            LogDiag($"rumble-test: 异常 {ex.GetType().Name} {ex.Message}");
+        }
+        finally
+        {
+            _rumbleTestRunning = false;
+            if (TestDualSenseRumbleButton is not null)
+            {
+                TestDualSenseRumbleButton.IsEnabled = true;
+            }
+        }
     }
 
     private void QuitAfterSwitch_Toggled(object sender, RoutedEventArgs e)
@@ -2797,8 +3001,8 @@ public sealed partial class MainWindow : Window
         OverlayOpacitySlider.Value = defaults.OverlayOpacity * 100;
         OverlayPositionBox.SelectedIndex = 0;
         KeepAwakeSwitch.IsOn = defaults.KeepAwake;
-        XboxGamepadSwitch.IsOn = defaults.XboxGamepadEnabled;
-        DualSenseGamepadSwitch.IsOn = defaults.DualSenseGamepadEnabled;
+        GamepadSwitch.IsOn = defaults.GamepadEnabled;
+        GamepadModeBox.SelectedIndex = (int)(defaults.VirtualGamepadMode ?? GamepadMode.Auto);
         QuitAfterSwitch.IsOn = defaults.QuitAfterStream;
         _settingsReady = true;
 
@@ -2821,8 +3025,9 @@ public sealed partial class MainWindow : Window
         _settings.OverlayOpacity = defaults.OverlayOpacity;
         _settings.OverlayPosition = defaults.OverlayPosition;
         _settings.KeepAwake = defaults.KeepAwake;
-        _settings.XboxGamepadEnabled = defaults.XboxGamepadEnabled;
-        _settings.DualSenseGamepadEnabled = defaults.DualSenseGamepadEnabled;
+        _settings.GamepadEnabled = defaults.GamepadEnabled;
+        _settings.VirtualGamepadMode = defaults.VirtualGamepadMode ?? GamepadMode.Auto;
+        _settings.DualSenseAsXboxMode = defaults.DualSenseAsXboxMode;   // 清除旧布尔迁移来源，保持配置干净
         _settings.QuitAfterStream = defaults.QuitAfterStream;
         _settings.Save();
 
@@ -3428,6 +3633,7 @@ public sealed partial class MainWindow : Window
         if (!HostStore.Save(_hosts))
         {
             _hosts = HostStore.Load();
+            RebindHostPageAfterHostsReload();
             BuildDeviceCards();
             throw new InvalidOperationException("请检查本地数据目录的写入权限和磁盘空间。");
         }
@@ -3842,32 +4048,47 @@ public sealed partial class MainWindow : Window
     /// <summary>设置页开关控制的日志总开关（主窗口与串流窗口共享）。</summary>
     internal static bool LoggingEnabled { get; set; } = true;
 
-    // 设置页滚动：保持 ScrollViewer 原生行为（框架内部 ScrollPresenter 会用 handledEventsToo
-    // 处理滚轮，自定义接管会与它叠加，出现反向跳动/抽搐）。
-
-    // ---------------- 设置页自绘滚动（参考 Ghost-Downloader 的平滑滚动） ----------------
-    // 唯一状态是"滚动条的值 + 内容平移"，滚轮只改目标值，动画负责插值。
-    // 用 TranslateTransform 平移（参与命中测试），不用 ScrollViewer（避免滚轮被框架重复处理）。
+    // ---------------- 设置页自绘滚动：单一 Rendering + 临界阻尼弹簧 ----------------
+    // 旧实现每次滚轮/触屏惯性都新建 Storyboard 去写 TranslateTransform.Y 与 ScrollBar.Value：
+    // 多个动画同时存活会互相抢属性，Completed 又把旧终点写回，反向/连续滚动时就会回跳。
+    // 现在只有唯一驱动 CompositionTarget.Rendering（按需挂、收敛即卸）：
+    //   _settingsOffset 当前实际偏移，_settingsVelocity 真实速度（DIP/s），_settingsTarget 目标偏移。
+    //   每帧按真实 dt 做临界阻尼（ζ=1，ω=30/s）解析积分（纯函数见 SettingsScrollMath.AdvanceSpring）：
+    //   滚轮只改目标；同向连续滚在目标上累加并保留速度，反向/首次从当前偏移起算并清旧速度；
+    //   松手后不另设定时器/额外位移，靠现有速度自然滑行减速。
+    // 每帧把偏移写给内容平移和滚动条，程序写滚动条时屏蔽 ValueChanged 防回灌；
+    // 停稳、撞边、拖动、尺寸变化、隐藏/关闭都会清速度。
     private double _settingsTarget;
-    private bool _settingsAnimating;
+    private double _settingsOffset;
+    private double _settingsVelocity;          // 真实速度（DIP/s，向下为正），临界阻尼弹簧的状态
+    private int _settingsWheelDirection;       // 上次滚轮方向：-1 偏移减小（向上）/ +1 偏移增大（向下）/ 0 无
+    private bool _settingsRenderHooked;
+    private long _settingsLastRenderQpc;
+    private int _settingsRenderFrames;
+    private int _settingsBarEchoIgnored;
+    private double _settingsPeakVelocity;      // 本轮峰值速度（DIP/s），诊断用
+    private double _settingsPeakAcceleration;  // 本轮峰值加速度（DIP/s²），诊断用
+    private bool _settingsSyncingScrollBar;     // 程序正在写 ScrollBar.Value，忽略随之而来的 ValueChanged
     private bool _refreshingSettingsRange;
     private double _lastSettingsPageHeight;
-    private long _settingsLastWheelTick;
-    private double _settingsWheelSpeed;
-    private DispatcherTimer? _settingsWheelStopTimer;
-    private DispatcherTimer? _settingsAnimTimer;
+    private bool _mainWindowClosed;
 
     private void InitSettingsSmoothScroll()
     {
-        _settingsWheelStopTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
-        _settingsWheelStopTimer.Tick += (_, _) =>
+        // 三列布局下滚动视口只是 SettingsHost 的第一列：视口自身尺寸变化（列宽/列高变化）也要重算裁剪与范围。
+        // SettingsHost 的 SizeChanged 继续保留；两者都进 RefreshSettingsScrollRange，内部有防重入与落位逻辑。
+        SettingsViewport.SizeChanged += (_, _) =>
         {
-            _settingsWheelStopTimer?.Stop();
-            ApplySettingsInertia();
+            if (SettingsHost.Visibility == Visibility.Visible)
+            {
+                RefreshSettingsScrollRange();
+            }
         };
 
-        _settingsAnimTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
-        _settingsAnimTimer.Tick += (_, _) => SettingsAnimStep();
+        // 不再创建 DispatcherTimer / Storyboard：渲染钩子由滚轮或触屏惯性按需挂上，见 EnsureSettingsScrollRendering。
+        LogScrollDiag($"scroll init: source=init mode=critically-damped omegaPerSec={SettingsScrollMath.OmegaPerSec:F0} " +
+                      $"wheelStepDip={SettingsScrollMath.WheelStepDip:F0} snapEpsDip={SettingsScrollMath.SnapEpsilonDip:F2} " +
+                      $"snapVelPerSec={SettingsScrollMath.SnapVelocityPerSec:F1}");
     }
 
     private double SettingsScrollMax()
@@ -3876,14 +4097,23 @@ public sealed partial class MainWindow : Window
         var content = SettingsPage.ActualHeight;
         if (double.IsNaN(viewport) || double.IsNaN(content) || viewport <= 0 || content <= viewport)
         {
-            return 0;
+            return 0;   // 内容本身不需要滚动：没有可滚范围（也不向导航取末组偏移）
         }
 
-        return content - viewport;
+        // 自然最大值只由已测好的内容/视口高度得到；分类跳转需要末组标题也能靠顶时，
+        // 由导航按缓存的分类位置给出更大的上限（SettingsLastSectionOffset）。
+        // 本方法每帧都会被调用：这里绝不 Measure/UpdateLayout，SettingsLastSectionOffset() 只读缓存。
+        return Math.Max(content - viewport, SettingsLastSectionOffset());
     }
 
     private void SettingsHost_SizeChanged(object sender, SizeChangedEventArgs e)
     {
+        // 最小化/隐藏时宿主会先变成 0 尺寸：不能用 max=0 把目标和位置清零，等恢复出尺寸再刷新。
+        if (e.NewSize.Width <= 0 || e.NewSize.Height <= 0)
+        {
+            return;
+        }
+
         RefreshSettingsScrollRange();
     }
 
@@ -3909,8 +4139,17 @@ public sealed partial class MainWindow : Window
     /// 时内容还没测量出来，必须另找时机刷新，否则 Maximum 一直是 0（滚一次就再也滚不动）。</summary>
     private void RefreshSettingsScrollRange()
     {
-        // 防重入：本方法会改 ScrollBar.Maximum/Visibility，可能再次触发 SizeChanged
+        // 防重入：本方法会改 ScrollBar.Maximum/Visibility/Value，可能再次触发 SizeChanged/ValueChanged
         if (_refreshingSettingsRange)
+        {
+            return;
+        }
+
+        // 尚未布局/最小化隐藏时视口尺寸为 0：此时 max=0 是假象，不能用它清掉目标与显示位置。
+        // 三列布局下裁剪只按第一列 SettingsViewport 的实际尺寸，不再用整页 SettingsHost 的宽高。
+        var viewportWidth = SettingsViewport.ActualWidth;
+        var viewportHeight = SettingsViewport.ActualHeight;
+        if (double.IsNaN(viewportWidth) || double.IsNaN(viewportHeight) || viewportWidth <= 0 || viewportHeight <= 0)
         {
             return;
         }
@@ -3920,41 +4159,122 @@ public sealed partial class MainWindow : Window
         {
             SettingsViewport.Clip = new Microsoft.UI.Xaml.Media.RectangleGeometry
             {
-                Rect = new Windows.Foundation.Rect(0, 0, SettingsHost.ActualWidth, SettingsHost.ActualHeight),
+                Rect = new Windows.Foundation.Rect(0, 0, viewportWidth, viewportHeight),
             };
 
-            var max = SettingsScrollMax();
-            SettingsScrollBar.Maximum = Math.Max(0, max);
-            SettingsScrollBar.ViewportSize = Math.Max(1, SettingsHost.ActualHeight);
+            // 先让导航按当前布局刷新分类位置缓存（首帧也要先做），再取 max：
+            // SettingsScrollMax → SettingsLastSectionOffset() 只读这份缓存，不能拿到上一轮的旧位置。
+            // 此时 _refreshingSettingsRange 为 true：导航侧对滚动条/尺寸的操作不会被误当用户拖动。
+            RefreshSettingsNavigation();
+
+            var max = Math.Max(0, SettingsScrollMax());
+            SettingsScrollBar.Maximum = max;
+            SettingsScrollBar.ViewportSize = Math.Max(1, viewportHeight);
             SettingsScrollBar.Visibility = max > 0.5 ? Visibility.Visible : Visibility.Collapsed;
 
-            LogDiag($"scroll range: host={SettingsHost.ActualWidth:F0}x{SettingsHost.ActualHeight:F0} " +
-                    $"page={SettingsPage.ActualWidth:F0}x{SettingsPage.ActualHeight:F0} max={max:F0} " +
-                    $"barVis={SettingsScrollBar.Visibility}");
+            // 尺寸变化/重新显示：停掉每帧追踪，把目标夹进新范围并直接落位（不在这里继续动画，
+            // 否则窗口拖动缩放时 SizeChanged 每帧都来，会形成尺寸→滚动→尺寸的反馈）。
+            var wasAnimating = _settingsRenderHooked;
+            StopSettingsScrollRendering();
+            _settingsWheelDirection = 0;
 
-            if (_settingsTarget > max)
-            {
-                _settingsTarget = max;
-            }
+            var targetBefore = _settingsTarget;
+            var offsetBefore = _settingsOffset;
+            var velocityBefore = _settingsVelocity;
+            _settingsVelocity = 0;   // 尺寸变化：停稳落位并清速度，不把旧动量带进新范围
+            _settingsTarget = Math.Clamp(_settingsTarget, 0, max);
+            _settingsOffset = _settingsTarget;
+            ApplySettingsScrollFrame(_settingsOffset, syncBar: true);
+            UpdateSettingsNavigation(_settingsOffset);
 
-            // 直接落位，不走 ApplySettingsOffset（避免再触发刷新链）
-            _settingsAnimTimer?.Stop();
-            _settingsAnimating = false;
-            SettingsTranslate.Y = -_settingsTarget;
-
-            _settingsAnimating = true;
-            SettingsScrollBar.Value = Math.Clamp(_settingsTarget, 0, Math.Max(0, SettingsScrollBar.Maximum));
-            _settingsAnimating = false;
+            LogScrollDiag($"scroll range: source=range host={SettingsHost.ActualWidth:F0}x{SettingsHost.ActualHeight:F0} " +
+                          $"viewport={viewportWidth:F0}x{viewportHeight:F0} " +
+                          $"page={SettingsPage.ActualWidth:F0}x{SettingsPage.ActualHeight:F0} max={max:F0} " +
+                          $"barVis={SettingsScrollBar.Visibility} offset={offsetBefore:F1}->{_settingsOffset:F1} " +
+                          $"target={targetBefore:F1}->{_settingsTarget:F1} vel={velocityBefore:F1}->0 animating={wasAnimating}");
         }
         finally
         {
             _refreshingSettingsRange = false;
         }
+
+        // 落位完成（bar 的 Maximum/Value 已是新范围）后再最终通知一次导航；幂等，只刷新高亮/缓存，不写滚动状态。
+        RefreshSettingsNavigation();
+    }
+
+    /// <summary>
+    /// 分类栏跳转：清掉旧速度、滚轮方向与触屏状态，把目标指向该分类标题对应的绝对偏移（DIP，已按当前范围钳位），
+    /// 再交给同一个 CompositionTarget.Rendering 临界阻尼驱动逐帧滚过去（不另起动画、不瞬移）。
+    /// 每帧写滚动条仍走 ApplySettingsScrollFrame 的回声抑制，不会回灌成新的滚动目标；
+    /// 目标与当前位置重合时直接落位并停掉驱动。分类栏只调用本方法，不直接改偏移/滚动条。
+    /// </summary>
+    private void JumpToSettingsSection(double offset)
+    {
+        if (_mainWindowClosed)
+        {
+            return;
+        }
+
+        var offsetBefore = _settingsOffset;
+        var targetBefore = _settingsTarget;
+        var velocityBefore = _settingsVelocity;
+        var directionBefore = _settingsWheelDirection;
+        var wasTouchActive = _settingsTouchActive;
+
+        // 清触屏状态：还在拖动/捕获时先松开捕获，避免随后的 PointerMoved 把位置又拉回手指处。
+        if (_settingsTouchActive || _settingsTouchPointerId != 0)
+        {
+            try { SettingsViewport.ReleasePointerCaptures(); } catch { }
+        }
+        ResetSettingsTouch();
+
+        if (SettingsHost.Visibility != Visibility.Visible || SettingsViewport.ActualHeight <= 0)
+        {
+            return;   // 页面不可见/最小化：不启动后台驱动；重新显示时由范围刷新落位
+        }
+
+        var max = Math.Max(0, SettingsScrollMax());
+        var target = Math.Clamp(offset, 0, max);
+        var wasAnimating = _settingsRenderHooked;
+
+        // 跳转是一轮全新的追踪：清旧速度与滚轮方向，不从旧运动带惯性。
+        _settingsVelocity = 0;
+        _settingsWheelDirection = 0;
+        _settingsTarget = target;
+
+        if (Math.Abs(_settingsTarget - _settingsOffset) <= SettingsScrollMath.SnapEpsilonDip)
+        {
+            // 已经在分类标题位置：直接落位（滚动条同步仍防回灌），停掉每帧驱动。
+            _settingsOffset = target;
+            _settingsTarget = target;
+            ApplySettingsScrollFrame(_settingsOffset, syncBar: true);
+            UpdateSettingsNavigation(_settingsOffset);
+            StopSettingsScroll("jump-reached");
+            _settingsVelocity = 0;
+            LogScrollDiag($"scroll jump: source=jump requested={offset:F1} target={target:F1} max={max:F1} " +
+                          $"offset={offsetBefore:F1}->{_settingsOffset:F1} targetBefore={targetBefore:F1} " +
+                          $"vel={velocityBefore:F1}->0 dir={directionBefore}->0 touch={wasTouchActive}->False " +
+                          $"wasAnimating={wasAnimating} settled=true hooked={_settingsRenderHooked}");
+            return;
+        }
+
+        var starting = !_settingsRenderHooked;
+        EnsureSettingsScrollRendering();
+        LogScrollDiag($"scroll jump: source=jump requested={offset:F1} target={target:F1} max={max:F1} " +
+                      $"offset={offsetBefore:F1} targetBefore={targetBefore:F1} vel={velocityBefore:F1}->0 " +
+                      $"dir={directionBefore}->0 touch={wasTouchActive}->False " +
+                      $"wasAnimating={wasAnimating} hooked={_settingsRenderHooked} starting={starting}");
+        if (starting)
+        {
+            LogScrollDiag($"scroll frame start: source=jump offset={_settingsOffset:F1} target={_settingsTarget:F1} " +
+                          $"vel={_settingsVelocity:F1} max={max:F1} omega={SettingsScrollMath.OmegaPerSec:F0}");
+        }
     }
 
     // ---------------- 设置页触屏/触控笔拖动 ----------------
-    // 自绘滚动为了平滑手感放弃了 ScrollViewer，于是触屏拖动要自己补：
-    // 拖动直接跟手（无动画），滚轮与滚动条两条路径保持不变。
+    // 自绘滚动没有 ScrollViewer，触屏拖动自己补（原逻辑不变）：
+    // 拖动直接跟手（立即写 offset/target，不经过追踪器）；松手按速度给一个目标滑行距离（glide），
+    // 由同一个 Rendering 临界阻尼追踪器从速度 0 滑完（不再有第二套惯性动画）。
 
     private bool _settingsTouchActive;
     private bool _settingsTouchMoved;
@@ -3973,15 +4293,22 @@ public sealed partial class MainWindow : Window
             return;   // 鼠标交给滚轮/滚动条，不抢按下
         }
 
+        // 按住即接管：正在跑的滚轮/上次惯性先停下，从当前实际偏移起跟手（清掉未走完的行程）。
+        StopSettingsScroll("touch-down");
+        _settingsWheelDirection = 0;
+        _settingsTarget = _settingsOffset;
+
         _settingsTouchActive = true;
         _settingsTouchMoved = false;
         _settingsTouchPointerId = e.Pointer.PointerId;
         _settingsTouchStartY = e.GetCurrentPoint(SettingsViewport).Position.Y;
-        _settingsTouchStartOffset = _settingsTarget;
+        _settingsTouchStartOffset = _settingsOffset;   // 以当前实际显示位置为准
         _settingsTouchLastY = _settingsTouchStartY;
         _settingsTouchLastTick = Environment.TickCount64;
         _settingsTouchVelocity = 0;
         SettingsViewport.CapturePointer(e.Pointer);
+        LogScrollDiag($"scroll touch down: source=touch id={_settingsTouchPointerId} y={_settingsTouchStartY:F1} " +
+                      $"offset={_settingsOffset:F1} target={_settingsTarget:F1} max={SettingsScrollMax():F1}");
     }
 
     private void SettingsViewport_PointerMoved(object sender, PointerRoutedEventArgs e)
@@ -4014,8 +4341,10 @@ public sealed partial class MainWindow : Window
 
         _settingsTouchMoved = true;
         var offset = Math.Clamp(_settingsTouchStartOffset - dy, 0, max);
+        _settingsOffset = offset;
         _settingsTarget = offset;
-        ApplySettingsOffset(offset, animate: false);
+        ApplySettingsScrollFrame(offset, syncBar: true);   // 跟手：不经过追踪器，立即落位
+        UpdateSettingsNavigation(offset);                  // 触屏跟手同样刷新分类指示
         e.Handled = true;
     }
 
@@ -4038,22 +4367,24 @@ public sealed partial class MainWindow : Window
 
         e.Handled = true;
 
-        // 惯性：松手后按速度再滑一段（离手立刻停会显得发飘）
-        if (Math.Abs(velocity) < 0.02)
+        // 惯性：松手后按速度给一个目标滑行距离，由同一个 Rendering 临界阻尼追踪器（速度 0 起滑）滑完。
+        // 慢慢松手就留在原地（没有速度 → 不挂追踪器，惯性不会复活）。
+        var max = Math.Max(0, SettingsScrollMax());
+        if (Math.Abs(velocity) < 0.02 || max <= 0)
         {
-            return;   // 慢慢松手 = 就地停住
-        }
-
-        var max = SettingsScrollMax();
-        if (max <= 0)
-        {
+            LogScrollDiag($"scroll touch up: source=touch moved={moved} velocity={velocity:F3} " +
+                          $"offset={_settingsOffset:F1} target={_settingsTarget:F1} glide=0 max={max:F1} hooked={_settingsRenderHooked}");
             return;
         }
 
         var glide = Math.Clamp(-velocity * 300.0, -600.0, 600.0);
-        var target = Math.Clamp(_settingsTarget + glide, 0, max);
+        var target = Math.Clamp(_settingsOffset + glide, 0, max);
         _settingsTarget = target;
-        ApplySettingsOffset(target, animate: true);
+        var starting = !_settingsRenderHooked;
+        EnsureSettingsScrollRendering();
+        LogScrollDiag($"scroll touch up: source=touch moved={moved} velocity={velocity:F3} " +
+                      $"offset={_settingsOffset:F1} glide={glide:F1} target={target:F1} max={max:F1} " +
+                      $"hooked={_settingsRenderHooked} starting={starting}");
     }
 
     private void SettingsViewport_PointerCaptureLost(object sender, PointerRoutedEventArgs e)
@@ -4069,162 +4400,243 @@ public sealed partial class MainWindow : Window
         _settingsTouchVelocity = 0;
     }
 
+    /// <summary>
+    /// 设置页滚轮：一格 90 DIP（高精度按 delta 比例）只改目标，由唯一的 Rendering 临界阻尼追踪器平滑过去。
+    /// 同向连续滚动在目标上累加并保留现有速度（连续滚同向不丢动量）；反向或停稳后的首次以当前实际偏移为基准、
+    /// 并清掉旧速度。不附加延迟惯性：松手后由弹簧带着现有速度自然滑行减速。速度/加速度写入日志供诊断。
+    /// </summary>
     private void SettingsPage_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
-        var delta = e.GetCurrentPoint(SettingsHost).Properties.MouseWheelDelta;
-        if (delta == 0)
+        var wheel = e.GetCurrentPoint(SettingsHost).Properties;
+        if (wheel.IsHorizontalMouseWheel || wheel.MouseWheelDelta == 0)
         {
-            return;
+            return;   // 只处理垂直滚轮；水平滚轮（部分高精度触控板会发）忽略，不当作垂直滚动
         }
 
+        var delta = wheel.MouseWheelDelta;
         e.Handled = true;
 
-        var max = SettingsScrollMax();
-        LogDiag($"scroll wheel: delta={delta} max={max:F0} target={_settingsTarget:F0} " +
-                $"page={SettingsPage.ActualHeight:F0} host={SettingsHost.ActualHeight:F0}");
+        var max = Math.Max(0, SettingsScrollMax());
+        var offsetBefore = _settingsOffset;
+        var targetBefore = _settingsTarget;
+        var velocityBefore = _settingsVelocity;
+
+        // 纯函数结算：同向在目标上累加并保留速度 / 反向或首次从当前实际偏移起算并清速度 / 钳位 [0, max]。
+        var plan = SettingsScrollMath.ComputeWheelTarget(offsetBefore, targetBefore, delta, max, _settingsWheelDirection);
+        _settingsWheelDirection = plan.Direction;
 
         if (max <= 0)
         {
+            LogScrollDiag($"scroll wheel: source=wheel delta={delta} max={max:F1} offset={offsetBefore:F1} " +
+                          $"target={targetBefore:F1} dir={plan.Direction} reversed={plan.Reversed} " +
+                          $"keepVel={plan.KeepVelocity} vel={velocityBefore:F1} skipped=no-range");
             return;
         }
 
-        var now = Environment.TickCount64;
-        var dt = Math.Max(8.0, now - _settingsLastWheelTick);
-        _settingsLastWheelTick = now;
+        if (!plan.KeepVelocity)
+        {
+            _settingsVelocity = 0;   // 反向/新一轮：清旧速度，从当前实际位置重新加速（不先向旧方向冲）
+        }
 
-        // 以目标值为基准累加（动画中也能连续加速）
-        var step = delta * 0.85;   // 每格 102px（原来 132px）：连续滑动时不会一下子飞过好几项
-        _settingsWheelSpeed = -step / dt;
-        _settingsTarget = Math.Clamp(_settingsTarget - step, 0, max);
+        _settingsTarget = plan.Target;
+        var accel = SettingsScrollMath.Acceleration(offsetBefore, _settingsVelocity, _settingsTarget);
 
-        ApplySettingsOffset(_settingsTarget, animate: true);
+        LogScrollDiag($"scroll wheel: source=wheel delta={delta} max={max:F1} offset={offsetBefore:F1} " +
+                      $"target={targetBefore:F1}->{_settingsTarget:F1} dir={plan.Direction} reversed={plan.Reversed} " +
+                      $"keepVel={plan.KeepVelocity} vel={velocityBefore:F1}->{_settingsVelocity:F1} accel={accel:F1} " +
+                      $"animating={_settingsRenderHooked} host={SettingsHost.ActualHeight:F0} page={SettingsPage.ActualHeight:F0}");
 
-        _settingsWheelStopTimer?.Stop();
-        _settingsWheelStopTimer?.Start();
+        if (Math.Abs(_settingsTarget - _settingsOffset) <= SettingsScrollMath.SnapEpsilonDip &&
+            Math.Abs(_settingsVelocity) <= SettingsScrollMath.SnapVelocityPerSec)
+        {
+            // 贴边/目标与当前位置重合且没有残余速度：落位，不挂追踪器空转。
+            _settingsOffset = _settingsTarget;
+            _settingsVelocity = 0;
+            ApplySettingsScrollFrame(_settingsOffset, syncBar: true);
+            UpdateSettingsNavigation(_settingsOffset);   // 滚轮贴边直接落位：同步分类指示
+            StopSettingsScroll("target-reached");
+            _settingsWheelDirection = 0;
+            return;
+        }
+
+        // 已有钩子就复用（绝不重复挂）；只有首次或上一轮已收敛时才真正新挂。
+        var starting = !_settingsRenderHooked;
+        EnsureSettingsScrollRendering();
+        if (starting)
+        {
+            LogScrollDiag($"scroll frame start: source=wheel offset={_settingsOffset:F1} target={_settingsTarget:F1} " +
+                          $"vel={_settingsVelocity:F1} accel={accel:F1} max={max:F1} reversed={plan.Reversed} " +
+                          $"omega={SettingsScrollMath.OmegaPerSec:F0}");
+        }
     }
 
-    private void ApplySettingsInertia()
+    /// <summary>按需挂上唯一的每帧回调；已经在跑就复用，不允许出现第二路驱动。</summary>
+    private void EnsureSettingsScrollRendering()
     {
-        if (SettingsHost.Visibility != Visibility.Visible)
+        if (_settingsRenderHooked || _mainWindowClosed)
         {
             return;
         }
 
-        if (Math.Abs(_settingsWheelSpeed) < 0.2)
-        {
-            return;
-        }
-
-        var max = SettingsScrollMax();
-        if (max <= 0)
-        {
-            return;
-        }
-
-        var speed = Math.Clamp(_settingsWheelSpeed, -1.0, 1.0);   // 连续滚动时别越滚越快
-        var glide = Math.Clamp(speed * 130.0, -200.0, 200.0);
-
-        _settingsTarget = Math.Clamp(_settingsTarget + glide, 0, max);
-        ApplySettingsOffset(_settingsTarget, animate: true);
+        _settingsRenderHooked = true;
+        _settingsLastRenderQpc = System.Diagnostics.Stopwatch.GetTimestamp();   // 首帧 dt 从挂钩时刻算起
+        _settingsRenderFrames = 0;
+        _settingsBarEchoIgnored = 0;
+        _settingsPeakVelocity = Math.Abs(_settingsVelocity);
+        _settingsPeakAcceleration = 0;
+        CompositionTarget.Rendering += SettingsScroll_RenderFrame;
     }
 
-    /// <summary>拖动滚动条：直接跟手，不做动画。</summary>
+    /// <summary>只卸载每帧回调（不改 offset/target）。</summary>
+    private void StopSettingsScrollRendering()
+    {
+        if (!_settingsRenderHooked)
+        {
+            return;
+        }
+
+        _settingsRenderHooked = false;
+        CompositionTarget.Rendering -= SettingsScroll_RenderFrame;
+    }
+
+    /// <summary>带原因地停止每帧驱动，并留下关键状态（offset/target/速度/峰值速度与加速度/帧数/被挡下的滚动条回声数）。</summary>
+    private void StopSettingsScroll(string reason)
+    {
+        if (!_settingsRenderHooked)
+        {
+            return;
+        }
+
+        StopSettingsScrollRendering();
+        LogScrollDiag($"scroll frame stop: source=frame reason={reason} frames={_settingsRenderFrames} " +
+                      $"offset={_settingsOffset:F2} target={_settingsTarget:F2} vel={_settingsVelocity:F1} " +
+                      $"peakVel={_settingsPeakVelocity:F1} peakAccel={_settingsPeakAcceleration:F0} " +
+                      $"barEchoIgnored={_settingsBarEchoIgnored}");
+        _settingsVelocity = 0;   // 停住的原因不论（拖动/隐藏/关窗/到边），都不把旧速度留到下一轮
+    }
+
+    /// <summary>
+    /// 唯一驱动：CompositionTarget.Rendering 每帧按真实 dt 做临界阻尼解析积分（SettingsScrollMath.AdvanceSpring）。
+    /// 滚轮反向时目标已重定到“当前偏移 ± 步长”且旧速度清零；同向时目标累加、速度保留，松手后由弹簧自然减速。
+    /// 撞边钳位并清速度、停稳吸附与清零速度都在纯函数与本方法内完成。
+    /// </summary>
+    private void SettingsScroll_RenderFrame(object? sender, object e)
+    {
+        if (!_settingsRenderHooked)
+        {
+            return;
+        }
+
+        // 页面隐藏/窗口关闭/最小化到 0 尺寸：立刻卸载回调，避免后台空转或把目标误钳成 0；
+        // 重新显示/恢复后由 SwitchPage 或 SettingsHost_SizeChanged → RefreshSettingsScrollRange 落位。
+        if (_mainWindowClosed || SettingsHost.Visibility != Visibility.Visible || SettingsHost.ActualHeight <= 0)
+        {
+            var reason = _mainWindowClosed ? "closed" : (SettingsHost.Visibility != Visibility.Visible ? "hidden" : "minimized");
+            StopSettingsScroll(reason);
+            return;
+        }
+
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        var elapsedTicks = now - _settingsLastRenderQpc;
+        _settingsLastRenderQpc = now;
+        var dtSec = elapsedTicks > 0 ? (double)elapsedTicks / System.Diagnostics.Stopwatch.Frequency : 0.0;
+
+        var max = Math.Max(0, SettingsScrollMax());
+        var target = Math.Clamp(_settingsTarget, 0, max);
+        _settingsTarget = target;
+
+        // 加速度诊断：积分前瞬时 a = ω²(target - x) - 2ωv（DIP/s²）；峰值随 settle/stop 日志输出，不逐帧打日志。
+        var accel = SettingsScrollMath.Acceleration(_settingsOffset, _settingsVelocity, target);
+        _settingsPeakAcceleration = Math.Max(_settingsPeakAcceleration, Math.Abs(accel));
+        _settingsPeakVelocity = Math.Max(_settingsPeakVelocity, Math.Abs(_settingsVelocity));
+
+        var step = SettingsScrollMath.AdvanceSpring(_settingsOffset, _settingsVelocity, target, max, dtSec);
+        _settingsRenderFrames++;
+        _settingsOffset = step.Offset;
+        _settingsVelocity = step.VelocityPerSec;
+        _settingsPeakVelocity = Math.Max(_settingsPeakVelocity, Math.Abs(_settingsVelocity));
+        ApplySettingsScrollFrame(_settingsOffset, syncBar: true);
+        UpdateSettingsNavigation(_settingsOffset);   // 每帧（含收敛帧）：分类指示跟着实际偏移走
+
+        if (step.Settled)
+        {
+            // Settled 时纯函数已返回 (target, 0)；这里再清零一次方向，下一次滚轮从静止开始。
+            LogScrollDiag($"scroll settle: source=frame frames={_settingsRenderFrames} dtMs={dtSec * 1000.0:F2} " +
+                          $"offset={_settingsOffset:F2} target={target:F2} max={max:F1} vel={_settingsVelocity:F1} " +
+                          $"peakVel={_settingsPeakVelocity:F1} peakAccel={_settingsPeakAcceleration:F0} " +
+                          $"barEchoIgnored={_settingsBarEchoIgnored}");
+            StopSettingsScrollRendering();
+            _settingsVelocity = 0;
+            _settingsWheelDirection = 0;
+        }
+    }
+
+    /// <summary>
+    /// 用户拖动滚动条：直接跟手，停掉正在跑的追踪。程序自己同步滚动条（每帧/触屏跟手/范围刷新）
+    /// 触发的 ValueChanged 由 _settingsSyncingScrollBar 挡下，绝不回写成新的滚动目标。
+    /// </summary>
     private void SettingsScrollBar_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
-        if (_settingsAnimating)
+        if (_settingsSyncingScrollBar)
         {
-            return;   // 动画自己驱动的值变化，不回灌
-        }
-
-        var max = SettingsScrollMax();
-        _settingsTarget = Math.Clamp(e.NewValue, 0, Math.Max(0, max));
-        ApplySettingsOffset(_settingsTarget, animate: false);
-    }
-
-    /// <summary>把偏移应用到内容平移 + 滚动条位置。</summary>
-    private void ApplySettingsOffset(double offset, bool animate)
-    {
-        _settingsTarget = offset;
-        var to = -offset;
-
-        if (!animate || Math.Abs(SettingsTranslate.Y - to) < 0.5)
-        {
-            _settingsAnimTimer?.Stop();
-            _settingsAnimating = false;
-            SettingsTranslate.Y = to;
-            SyncSettingsScrollBar(offset);
+            _settingsBarEchoIgnored++;   // 程序同步滚动条的回声：只计数，不回灌
             return;
         }
 
-        _settingsAnimTimer?.Stop();
-
-        // 用 XAML 的 DoubleAnimation（渲染层插值）代替 UI 线程定时器逐帧 set
-        var duration = Math.Clamp(160.0 + Math.Abs(to - SettingsTranslate.Y) * 0.35, 160, 300);
-        var easing = new Microsoft.UI.Xaml.Media.Animation.CubicEase
+        if (_refreshingSettingsRange)
         {
-            EasingMode = Microsoft.UI.Xaml.Media.Animation.EasingMode.EaseOut,
-        };
-
-        var sb = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
-
-        // 1) 内容平移
-        // 不设 From：让动画系统从属性当前值接续（动画值不写回属性，
-        // 设 From = SettingsTranslate.Y 拿到的是上一段动画的终点，快速反向时会先跳回去再滑）
-        var slide = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
-        {
-            To = to,
-            Duration = new Duration(TimeSpan.FromMilliseconds(duration)),
-            EasingFunction = easing,
-            EnableDependentAnimation = true,     // TranslateTransform.Y 属于依赖动画
-        };
-        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(slide, SettingsTranslate);
-        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(slide, "Y");
-        sb.Children.Add(slide);
-
-        // 2) 滚动条滑块同步动画（否则滚动条只在收尾时跳一下）
-        var barTo = Math.Clamp(offset, 0, Math.Max(0, SettingsScrollBar.Maximum));
-        if (Math.Abs(SettingsScrollBar.Value - barTo) > 0.5)
-        {
-            var bar = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
-            {
-                To = barTo,
-                Duration = new Duration(TimeSpan.FromMilliseconds(duration)),
-                EasingFunction = easing,
-                EnableDependentAnimation = true,   // RangeBase.Value 也是依赖属性
-            };
-            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(bar, SettingsScrollBar);
-            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(bar, "Value");
-            sb.Children.Add(bar);
+            return;   // 范围刷新过程中控件对值的钳制/初始化，不是用户拖动
         }
 
-        _settingsAnimating = true;
-        sb.Completed += (_, _) =>
+        if (Math.Abs(e.NewValue - _settingsOffset) < 0.01)
         {
-            _settingsAnimating = false;
-            SettingsTranslate.Y = to;
-            SyncSettingsScrollBar(offset);
-        };
-        sb.Begin();
+            _settingsBarEchoIgnored++;   // 值就是程序刚写过去的当前偏移：迟到的回声，仍不回灌
+            return;
+        }
+
+        var max = Math.Max(0, SettingsScrollMax());
+        var value = Math.Clamp(e.NewValue, 0, max);
+        if (Math.Abs(value - _settingsOffset) < 0.01 && Math.Abs(value - _settingsTarget) < 0.01)
+        {
+            return;   // 值没实质变化：不打断追踪，也不刷日志
+        }
+
+        StopSettingsScroll("bar-drag");
+        _settingsWheelDirection = 0;
+        _settingsOffset = value;
+        _settingsTarget = value;
+        SettingsTranslate.Y = -value;
+        UpdateSettingsNavigation(value);   // 用户拖动滚动条：分类指示立即跟随
+        LogScrollDiag($"scroll bar: source=bar value={e.NewValue:F1} offset={value:F1} max={max:F1}");
     }
 
-    private void SettingsAnimStep()
+    /// <summary>把当前偏移写到内容平移与滚动条；写滚动条期间置同步标志，阻止 ValueChanged 回灌成输入。</summary>
+    private void ApplySettingsScrollFrame(double offset, bool syncBar)
     {
-        // 已改为 Storyboard 驱动，保留空实现防止旧调用点报错
-    }
+        SettingsTranslate.Y = -offset;
+        if (!syncBar)
+        {
+            return;
+        }
 
-    private void SyncSettingsScrollBar(double offset)
-    {
+        var barValue = Math.Clamp(offset, 0, Math.Max(0, SettingsScrollBar.Maximum));
+        if (Math.Abs(SettingsScrollBar.Value - barValue) < 0.0001)
+        {
+            return;
+        }
+
+        _settingsSyncingScrollBar = true;
         try
         {
-            _settingsAnimating = true;   // 防止 ValueChanged 回灌
-            SettingsScrollBar.Value = Math.Clamp(offset, 0, Math.Max(0, SettingsScrollBar.Maximum));
+            SettingsScrollBar.Value = barValue;
         }
         catch
         {
+            // 关闭/卸载过程中控件可能已不可用，忽略
         }
         finally
         {
-            _settingsAnimating = _settingsAnimTimer?.IsEnabled == true;
+            _settingsSyncingScrollBar = false;
         }
     }
 
@@ -4234,6 +4646,10 @@ public sealed partial class MainWindow : Window
         if (outgoing is not null && !ReferenceEquals(outgoing, incoming))
         {
             outgoing.Visibility = Visibility.Collapsed;
+            if (ReferenceEquals(outgoing, SettingsHost))
+            {
+                StopSettingsScroll("page-hidden");   // 离开设置页：卸载渲染回调，不留后台空转
+            }
         }
 
         _activePage = incoming;
@@ -4323,7 +4739,7 @@ public sealed partial class MainWindow : Window
             var showAbout = tag == "about";
 
             // 从侧边栏切页时退出主机详情页
-            _currentHost = null;
+            ClearHostPageContext();
             HostPage.Visibility = Visibility.Collapsed;
 
             var incomingPage = showSettings ? (FrameworkElement)SettingsHost

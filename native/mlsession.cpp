@@ -11,8 +11,15 @@
 //       返回 0 成功；-2 证书读不到；-3 私钥读不到；-4 证书/私钥不匹配；-10 网络初始化失败
 //   int  MS_Status(char* stage, int stageLen);
 //       把中文阶段名写进 stage；返回值 0=空闲/已停止 1=正在建立 2=串流中 -1=失败
-//   int  MS_Start(const char* host, int width, int height, int fps, int bitrateKbps, int appId);
-//       立即返回（不阻塞 UI）：0 已开始；-1 已经在跑；-2 没 MS_Init；-3 host 为空；-4 参数不合法
+//   int  MS_Start(const char* host, int width, int height, int fps, int bitrateKbps, int appId, int httpPort, const char* serverCertSha256);
+//       立即返回（不阻塞 UI）：0 已开始；-1 已经在跑；-2 没 MS_Init；-3 host 为空；-4 参数不合法；-5 缺证书 pin
+//       首连/手动改参：/launch、/resume 400 双向回退、/applist 404 重查均保持原行为
+//   int  MS_StartReconnect(同 MS_Start 参数);
+//       自动重连专用：立即返回；另 -6=上一轮终态不可重试/无原会话 appId。强制只对原会话 appId 做 /serverinfo+/resume，
+//       绝不 /launch、/applist 重查或 400 回退；失败原因见 MS_GetEndInfo（6=NoGame 7=Refused 8=ServiceStopped 4=Network）
+//   int  MS_GetEndInfo(int* kind, int* errorCode, int* hostNotified);
+//       独立于 g_phase/g_stage 保留最近一次结束分类：0 None 1 Graceful 2 AppExit 3 HostError 4 Network 5 Unknown
+//       6 NoGame 7 Refused 8 ServiceStopped；下一次 Start 清零；MS_Stop 不覆盖已存在的非 None 分类
 //   void MS_Stop(void);                     // 停流并等工作线程收尾
 //   int  MS_SendMouseMove(int dx, int dy);  // 0 成功；-1 还没连上
 //   int  MS_SendKey(int vk, int down, int modifiers);      // 键盘（Win32 VK）
@@ -21,7 +28,8 @@
 //   int  MS_SendMouseHScroll(int clicks);                  // 横向滚轮（Sunshine 扩展）
 //   void MS_Stats(long long* packets, long long* bytes, int* connected);   // 附加：UI 统计
 //   int  MS_GamepadIsConnected(void);                      // 手柄输入是否可用（已连接且未开始停止）
-//   void MS_GamepadSetLaunchMask(int mask);                // 启动前上报的活动手柄位图（0..3 槽）
+//   void MS_GamepadSetLaunchMask(int mask);                // 只设活动手柄位图（0..3 槽），并把手柄类型偏好清回自动
+//   void MS_GamepadSetLaunchOptions(int mask, int mode);   // 一次设置位图+类型偏好；mode 0自动 1Xbox360 2DS4 3DS5，非法回自动
 //   int  MS_GamepadArrival(int slot, int mask, int type, int buttons, int caps);  // 控制器到达
 //   int  MS_GamepadSend(int slot, int mask, int buttons, int lt, int rt, int lx, int ly, int rx, int ry);
 //   int  MS_GamepadTouch(int slot, int kind, int finger, float x, float y, float pressure);
@@ -59,9 +67,22 @@
 #include <mutex>
 #include <deque>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <chrono>
 #include <vector>
+
+// 手柄高级反馈桥（native/gamepad_effects.inl 在文件末尾 include）：这里先声明挂接点，供 InitCallbacks/清理调用。
+static void GamepadEffectsInstallCallbacks(CONNECTION_LISTENER_CALLBACKS* cb);
+static void GamepadEffectsResetAll();
+static void GamepadEffectsSyncActiveMask(int activeMask);
+
+// DS5 物理 USB 触觉 PCM（native/ds5_pcm.inl 在文件末尾 include）：按已绑定端点/主机能力门控，绝不无条件声明 ML_FF_DS5_HAPTICS_PCM。
+static bool Ds5PcmShouldEnable(void);
+static void Ds5PcmOnMlcPcmFrame(const LI_DS5_HAPTICS_PCM_FRAME* frame);
+static void Ds5PcmOnSessionStart(void);
+static void Ds5PcmOnSessionStop(void);
+static void Ds5PcmSetHostCapable(bool capable);
 
 // mlrender.cpp 里的入口：把一整个访问单元推进解码队列
 extern "C" void ML_PushPacket(const void* data, int len);
@@ -73,6 +94,8 @@ extern "C" void ML_ResetKeyFrame(void);   // mlrender.cpp：重置"等关键帧"
 extern "C" void ML_SetRenderPaused(int paused);   // mlrender.cpp：停流时让渲染线程空转
 extern "C" void ML_ReportDecodedFrame(void);   // mlrender.cpp：PyroWave 路径也计入解码帧数
 extern "C" int ML_SetHdrContent(int mode);
+// mlrender.cpp：设置 PyroWave 颜色标志（bit0=fullRange, bit1=matrix2020；负值恢复默认推断）
+extern "C" void ML_SetPyroColorFlags(int flags);
 // mlrender.cpp：查询当前显示器（DXGI_OUTPUT_DESC1）的 HDR 亮度能力，供 launch 上报亮度校准
 extern "C" int ML_GetMonitorHdrNits(float* maxNits, float* minNits, float* maxFullNits);
 
@@ -122,6 +145,30 @@ std::atomic<bool> g_busy{false};       // 工作线程活着
 std::atomic<bool> g_stop{false};       // 要求停流
 std::atomic<bool> g_connected{false};  // LiStartConnection 成功过
 
+// ---- 会话结束分类 / 重连保护（独立于会被收尾覆盖的 g_phase/g_stage；保留到下一次 Start） ----
+// kind = 0 None/Running；1 Graceful（本地 MS_Stop 且此前无终态）；2 AppExit（主机通知应用退出，error 0）；
+//        3 HostError（-100..-104 / 主机显式非 0）；4 NetworkError（明确网络错误，可重试）；
+//        5 Unknown（-1 等歧义，由上层再探测）；6 NoGame（重连时 currentgame==0 或 != 原 appId）；
+//        7 Refused（/resume 或 serverinfo 明确拒绝）；8 ServiceStopped（TCP 拒绝 / 5xx / 服务不可用）。
+enum EndKind : int
+{
+    EndNone = 0,
+    EndGraceful = 1,
+    EndAppExit = 2,
+    EndHostError = 3,
+    EndNetworkError = 4,
+    EndUnknown = 5,
+    EndNoGame = 6,
+    EndRefused = 7,
+    EndServiceStopped = 8,
+};
+
+std::mutex g_endLock;
+int g_endKind = EndNone;
+int g_endError = 0;
+int g_endHostNotified = 0;
+int g_originalAppId = 0;   // 首次/手动 MS_Start 记录的会话 appId；MS_StartReconnect 只恢复这个应用
+
 // ---- 手柄 / MLC 生命周期同步 ----
 // g_mlLock 只保护短临界区：手柄发送的“就绪检查 + MLC 入队”以及就绪标志的切换；
 // LiStartConnection / LiStopConnection 都在锁外调用，不阻塞 UI。
@@ -131,7 +178,9 @@ std::atomic<bool> g_connected{false};  // LiStartConnection 成功过
 // 锁顺序固定：g_mlLock → g_padLock。MLC 回调线程只取 g_padLock，绝不取 g_mlLock。
 std::mutex g_mlLock;
 std::atomic<bool> g_mlReady{false};    // MLC 输入流就绪（发送是否可用还要求 g_connected 且 !g_stop）
-std::atomic<int> g_launchMask{0};      // 启动前上报的活动手柄位图（SetLaunchMask，低 4 位；MS_Start 快照）
+// 启动选项打包保存：bit0..3 = 活动手柄位图，bit4..5 = 手柄类型偏好（0 自动 / 1 Xbox360 / 2 DS4 / 3 DS5）。
+// 单次原子 store / load 保证 mask 与 mode 是整体快照：MS_Start 取一次，/launch、/resume 及重试共用。
+std::atomic<int> g_launchOptions{0};
 
 // 正在用的 HTTPS socket：MS_Stop 靠 shutdown 它来打断阻塞的读
 std::atomic<SOCKET> g_httpSocket{INVALID_SOCKET};
@@ -142,6 +191,8 @@ std::atomic<long long> g_bytes{0};
 // 0=自动（H264+HEVC+AV1 里挑主机支持的），1=H264，2=HEVC，3=AV1
 int g_videoCodec = 0;
 int g_hdrMode = 0;      // 0=SDR, 1=HDR10/PQ, 2=HLG（对齐 Qt 版 hdrMode）
+std::atomic<int> g_activeVideoFormat{0};  // 当前 DrSetup 协商到的 MLC 格式
+std::atomic<int> g_hdrContentMode{-1};    // 普通流当前发布的传输函数，-1=尚未收到帧
 
 // 性能浮窗用的采样状态（只在 UI 线程的 MS_Perf 里读写）
 std::atomic<int> g_hostLatencyTenthMs{0};
@@ -221,6 +272,9 @@ static bool g_pyroTwoPlane = false;
 extern "C" __declspec(dllexport) void ML_PyroDestroyShared(void);
 extern "C" __declspec(dllexport) int ML_PyroPresentShared(void);
 
+// 上次下发的 PyroWave 颜色标志（bit0=fullRange, bit1=matrix2020）；初值 -1 确保首次合法标志（含全 0）也会写入
+static int g_pyroColorFlags = -1;
+
 static void DrCleanupPyrowave();   // 定义在后面（DrSubmitPyrowave 重建时会用到）
 
 static bool EnsurePyroCpuBuffers(int width, int height)
@@ -285,16 +339,19 @@ static int DrSetupPyrowave(int width, int height, int redrawRate)
     g_pyroFps = redrawRate;
     g_pyroClock = {};
 
-    // 内容格式初值：解码出首帧后由 pyrowave_decoder_get_color_metadata 用主机
-    // 真正的颜色契约纠正（见 DrSubmitPyrowave）。这里只是首帧之前的兜底。
+    // 内容格式初值：PyroWave 有独立颜色契约，不在这里报 HDR
     // 缓存必须一起复位：否则新会话沿用上次的 primaries/transfer，元数据“没变”
     // 就跳过更新，内容格式永远停在初值（PQ 内容被当 SDR → 画面发灰）。
     g_pyroLastTransfer = -1;
     g_pyroLastPrimaries = -1;
 
+    // PyroWave 颜色标志随会话复位，避免沿用上一会话的标志
+    g_pyroColorFlags = -1;
+
+    ML_SetPyroColorFlags(-1);
     const int pyroContentMode = (g_hdrMode != 0) ? 3 : 0;
     ML_SetHdrContent(pyroContentMode);
-    SLog("PyroWave：内容模式初值 = %d（0=SDR 1=HDR10/PQ 2=HLG 3=10bit SDR/BT.2020）", pyroContentMode);
+    SLog("PyroWave：内容模式初值 = %d（待颜色契约更新）", pyroContentMode);
 
     // 双 GPU 机器上必须让 Vulkan 和上屏 D3D11 是同一块显卡，否则共享纹理导入会失败。
     unsigned char luidBytes[8] = {};
@@ -595,22 +652,25 @@ static int DrSubmitPyrowave(PDECODE_UNIT du)
                 cm.transfer == PYROWAVE_TRANSFER_PQ ? 1 :
                 cm.transfer == PYROWAVE_TRANSFER_HLG ? 2 :
                 (cm.primaries == PYROWAVE_COLOR_PRIMARIES_BT2020 ? 3 : 0);
-
-            // 解码器在收到真正带颜色元数据的帧之前会返回默认全 0（BT.709 / SDR）。
-            // HDR 会话里直接采信它 → 把 PQ/HLG 内容当 SDR 处理 → 整屏发灰。
-            // 所以 HDR 会话下忽略这个“未就绪”的全零，保留 DrSetup 的初值，等真契约再更新。
-            const bool uninitialized = (contentMode == 0 && g_hdrMode != 0);
-
-            if ((int)cm.transfer != g_pyroLastTransfer || (int)cm.primaries != g_pyroLastPrimaries)
+            const bool uninitialized = contentMode == 0 && g_hdrMode != 0;
+            const int colorFlags =
+                (cm.range == PYROWAVE_YCBCR_FULL ? 1 : 0) |
+                (cm.transform == PYROWAVE_YCBCR_BT2020 ? 2 : 0);
+            if (!uninitialized && colorFlags != g_pyroColorFlags)
             {
-                if (!uninitialized)
-                {
-                    g_pyroLastTransfer = (int)cm.transfer;
-                    g_pyroLastPrimaries = (int)cm.primaries;
-                    SLog("PyroWave 颜色契约：primaries=%d transfer=%d transform=%d range=%d → 内容格式 %d",
-                         (int)cm.primaries, (int)cm.transfer, (int)cm.transform, (int)cm.range, contentMode);
-                    ML_SetHdrContent(contentMode);
-                }
+                g_pyroColorFlags = colorFlags;
+                ML_SetPyroColorFlags(colorFlags);
+                SLog("PyroWave 颜色标志：flags=%d (fullRange=%d, matrix2020=%d)", colorFlags,
+                     (colorFlags & 1) ? 1 : 0, (colorFlags & 2) ? 1 : 0);
+            }
+            if (!uninitialized && ((int)cm.transfer != g_pyroLastTransfer ||
+                                   (int)cm.primaries != g_pyroLastPrimaries))
+            {
+                g_pyroLastTransfer = (int)cm.transfer;
+                g_pyroLastPrimaries = (int)cm.primaries;
+                SLog("PyroWave 颜色契约：primaries=%d transfer=%d transform=%d range=%d → 内容格式 %d",
+                     (int)cm.primaries, (int)cm.transfer, (int)cm.transform, (int)cm.range, contentMode);
+                ML_SetHdrContent(contentMode);
             }
         }
     }
@@ -956,6 +1016,202 @@ void Fail(const char* fmt, ...)
     SetStage(Phase::Failed, "%s", stage.c_str());
 }
 
+// ---------------------------------------------------------------- 会话结束分类 / 重连状态
+
+// 启动前在同一临界区内完成“重连终态最终校验 + 清零”，避免与迟到的 ClConnectionTerminated 回调竞态：
+// 若检查通过后回调先写入显式主机终止，不可能被随后的清零覆盖（清零只发生在本锁内且以当时状态为准）。
+bool TryResetEndInfoForStart(bool resumeOnly, int& originalAppId)
+{
+    std::lock_guard<std::mutex> lock(g_endLock);
+    if (resumeOnly)
+    {
+        const int prevKind = g_endKind;
+        if (prevKind == EndAppExit || prevKind == EndHostError || prevKind == EndNoGame ||
+            prevKind == EndRefused || prevKind == EndServiceStopped)
+        {
+            return false;
+        }
+        if (g_originalAppId <= 0)
+        {
+            return false;
+        }
+    }
+    originalAppId = g_originalAppId;
+    g_endKind = EndNone;
+    g_endError = 0;
+    g_endHostNotified = 0;
+    return true;
+}
+
+void SetEndInfo(int kind, int errorCode, int hostNotified)
+{
+    int existingKind = EndNone;
+    bool ignored = false;
+    {
+        std::lock_guard<std::mutex> lock(g_endLock);
+        existingKind = g_endKind;
+        // 显式主机终止（AppExit / 收到 Termination 包的 HostError）优先级最高：
+        // 重连启动失败（如 LiStartConnection 失败的竞态）绝不能用 Unknown 等软错误覆盖它。
+        const bool existingExplicit = g_endKind == EndAppExit ||
+                                      (g_endKind == EndHostError && g_endHostNotified != 0);
+        if (existingExplicit)
+        {
+            ignored = true;
+        }
+        else
+        {
+            g_endKind = kind;
+            g_endError = errorCode;
+            g_endHostNotified = hostNotified;
+        }
+    }
+    if (ignored)
+    {
+        SLog("end info: 忽略软错误 kind=%d error=%d（已有显式主机终态 kind=%d）", kind, errorCode, existingKind);
+    }
+}
+
+// Winsock 错误细分（终态与重连失败共用，绝不把整个 10000..12000 段都当网络错误）：
+//   NetworkError(4)：仅明确超时/不可达/网络不可用/网络重置（可重试）；
+//   ServiceStopped(8)：WSAECONNREFUSED（服务端口拒绝，直接关不重试）；
+//   Unknown(5)：WSAECONNRESET/WSAECONNABORTED（对端复位或中止：可能是 Sunshine 重启也可能是网络，交给上层探测）；
+//   HostError(3)：WSAEINTR/非法/权限/其它非网络错误（不重试）。
+int ClassifyWinsockError(int code)
+{
+    switch (code)
+    {
+    case WSAECONNREFUSED:
+        return EndServiceStopped;
+    case WSAETIMEDOUT:
+    case WSAENETUNREACH:
+    case WSAEHOSTUNREACH:
+    case WSAEHOSTDOWN:
+    case WSAENETDOWN:
+    case WSAENETRESET:
+    case WSAHOST_NOT_FOUND:   // 名字解析失败：网络/DNS 暂不可用
+    case WSATRY_AGAIN:
+        return EndNetworkError;
+    case WSAECONNRESET:
+    case WSAECONNABORTED:
+        return EndUnknown;
+    default:
+        return EndHostError;
+    }
+}
+
+// 把 MLC 的 connectionTerminated(errorCode) 归类成独立的结束状态（不依赖日志字符串）。
+// 显式 Termination 包在 MLC 里会被归一成 0（应用退出）/ -102 / -103 / -104；
+// -1 是 ENet/控制流歧义，归 Unknown；-100/-101 是“视频流量/完整帧超时”，不等于断网，也归 Unknown（交上层探测）；
+// 10000..12999 的 Winsock 错误按具体码细分（见 ClassifyWinsockError）；<-104 的负值是主机原始 HRESULT。
+void RecordTerminationInfo(int errorCode)
+{
+    int kind = EndUnknown;
+    int hostNotified = 0;
+    if (errorCode == ML_ERROR_GRACEFUL_TERMINATION)
+    {
+        kind = EndAppExit;
+        hostNotified = 1;
+    }
+    else if (errorCode == ML_ERROR_UNEXPECTED_EARLY_TERMINATION ||
+             errorCode == ML_ERROR_PROTECTED_CONTENT ||
+             errorCode == ML_ERROR_FRAME_CONVERSION)
+    {
+        kind = EndHostError;
+        hostNotified = 1;
+    }
+    else if (errorCode == ML_ERROR_NO_VIDEO_TRAFFIC || errorCode == ML_ERROR_NO_VIDEO_FRAME)
+    {
+        kind = EndUnknown;   // 视频流量/完整帧超时：不等于断网，也不等于主机终止；交上层探测决定
+        hostNotified = 0;
+    }
+    else if (errorCode == -1)
+    {
+        kind = EndUnknown;
+    }
+    else if (errorCode >= 10000 && errorCode <= 12999)
+    {
+        kind = ClassifyWinsockError(errorCode);
+    }
+    else if (errorCode > 0)
+    {
+        kind = EndHostError;
+        hostNotified = 1;   // 主机短终止码（非 Winsock 范围）
+    }
+    else if (errorCode < ML_ERROR_FRAME_CONVERSION)
+    {
+        kind = EndHostError;
+        hostNotified = 1;   // 主机原始 HRESULT（如 0x8003xxxx）
+    }
+
+    int existingKind = EndNone;
+    int existingNotified = 0;
+    bool recorded = false;
+    {
+        std::lock_guard<std::mutex> lock(g_endLock);
+        existingKind = g_endKind;
+        existingNotified = g_endHostNotified;
+
+        // 优先级：显式主机终止（AppExit / hostNotified HostError）> 重连终态(6/7/8) > 回调的网络/未知分类 > 本地 Graceful 占位。
+        // 1) 已有显式主机终止：保留第一次记录，任何迟到回调/软错误都不覆盖。
+        // 2) 新到的是显式主机终止：覆盖任何非显式状态（含本地占位、网络/未知、软失败）。
+        // 3) 新到的是非显式（Network/Unknown）：只覆盖空/本地占位/回调查找类状态，不覆盖 6/7/8 与显式终态。
+        const bool existingExplicit = existingKind == EndAppExit ||
+                                      (existingKind == EndHostError && existingNotified != 0);
+        const bool newExplicit = kind == EndAppExit ||
+                                 (kind == EndHostError && hostNotified != 0);
+        bool keepExisting;
+        if (existingExplicit)
+        {
+            keepExisting = true;
+        }
+        else if (newExplicit)
+        {
+            keepExisting = false;
+        }
+        else if (existingKind == EndNone || existingKind == EndGraceful ||
+                 existingKind == EndNetworkError || existingKind == EndUnknown)
+        {
+            keepExisting = false;
+        }
+        else
+        {
+            keepExisting = true;   // 保留已有的 6/7/8 等更强终态
+        }
+
+        if (!keepExisting)
+        {
+            g_endKind = kind;
+            g_endError = errorCode;
+            g_endHostNotified = hostNotified;
+            recorded = true;
+        }
+    }
+    if (recorded)
+    {
+        SLog("end info: kind=%d error=%d hostNotified=%d", kind, errorCode, hostNotified);
+    }
+    else
+    {
+        SLog("end info: 忽略迟到的终止回调 error=%d（已有 kind=%d hostNotified=%d）", errorCode, existingKind, existingNotified);
+    }
+}
+
+// MS_Stop：只有此前没有任何终态（kind==0）时才记本地正常终止；绝不覆盖已有的真实中断分类。
+void RecordLocalStopIfNone()
+{
+    {
+        std::lock_guard<std::mutex> lock(g_endLock);
+        if (g_endKind != EndNone)
+        {
+            return;
+        }
+        g_endKind = EndGraceful;
+        g_endError = 0;
+        g_endHostNotified = 0;
+    }
+    SLog("end info: kind=%d（本地 MS_Stop）", EndGraceful);
+}
+
 // ---------------------------------------------------------------- 小工具
 
 std::string Trim(const std::string& s)
@@ -1092,9 +1348,32 @@ size_t FindHeaderValue(const std::string& head, const char* name)
 struct HttpResponse
 {
     int status = 0;
+    int connectError = 0;   // TCP 建连失败时的 Winsock 错误码（0 = 未建连失败/其他阶段失败）
+    bool tlsFailed = false;       // TLS 握手失败（证书校验失败之外的原因）
+    bool certVerifyFailed = false;   // 对端证书/指纹校验失败（身份问题，不可重试）
     std::string body;
     std::string error;
 };
+
+// 重连阶段 HTTPS 失败归类：
+//   HTTP 5xx → 服务不可用(8)；TCP 建连错误按具体 Winsock 码细分（拒绝→8，复位/中止→5，超时/不可达→4，其它非网络→3 不重试）；
+//   证书/指纹/TLS 握手等身份问题 → 明确拒绝(7)；网络读/写失败 → 网络错误(4)，可继续有限重试。
+int ClassifyHttpFailure(const HttpResponse& resp)
+{
+    if (resp.status >= 500)
+    {
+        return EndServiceStopped;
+    }
+    if (resp.connectError != 0)
+    {
+        return ClassifyWinsockError(resp.connectError);
+    }
+    if (resp.certVerifyFailed || resp.tlsFailed)
+    {
+        return EndRefused;
+    }
+    return EndNetworkError;
+}
 
 // 统一的"真实状态码 + 错误说明"：优先 XML 里的，其次 HTTP 状态行
 int ResponseStatus(const HttpResponse& resp, std::string& message)
@@ -1110,9 +1389,14 @@ int ResponseStatus(const HttpResponse& resp, std::string& message)
 
 // 建连：IPv4 优先（主机名常常同时解析出 IPv6 链路本地地址，直接连它要白等 20 秒超时），
 // 非阻塞 connect + select，单个地址最多等 timeoutMs。
-bool ConnectSocket(const std::string& host, int port, int timeoutMs, SOCKET& outSock)
+// outLastError（可空）：失败时返回最后一个 Winsock 错误码，供重连时区分“服务端口拒绝”与网络不可达。
+bool ConnectSocket(const std::string& host, int port, int timeoutMs, SOCKET& outSock, int* outLastError = nullptr)
 {
     outSock = INVALID_SOCKET;
+    if (outLastError)
+    {
+        *outLastError = 0;
+    }
 
     addrinfo hints = {};
     hints.ai_family = AF_UNSPEC;
@@ -1125,6 +1409,10 @@ bool ConnectSocket(const std::string& host, int port, int timeoutMs, SOCKET& out
     addrinfo* addrs = nullptr;
     if (getaddrinfo(host.c_str(), portText, &hints, &addrs) != 0 || !addrs)
     {
+        if (outLastError)
+        {
+            *outLastError = WSAHOST_NOT_FOUND;   // 名字解析失败：按网络问题处理
+        }
         return false;
     }
 
@@ -1138,11 +1426,13 @@ bool ConnectSocket(const std::string& host, int port, int timeoutMs, SOCKET& out
         if (ai->ai_family != AF_INET) { ordered.push_back(ai); }
     }
 
+    int lastError = 0;
     for (addrinfo* ai : ordered)
     {
         SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (s == INVALID_SOCKET)
         {
+            lastError = WSAGetLastError();
             continue;
         }
 
@@ -1154,22 +1444,43 @@ bool ConnectSocket(const std::string& host, int port, int timeoutMs, SOCKET& out
         {
             connected = true;
         }
-        else if (WSAGetLastError() == WSAEWOULDBLOCK)
+        else
         {
-            fd_set writable;
-            FD_ZERO(&writable);
-            FD_SET(s, &writable);
-
-            timeval tv = {};
-            tv.tv_sec = timeoutMs / 1000;
-            tv.tv_usec = (timeoutMs % 1000) * 1000;
-
-            if (select(0, nullptr, &writable, nullptr, &tv) > 0)
+            const int immediateError = WSAGetLastError();
+            if (immediateError == WSAEWOULDBLOCK)
             {
-                int socketError = 0;
-                int len = (int)sizeof(socketError);
-                getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&socketError, &len);
-                connected = (socketError == 0);
+                fd_set writable;
+                FD_ZERO(&writable);
+                FD_SET(s, &writable);
+
+                timeval tv = {};
+                tv.tv_sec = timeoutMs / 1000;
+                tv.tv_usec = (timeoutMs % 1000) * 1000;
+
+                const int ready = select(0, nullptr, &writable, nullptr, &tv);
+                if (ready > 0)
+                {
+                    int socketError = 0;
+                    int len = (int)sizeof(socketError);
+                    getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&socketError, &len);
+                    connected = (socketError == 0);
+                    if (!connected)
+                    {
+                        lastError = socketError != 0 ? socketError : WSAECONNREFUSED;
+                    }
+                }
+                else if (ready == 0)
+                {
+                    lastError = WSAETIMEDOUT;
+                }
+                else
+                {
+                    lastError = WSAGetLastError();
+                }
+            }
+            else
+            {
+                lastError = immediateError;
             }
         }
 
@@ -1185,6 +1496,10 @@ bool ConnectSocket(const std::string& host, int port, int timeoutMs, SOCKET& out
     }
 
     freeaddrinfo(addrs);
+    if (outSock == INVALID_SOCKET && outLastError)
+    {
+        *outLastError = lastError != 0 ? lastError : WSAETIMEDOUT;
+    }
     return outSock != INVALID_SOCKET;
 }
 
@@ -1203,9 +1518,12 @@ bool HttpsGet(const std::string& host, const std::string& target, int timeoutMs,
     // --- 建连 ---
     SOCKET sock = INVALID_SOCKET;
     const int connectTimeoutMs = timeoutMs < 10000 ? timeoutMs : 10000;
-    if (!ConnectSocket(host, g_httpsPort, connectTimeoutMs, sock))
+    int connectError = 0;
+    if (!ConnectSocket(host, g_httpsPort, connectTimeoutMs, sock, &connectError))
     {
-        out.error = "连不上 " + host + ":" + std::to_string(g_httpsPort);
+        out.connectError = connectError;
+        out.error = "连不上 " + host + ":" + std::to_string(g_httpsPort) +
+                    "（WSA=" + std::to_string(connectError) + "）";
         return false;
     }
 
@@ -1236,7 +1554,17 @@ bool HttpsGet(const std::string& host, const std::string& target, int timeoutMs,
     bool ok = (SSL_connect(ssl) == 1);
     if (!ok)
     {
-        out.error = "TLS 握手失败：" + SslErrorText();
+        out.tlsFailed = true;
+        const long verifyResult = SSL_get_verify_result(ssl);
+        if (verifyResult != X509_V_OK)
+        {
+            out.certVerifyFailed = true;   // 证书 pin 不匹配 / 对端证书校验失败：身份问题，重连时归 Refused 不重试
+            out.error = "主机证书校验失败（verify=" + std::to_string(verifyResult) + "）：" + SslErrorText();
+        }
+        else
+        {
+            out.error = "TLS 握手失败：" + SslErrorText();
+        }
     }
 
     // --- 发请求 ---
@@ -1433,6 +1761,9 @@ void ClConnectionStarted(void)
 void ClConnectionTerminated(int errorCode)
 {
     SLog("connectionTerminated: error=%d stop=%d packets=%lld", errorCode, (int)g_stop.load(), g_packets.load());
+    RecordTerminationInfo(errorCode);   // 独立保存结束分类（回调后 worker 收尾覆盖阶段也不影响）
+    Ds5PcmSetHostCapable(false);
+    Ds5PcmOnSessionStop();   // 终止通知到达即停 PCM 输出/清队列（线程安全幂等；worker 收尾后会再调一次）
     g_connected = false;
     if (errorCode == ML_ERROR_GRACEFUL_TERMINATION)
     {
@@ -1533,6 +1864,7 @@ void ClearAllPadFeedback()
         g_padSlots[i].active = false;
         ClearPadSlotLocked(g_padSlots[i]);
     }
+    GamepadEffectsResetAll();   // nav 的 .inl：清空四槽旧扳机/LED/体感请求（取自己的互斥锁，不取 g_padLock）
 }
 
 // 按本轮活动位图更新槽状态（只在持有 g_padLock 时调用）。
@@ -1558,6 +1890,7 @@ void UpdatePadActiveMask(int mask)
 {
     std::lock_guard<std::mutex> lock(g_padLock);
     ApplyPadActiveMaskLocked(mask);
+    GamepadEffectsSyncActiveMask(mask & 0xF);   // nav 的 .inl：位变化清该槽旧事件/状态（不取 g_padLock/g_mlLock）
 }
 
 // 取某槽反馈：始终写出该槽最新四值；只有自上次读取后有更新才返回 true 并清除标记。
@@ -1812,6 +2145,7 @@ int DrSetup(int videoFormat, int width, int height, int redrawRate, void* contex
     {
         g_pyroGpuSyncFailures = 0;
         g_pyroCpuFallback = false;
+        // PyroWave：每帧由 DrSubmitPyrowave 用自己的颜色契约更新 ML_SetHdrContent
         return DrSetupPyrowave(width, height, redrawRate);
     }
 
@@ -1823,6 +2157,10 @@ int DrSetup(int videoFormat, int width, int height, int redrawRate, void* contex
         SLog("mlrender 只支持 H.264 / HEVC / AV1(Main8)，主机选了 0x%X", videoFormat);
         return -1;
     }
+
+    g_activeVideoFormat.store(videoFormat);
+    g_hdrContentMode.store(-1);   // 等首帧 hdrActive 决定，避免把迟到的 HDR 元数据漏掉
+    ML_SetHdrContent(0);
 
     // 让 mlrender 换到对应解码器（H264 ↔ HEVC）
     const int rc = ML_SetVideoFormat(videoFormat);
@@ -1841,17 +2179,6 @@ int DrSetup(int videoFormat, int width, int height, int redrawRate, void* contex
     SLog("解码器已切换：%s",
          videoFormat == VIDEO_FORMAT_H264 ? "H.264" :
          videoFormat == VIDEO_FORMAT_AV1_MAIN8 ? "AV1" : "HEVC");
-
-    // 内容是否 HDR：以主机下发的 HDR 元数据为准（Main10 也可能是 SDR 内容）。
-    // 内容 SDR + HDR 交换链时必须走 SDR→PQ 转换，否则画面过曝。
-    SS_HDR_METADATA hdrMeta = {};
-    const bool hdrContent = LiGetHdrMetadata(&hdrMeta);
-    // 传内容格式而不是布尔：性能浮窗要显示 PQ / HLG
-    ML_SetHdrContent(hdrContent ? g_hdrMode : 0);
-    SLog("HDR 内容判定：%s（negotiated=%d, maxLum=%u, MaxCLL=%u）",
-         hdrContent ? "HDR" : "SDR",
-         (int)LiGetNegotiatedDynamicHdrFormat(),
-         hdrMeta.maxDisplayLuminance, hdrMeta.maxContentLightLevel);
 
     return 0;
 }
@@ -1874,6 +2201,15 @@ int DrSubmitDecodeUnit(PDECODE_UNIT du)
         g_packets.fetch_add(1);   // PyroWave 也要计入，否则 UI 认为没收到包、断线检测失效
         return DrSubmitPyrowave(du);
     }
+
+    // 普通流按每帧 du->hdrActive 更新传输函数。只有真正协商到 HEVC Main10 才允许
+    // 使用 PQ/HLG；hdrMode 是启动偏好，不能拿来给 8-bit/H.264 帧伪装 HDR 码值。
+    const int vf = g_activeVideoFormat.load();
+    const int contentMode = (vf == VIDEO_FORMAT_H265_MAIN10 && g_hdrMode != 0 && du->hdrActive)
+                                ? g_hdrMode : 0;
+    int previousMode = g_hdrContentMode.load();
+    if (contentMode != previousMode && g_hdrContentMode.compare_exchange_strong(previousMode, contentMode))
+        ML_SetHdrContent(contentMode);
 
     // 对齐 moonlight-qt：本次会话还没拿到关键帧时，非 IDR 一律退回让 MLC 重新要 IDR。
     // 把 P 帧喂给解码器会解出绿/灰块（重连后大面积绿幕的根因）。
@@ -1982,6 +2318,7 @@ void InitCallbacks()
     g_connCb.clipboardData = ClClipboardData;
     g_connCb.rumble = ClRumble;
     g_connCb.rumbleTriggers = ClRumbleTriggers;
+    GamepadEffectsInstallCallbacks(&g_connCb);   // nav 的 .inl：注册自适应扳机/LED/体感请求回调（只动这三个新回调）
 
     LiInitializeVideoCallbacks(&g_videoCb);
     g_videoCb.setup = DrSetup;
@@ -2069,8 +2406,33 @@ int ResolveAppId(const std::string& host)
 
 // ---------------------------------------------------------------- 工作线程
 
+// 手柄虚拟类型偏好 → /launch、/resume 的查询参数（Foundation Sunshine 协议扩展）。
+// 上游 gamepad_selection.h 只把显式声明的 x360/ds4/ds5 当作客户端偏好；自动识别必须完全省略
+// gamepad 参数（不能发 gamepad=auto，那会覆盖主机自己的 auto 规则/逐游戏设置）。
+// 纯函数：mode 0 自动或任何非法值都返回空串；手动模式与 mask 无关（mask=0 也照样发送）。
+// 返回值全部是字符串字面量（data() 以 NUL 结尾），可直接交给 sprintf_s 的 %s。
+constexpr std::string_view GamepadPreferenceQuery(int mode)
+{
+    switch (mode)
+    {
+    case 1: return "&gamepad=x360";
+    case 2: return "&gamepad=ds4";
+    case 3: return "&gamepad=ds5";
+    default: return "";
+    }
+}
+
+// 编译期自证序列化结果：自动必须完全省略（空串，既不是 gamepad=auto 也不是空参数）；
+// 负数/越界按自动；手动三档精确映射。这是唯一实现，C# 侧不再保留镜像函数。
+static_assert(GamepadPreferenceQuery(0).empty(), "auto mode must omit the gamepad parameter");
+static_assert(GamepadPreferenceQuery(-1).empty(), "negative mode must fall back to auto");
+static_assert(GamepadPreferenceQuery(4).empty(), "out-of-range mode must fall back to auto");
+static_assert(GamepadPreferenceQuery(1) == "&gamepad=x360", "mode 1 must be x360");
+static_assert(GamepadPreferenceQuery(2) == "&gamepad=ds4", "mode 2 must be ds4");
+static_assert(GamepadPreferenceQuery(3) == "&gamepad=ds5", "mode 3 must be ds5");
+
 void SessionThread(std::string host, int width, int height, int fps, int bitrateKbps, int appId,
-                   int launchMask)
+                   int launchMask, int gamepadMode, bool resumeOnly)
 {
     // 线程退出时统一复位标志（含所有提前 return 的分支）
     struct BusyGuard
@@ -2134,6 +2496,11 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     if (!HttpsGet(host, infoQuery, kServerInfoTimeoutMs, resp))
     {
         if (g_stop) { return; }
+        if (resumeOnly)
+        {
+            // 重连探测：TCP 被拒绝 → 服务停止不可用(8)；其余不可达/超时 → 网络错误(4) 可继续有限重试。
+            SetEndInfo(ClassifyHttpFailure(resp), resp.connectError, 0);
+        }
         Fail("%s", resp.error.c_str());
         return;
     }
@@ -2146,6 +2513,11 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     if (infoStatus != 200)
     {
         const std::string detail = infoMessage.empty() ? resp.body.substr(0, 200) : infoMessage;
+        if (resumeOnly)
+        {
+            // 服务端 5xx / 不可用 → 8；其余明确非 200 拒绝（401/403 等）→ 7；绝不回 /launch。
+            SetEndInfo(infoStatus >= 500 ? EndServiceStopped : EndRefused, infoStatus, 0);
+        }
         if (infoStatus == 401 || infoStatus == 403)
         {
             Fail("主机不认可这个客户端证书（%d：%s）——需要用这个身份重新配对", infoStatus, detail.c_str());
@@ -2167,6 +2539,10 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
 
     if (pairStatus == "0")
     {
+        if (resumeOnly)
+        {
+            SetEndInfo(EndRefused, 0, 0);
+        }
         Fail("主机报告未配对（PairStatus=0），先用同一个客户端身份完成配对");
         return;
     }
@@ -2181,17 +2557,42 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
          state.c_str(), appVersion.c_str(), gfeVersion.c_str(), codecModeSupport, pairStatus.c_str(),
          currentGame);
 
+    if (resumeOnly && currentGame != appId)
+    {
+        // 自动重连只允许恢复原会话应用：主机空闲/换应用/服务刚重启都绝不 /launch，也不恢复别的应用。
+        SetEndInfo(EndNoGame, currentGame, 0);
+        Fail("原会话应用（appid=%d）已不在主机上运行（currentgame=%d，state=%s）；重连只做 /resume，不自动启动新应用",
+             appId, currentGame, state.c_str());
+        return;
+    }
+
     if ((codecModeSupport & SCM_MASK_H264) == 0 &&
         (codecModeSupport & SCM_MASK_HEVC) == 0 &&
         (codecModeSupport & SCM_MASK_AV1) == 0)
     {
+        if (resumeOnly)
+        {
+            SetEndInfo(EndHostError, codecModeSupport, 0);
+        }
         Fail("主机不支持任何已知编码（codecModeSupport=0x%X）", codecModeSupport);
         return;
     }
 
-    // 客户端能解什么：H.264 / HEVC(Main8) / AV1(Main8)。Main10 不报——只做 NV12 上屏。
+    // 客户端可解码并上报的格式由下方分支决定：H.264、HEVC（HDR 请求时为 Main10，否则 Main8）、AV1 Main8（仅手动选择）和 PyroWave。
     int offered = 0;
     const char* wanted = "自动";
+    // 仅真正可协商到 HEVC Main10 时请求 HDR；其他编码仍可正常建立 SDR 会话。
+    int hdrRequest = g_hdrMode;
+    if (hdrRequest != 0 && g_videoCodec != 4)
+    {
+        const bool main10 = (codecModeSupport & SCM_HEVC_MAIN10) != 0;
+        if (g_videoCodec == 1 || g_videoCodec == 3 || !main10)
+        {
+            SLog("HDR 请求降级 SDR：codec=%d 主机能力=0x%X 不含可用的 HEVC Main10", g_videoCodec, codecModeSupport);
+            hdrRequest = 0;
+        }
+    }
+    sc.hdrMode = hdrRequest;
     // 每次串流前清掉 PyroWave 能力位，避免上次选过 PyroWave 的残留影响别的编码
     g_videoCb.capabilities &= ~CAPABILITY_PYROWAVE;
     switch (g_videoCodec)
@@ -2204,7 +2605,7 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
         wanted = "HEVC";
         // 对齐 Qt：HDR 时用 Main10，否则 Main8
         offered = (codecModeSupport & SCM_MASK_HEVC)
-                      ? (g_hdrMode != 0 ? VIDEO_FORMAT_H265_MAIN10 : VIDEO_FORMAT_H265)
+                      ? (hdrRequest != 0 ? VIDEO_FORMAT_H265_MAIN10 : VIDEO_FORMAT_H265)
                       : 0;
         break;
     case 3:
@@ -2223,7 +2624,7 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
         if (codecModeSupport & SCM_MASK_HEVC)
         {
             // 自动模式：HDR 时优先 Main10（主机会用 10-bit 编码），否则 Main8
-            if (g_hdrMode != 0)
+            if (hdrRequest != 0)
             {
                 offered = VIDEO_FORMAT_H265_MAIN10 | VIDEO_FORMAT_H264;
             }
@@ -2239,6 +2640,10 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
 
     if (offered == 0)
     {
+        if (resumeOnly)
+        {
+            SetEndInfo(EndHostError, codecModeSupport, 0);
+        }
         Fail("主机不支持所选编码（%s，codecModeSupport=0x%X）", wanted, codecModeSupport);
         return;
     }
@@ -2289,7 +2694,7 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
         // 不传就退回 safe_defaults（1000 / 0.001 / 1000 nits），客户端显示器实际峰值
         // 与之不符时画面会发灰/偏暗。
         char hdrCaps[160] = {};
-        if (g_hdrMode != 0)
+        if (hdrRequest != 0)
         {
             float maxNits = 0.0f, minNits = 0.0f, maxFullNits = 0.0f;
             if (ML_GetMonitorHdrNits(&maxNits, &minNits, &maxFullNits))
@@ -2305,24 +2710,29 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
             }
         }
 
-        // remoteControllersBitmap / gcmap 取启动前由 GamepadBridge.SetLaunchMask 上报的
-        // 活动手柄位图快照（不写死）：前者告诉主机客户端有几个手柄，后者把客户端槽位
+        // remoteControllersBitmap / gcmap 取启动前 SetLaunchMask 或 SetLaunchOptions 快照的
+        // 活动手柄位图（低 4 位），不写死：前者告诉主机客户端有几个手柄，后者把客户端槽位
         // 1:1 映射到主机槽位，多手柄 /launch 与 /resume 走同一份掩码。
+        // 手柄类型偏好只由 mode 决定：自动（或非法）时完全省略 gamepad 参数，由上游按到达
+        // type/caps 识别；手动时本 lambda 的所有 /launch、/resume 及重试都带
+        // &gamepad=x360|ds4|ds5，即使 launchMask=0（开局没手柄）也覆盖会话中热插拔的手柄。
+        // 此处仅协商手柄类型；DS5 PCM/扳机等扩展由独立能力协商和控制回调负责。
         const int gamepadMask = launchMask & 0xF;
+        const std::string_view gamepadPref = GamepadPreferenceQuery(gamepadMode);
         sprintf_s(query,
                   "/%s?appid=%d&mode=%dx%dx%d&additionalStates=1&sops=0&clientname=MoonlightWinUI"
                   "&rikey=%s&rikeyid=%d&localAudioPlayMode=0"
-                  "&surroundAudioInfo=%d&remoteControllersBitmap=%d&gcmap=%d&gcpersist=0&hdrMode=%d%s%s",
+                  "&surroundAudioInfo=%d&remoteControllersBitmap=%d&gcmap=%d&gcpersist=0&hdrMode=%d%s%s%s",
                   verb, launchAppId, width, height, fps,
                   riKeyHex.c_str(), riKeyId,
                   SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(sc.audioConfiguration),
-                  gamepadMask, gamepadMask, g_hdrMode, hdrCaps,
+                  gamepadMask, gamepadMask, hdrRequest, hdrCaps, gamepadPref.data(),
                   LiGetLaunchUrlQueryParameters());
 
-        SLog("%s 请求 appid=%d mode=%dx%dx%d surroundAudioInfo=%d gamepadMask=0x%X hdrMode=%d%s rikey=[redacted]",
+        SLog("%s 请求 appid=%d mode=%dx%dx%d surroundAudioInfo=%d gamepadMask=0x%X hdrMode=%d%s gamepadMode=%d gamepadQuery=%s rikey=[redacted]",
              verb, launchAppId, width, height, fps,
              SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(sc.audioConfiguration),
-             gamepadMask, g_hdrMode, hdrCaps);
+             gamepadMask, hdrRequest, hdrCaps, gamepadMode, gamepadPref.empty() ? "(omitted)" : gamepadPref.data());
         const bool ok = HttpsGet(host, query, kLaunchTimeoutMs, result);
         if (!ok)
         {
@@ -2334,12 +2744,17 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
 
     const char* verb = (currentGame != 0) ? "resume" : "launch";
     int appIdUsed = appId;
+    bool appIdCorrectedByAppList = false;   // 404 后经由 /applist 纠正了 appId（原会话 appId 要记录纠正后的实际值）
 
     SetStage(Phase::Starting, "%s：请主机启动应用 %d…", verb, appId);
 
     if (!requestLaunch(verb, appId, resp))
     {
         if (g_stop) { return; }
+        if (resumeOnly)
+        {
+            SetEndInfo(ClassifyHttpFailure(resp), resp.connectError, 0);
+        }
         Fail("%s", resp.error.c_str());
         return;
     }
@@ -2349,8 +2764,9 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     std::string launchMessage;
     int launchStatus = ResponseStatus(resp, launchMessage);
 
-    // appid 猜错了（Sunshine 的 Desktop 不一定是 1）：查一次 /applist 再试
-    if (launchStatus == 404)
+    // appid 猜错了（Sunshine 的 Desktop 不一定是 1）：查一次 /applist 再试。
+    // 自动重连（resumeOnly）禁止重查 applist / 猜别的 appId，404 直接按明确拒绝处理。
+    if (!resumeOnly && launchStatus == 404)
     {
         SLog("%s 404（%s），改查 /applist", verb, redactLaunchDiagnostic(launchMessage).c_str());
         SetStage(Phase::Starting, "%s：查应用列表…", verb);
@@ -2359,6 +2775,7 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
         if (resolved > 0 && resolved != appId && !g_stop)
         {
             appIdUsed = resolved;
+            appIdCorrectedByAppList = true;
             SetStage(Phase::Starting, "%s：改用 appid=%d…", verb, resolved);
             if (!requestLaunch(verb, resolved, resp))
             {
@@ -2371,8 +2788,8 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
         }
     }
 
-    // 上一次会话没 /cancel，主机说"已有应用在跑"：改用 /resume 接管
-    if (launchStatus == 400 && strcmp(verb, "launch") == 0 && !g_stop)
+    // 上一次会话没 /cancel，主机说"已有应用在跑"：改用 /resume 接管（仅首连/手动启动；自动重连绝不走这些回退）
+    if (!resumeOnly && launchStatus == 400 && strcmp(verb, "launch") == 0 && !g_stop)
     {
         SLog("launch 400（%s），改用 /resume", redactLaunchDiagnostic(launchMessage).c_str());
         SetStage(Phase::Starting, "resume：接管已运行的应用 %d…", appIdUsed);
@@ -2383,8 +2800,8 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
             logLaunchResponse("resume", appIdUsed, resp);
         }
     }
-    // 反过来：resume 但主机上没应用了，退回 /launch
-    else if (launchStatus == 400 && strcmp(verb, "resume") == 0 && !g_stop)
+    // 反过来：resume 但主机上没应用了，退回 /launch（仅首连/手动启动；自动重连绝不回退 /launch）
+    else if (!resumeOnly && launchStatus == 400 && strcmp(verb, "resume") == 0 && !g_stop)
     {
         SLog("resume 400（%s），改回 /launch", redactLaunchDiagnostic(launchMessage).c_str());
 
@@ -2399,6 +2816,11 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     {
         const std::string detail = launchMessage.empty()
             ? redactLaunchDiagnostic(resp.body).substr(0, 200) : redactLaunchDiagnostic(launchMessage);
+        if (resumeOnly)
+        {
+            // /resume 明确非 200：5xx/服务不可用 → 8；其余（4xx 等明确拒绝）→ 7；绝不回退 /launch。
+            SetEndInfo(launchStatus >= 500 ? EndServiceStopped : EndRefused, launchStatus, 0);
+        }
         Fail("启动失败（%d）：%s", launchStatus, detail.c_str());
         return;
     }
@@ -2406,11 +2828,31 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     const std::string rtspUrl = XmlTag(resp.body, "sessionUrl0");
     if (rtspUrl.empty())
     {
+        if (resumeOnly)
+        {
+            SetEndInfo(EndRefused, launchStatus, 0);
+        }
         Fail("launch 响应里没有 sessionUrl0：%.200s", redactLaunchDiagnostic(resp.body).c_str());
         return;
     }
 
     SLog("会话地址：%s", redactLaunchDiagnostic(rtspUrl).c_str());
+
+    if (!resumeOnly)
+    {
+        // 记录“实际首连”的 appId，作为后续自动重连唯一允许 /resume 的原会话应用：
+        //   - 404 后经 /applist 纠正：用纠正后的 appIdUsed（不能只记最初请求值）；
+        //   - currentGame 非 0：本次首连走的是 /resume，实际对应主机正在运行的应用 currentGame；
+        //   - 其余：用 /launch 实际使用的 appIdUsed。
+        const int actualAppId = appIdCorrectedByAppList ? appIdUsed
+                                                         : (currentGame != 0 ? currentGame : appIdUsed);
+        {
+            std::lock_guard<std::mutex> lock(g_endLock);
+            g_originalAppId = actualAppId;
+        }
+        SLog("原会话 appId=%d（requested=%d appIdUsed=%d currentGame=%d appListCorrected=%d）",
+             actualAppId, appId, appIdUsed, currentGame, (int)appIdCorrectedByAppList);
+    }
 
     if (g_stop) { return; }
 
@@ -2430,16 +2872,34 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     {
         return;
     }
+    // DS5 物理 USB 触觉 PCM：只在 HTTPS /launch|/resume 完成之后、LiStartConnection 之前，
+    // 按“本机有已绑定且就绪的 USB DualSense/Edge 物理端点”门控决定回调是否注册（即是否向主机声明
+    // ML_FF_DS5_HAPTICS_PCM）。纯蓝牙/无设备/未就绪会话必须保持回调为 NULL，让主机走普通马达回退；
+    // 每次尝试都显式覆盖，避免上一轮的注册残留。回调内部只做有界队列复制，不取 g_padLock/g_mlLock。
+    Ds5PcmOnSessionStart();
+    g_connCb.ds5HapticsPcm = Ds5PcmShouldEnable() ? Ds5PcmOnMlcPcmFrame : nullptr;
+    g_connCb.ds5HapticsIrV2 = nullptr;   // MLC 要求物理 PCM 与模拟 IR 互斥，二者不能同时非空
+
     // LiStartConnection 不持锁：握手/建流期间 g_mlReady 仍为 false，手柄发送走快路径
     // 立即返回未连接，既不会访问尚未就绪的输入流，也不会阻塞 UI。
     const int err = LiStartConnection(&si, &sc, &g_connCb, &g_videoCb, &g_audioCb,
                                       nullptr, 0, nullptr, 0);
     if (err != 0)
     {
-        // LiStartConnection 的返回值就是失败的阶段号（MLC 内部已自行清理）
+        Ds5PcmSetHostCapable(false);
+        Ds5PcmOnSessionStop();
+        // LiStartConnection 的返回值就是失败的阶段号（MLC 内部已自行清理）。
+        // 重连时 /resume 已经 200，RTSP/建流失败归 Unknown（5）：上层可再探测主机状态，不直接当可重试网络错误。
+        if (resumeOnly)
+        {
+            SetEndInfo(EndUnknown, err, 0);
+        }
         Fail("LiStartConnection 失败：%s（%d）", LiGetStageName(err), err);
         return;
     }
+
+    // 连接成功：按 MLC 协商出的主机能力位通知 PCM 模块（只有具备主机能力且物理端点就绪才允许输出）。
+    Ds5PcmSetHostCapable((LiGetHostFeatureFlags() & LI_FF_DS5_HAPTICS_PCM) != 0);
     {
         // 建流成功返回后才置就绪；若返回前已收到终止（g_connected 已撤销 / g_stop 已置位）
         // 就不置，随后立即进入停止收尾。
@@ -2467,6 +2927,8 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     }
     SLog("开始收尾：LiStopConnection()");
     LiStopConnection();
+    Ds5PcmSetHostCapable(false);
+    Ds5PcmOnSessionStop();   // 停流/重连清理：清 PCM 队列、静音并撤销 advertise（幂等、非阻塞；不持 g_padLock）
     g_connected = false;
     // 停流后四槽清零并标记更新：上层下一次 TakeFeedback 取到 0 值停震，重连不残留旧反馈。
     ClearAllPadFeedback();
@@ -2501,11 +2963,13 @@ __declspec(dllexport) int MS_Init(const char* certPemPath, const char* keyPemPat
     if (!FileExists(g_certPath))
     {
         SLog("客户端证书读不到：%s", g_certPath.c_str());
+        SetEndInfo(EndRefused, -2, 0);   // 客户端身份/证书问题：归 Refused（重连时直接关，不重试）
         return -2;
     }
     if (!FileExists(g_keyPath))
     {
         SLog("客户端私钥读不到：%s", g_keyPath.c_str());
+        SetEndInfo(EndRefused, -3, 0);
         return -3;
     }
 
@@ -2545,16 +3009,19 @@ __declspec(dllexport) int MS_Init(const char* certPemPath, const char* keyPemPat
     if (SSL_CTX_use_certificate_chain_file(g_tls, g_certPath.c_str()) != 1)
     {
         SLog("加载客户端证书失败（%s）：%s", g_certPath.c_str(), SslErrorText().c_str());
+        SetEndInfo(EndRefused, -2, 0);
         return -2;
     }
     if (SSL_CTX_use_PrivateKey_file(g_tls, g_keyPath.c_str(), SSL_FILETYPE_PEM) != 1)
     {
         SLog("加载客户端私钥失败（%s）：%s", g_keyPath.c_str(), SslErrorText().c_str());
+        SetEndInfo(EndRefused, -3, 0);
         return -3;
     }
     if (SSL_CTX_check_private_key(g_tls) != 1)
     {
         SLog("证书和私钥不匹配：%s", SslErrorText().c_str());
+        SetEndInfo(EndRefused, -4, 0);
         return -4;
     }
 
@@ -2607,7 +3074,10 @@ __declspec(dllexport) void MS_SetHdrMode(int mode)
     SLog("HDR 模式：%d（0=SDR 1=HDR10/PQ 2=HLG）", mode);
 }
 
-__declspec(dllexport) int MS_Start(const char* host, int width, int height, int fps, int bitrateKbps, int appId, int httpPort, const char* serverCertSha256)
+// 首连/手动改参（resumeOnly=false）与自动重连（resumeOnly=true）共用启动流程；
+// 仅 resumeOnly 时强制只用原会话 appId 做 /resume，绝不 /launch 或回退。
+static int StartSessionCore(const char* host, int width, int height, int fps, int bitrateKbps, int appId, int httpPort,
+                            const char* serverCertSha256, bool resumeOnly)
 {
     if (g_busy)
     {
@@ -2637,6 +3107,10 @@ __declspec(dllexport) int MS_Start(const char* host, int width, int height, int 
     g_pinnedCertSha256 = (serverCertSha256 && *serverCertSha256) ? serverCertSha256 : "";
     if (g_pinnedCertSha256.empty())
     {
+        if (resumeOnly)
+        {
+            SetEndInfo(EndRefused, -5, 0);   // 身份/证书缺失：重连明确拒绝，不重试
+        }
         Fail("这台电脑没有记录主机证书指纹，无法确认对端身份，不会自动信任新指纹。请打开「配对电脑」输入同一地址（同一 HTTP 端口），按提示到主机网页输入弹出的 PIN 完成安全修复；成功后才会记录指纹，无需删除电脑");
         return -5;
     }
@@ -2658,9 +3132,19 @@ __declspec(dllexport) int MS_Start(const char* host, int width, int height, int 
         g_worker.join();
     }
 
-    // 快照启动前的活动手柄位图（SetLaunchMask）：/launch 与 /resume 的
-    // remoteControllersBitmap 和 gcmap 都用这份快照，握手期间再改 mask 不影响本轮。
-    const int launchMask = g_launchMask.load() & 0xF;
+    // 启动选项整体快照（mask + mode 一次 load）：本会话所有 /launch、/resume 及重试共用；
+    // 握手期间再调 SetLaunchOptions/SetLaunchMask 只影响下一会话，不改变本轮。
+    const int launchOptions = g_launchOptions.load();
+    const int launchMask = launchOptions & 0xF;
+    // 存储时 mode 已规范化为 0..3（非法→0 自动），两个 bit 解码即得。
+    const int gamepadMode = (launchOptions >> 4) & 0x3;
+    const std::string_view launchGamepadQuery = GamepadPreferenceQuery(gamepadMode);
+
+    const int requestedAppId = appId > 0 ? appId : 1;
+    int sessionAppId = requestedAppId;
+    // resumeOnly 的最终校验、原会话 appId 读取与结束状态清零，在下方 TryResetEndInfoForStart 的同一临界区完成。
+    // 首连/手动启动：g_originalAppId 延迟到 /launch|/resume 真正成功后，由 SessionThread 按实际应用写入
+    // （currentGame 非 0 的 /resume 或 404 后 /applist 纠正的 appId，不能只记录最初请求值）。
 
     g_stop = false;
     g_connected = false;
@@ -2673,20 +3157,79 @@ __declspec(dllexport) int MS_Start(const char* host, int width, int height, int 
     g_perfFps = 0;
     g_perfKbps = 0;
     {
+        int originalAppIdNow = 0;
+        if (!TryResetEndInfoForStart(resumeOnly, originalAppIdNow))
+        {
+            // 与迟到终止回调的竞态兜底：检查后若终态已被显式主机终止/强终态更新，不再启动自动重连。
+            SLog("MS_Start%s: 拒绝启动（上一轮终态不可重试或缺少原会话 appId）", resumeOnly ? "Reconnect" : "");
+            return -6;
+        }
+        if (resumeOnly)
+        {
+            sessionAppId = originalAppIdNow;
+            if (requestedAppId != sessionAppId)
+            {
+                SLog("MS_StartReconnect: 传入 appid=%d，与原会话 appid=%d 不同；强制只恢复原会话应用", requestedAppId, sessionAppId);
+            }
+        }
+    }
+    {
         // 重连清空：在生命周期锁内撤销就绪并把四槽清零、标记更新（上层取到 0 值停震），
         // 活跃位图与旧反馈都不带入新会话；同时把可能迟到的旧发送挡在 MLC 之外。
         std::lock_guard<std::mutex> lock(g_mlLock);
         g_mlReady = false;
         ClearAllPadFeedback();
     }
-    SLog("启动手柄位图：mask=0x%X（remoteControllersBitmap 与 gcmap 使用启动前快照）", launchMask);
+    SLog("启动手柄选项：mask=0x%X gamepadMode=%d gamepadQuery=%s（remoteControllersBitmap、gcmap 与 gamepad 使用启动前整体快照）",
+         launchMask, gamepadMode, launchGamepadQuery.empty() ? "(omitted)" : launchGamepadQuery.data());
     g_busy = true;
     SetStage(Phase::Starting, "正在建立视频会话…");
     ML_SetRenderPaused(0);
 
     g_worker = std::thread(SessionThread, std::string(host), width, height, fps, bitrateKbps,
-                           appId > 0 ? appId : 1, launchMask);
+                           sessionAppId, launchMask, gamepadMode, resumeOnly);
     return 0;
+}
+
+// 原有首连 / 手动改参数入口：行为完全不变（可 /launch、可 /applist 404 重查、可 launch↔resume 400 回退）。
+__declspec(dllexport) int MS_Start(const char* host, int width, int height, int fps, int bitrateKbps, int appId, int httpPort, const char* serverCertSha256)
+{
+    return StartSessionCore(host, width, height, fps, bitrateKbps, appId, httpPort, serverCertSha256, false);
+}
+
+// 独立的会话结束/重连失败分类：不依赖会被 worker 收尾覆盖的 g_phase/g_stage；MS_Stop 不覆盖非 None 的分类。
+__declspec(dllexport) int MS_GetEndInfo(int* kind, int* errorCode, int* hostNotified)
+{
+    std::lock_guard<std::mutex> lock(g_endLock);
+    if (kind) { *kind = g_endKind; }
+    if (errorCode) { *errorCode = g_endError; }
+    if (hostNotified) { *hostNotified = g_endHostNotified; }
+    return g_endKind;
+}
+
+// 自动重连专用入口：仅当原会话之后是“未知/网络/尚未回调（0/1/4/5）”才允许；
+// 强制只对原会话 appId 做 /serverinfo + /resume，服务重启/空闲/不同 app/明确拒绝 → 失败且不重试。
+__declspec(dllexport) int MS_StartReconnect(const char* host, int width, int height, int fps, int bitrateKbps, int appId, int httpPort, const char* serverCertSha256)
+{
+    {
+        std::lock_guard<std::mutex> lock(g_endLock);
+        const int prevKind = g_endKind;
+        if (prevKind == EndAppExit || prevKind == EndHostError || prevKind == EndNoGame ||
+            prevKind == EndRefused || prevKind == EndServiceStopped)
+        {
+            SLog("MS_StartReconnect: 拒绝（上一轮终态 kind=%d 不可重试）", prevKind);
+            return -6;
+        }
+        if (g_originalAppId <= 0)
+        {
+            SLog("MS_StartReconnect: 拒绝（没有原会话 appId）");
+            return -6;
+        }
+    }
+
+    const int rc = StartSessionCore(host, width, height, fps, bitrateKbps, appId, httpPort, serverCertSha256, true);
+    SLog("MS_StartReconnect: rc=%d host=%s appId=%d（仅 /resume，绝不 /launch）", rc, host ? host : "", appId);
+    return rc;
 }
 
 __declspec(dllexport) void MS_Stop(void)
@@ -2720,6 +3263,7 @@ __declspec(dllexport) void MS_Stop(void)
     ClearAllPadFeedback();
     g_connected = false;
     g_busy = false;
+    RecordLocalStopIfNone();   // 本地主动停止：仅当此前无任何终态时记 1=Graceful，绝不覆盖已回调的真实原因
 
     {
         std::lock_guard<std::mutex> lock(g_stateLock);
@@ -3020,9 +3564,20 @@ static bool PadInputReady()
     return g_mlReady.load() && g_connected.load() && !g_stop.load();
 }
 
+// 旧入口（保留）：只设活动手柄位图（低 4 位），mode 位写 0，把类型偏好清回自动；
+// 等价于 MS_GamepadSetLaunchOptions(mask, 0)。
 extern "C" __declspec(dllexport) void MS_GamepadSetLaunchMask(int mask)
 {
-    g_launchMask.store(mask & 0xF);
+    g_launchOptions.store(mask & 0xF);
+}
+
+// 一次设置 mask 与手柄类型偏好（单次原子 store = 整体快照）：
+// mode 0=自动、1=Xbox360、2=DualShock4、3=DualSense；其它值（负数/越界/极大）一律按自动 0 处理。
+// mask 只取低 4 位（槽 0..3）。偏好只在 /launch、/resume 查询中生效，不改变 arrival 透传的能力位。
+extern "C" __declspec(dllexport) void MS_GamepadSetLaunchOptions(int mask, int mode)
+{
+    const int normalizedMode = (mode >= 0 && mode <= 3) ? mode : 0;
+    g_launchOptions.store((mask & 0xF) | (normalizedMode << 4));
 }
 
 extern "C" __declspec(dllexport) int MS_GamepadIsConnected(void)
@@ -3114,3 +3669,11 @@ extern "C" __declspec(dllexport) int MS_GamepadTakeFeedback(int slot, int* low, 
     return TakePadFeedback(slot, low, high, left, right) ? 1 : 0;
 }
 } // extern "C"
+
+// nav 的手柄高级反馈桥（自适应扳机 / RGB LED / 体感请求与上报 / 电池上报）：文件末尾全局作用域 include。
+// 依赖前面已有的 Limelight.h、g_mlLock/g_mlReady/g_connected/g_stop、kPadSlots、PadInputReady()。
+#include "gamepad_effects.inl"
+
+// log 的 DS5 物理 USB 触觉 PCM 输出：同为文件末尾全局作用域 include；依赖 Limelight.h 的 LI_DS5_HAPTICS_PCM_FRAME /
+// LI_FF_DS5_HAPTICS_PCM 与已有 SLog。状态/锁/线程均在 .inl 内，不取 g_padLock/g_mlLock。
+#include "ds5_pcm.inl"

@@ -31,6 +31,8 @@
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.7.260224002" />
     <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
     <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
+    <!-- 应用列表两侧的渐进模糊：仅用于 Composition 的 GaussianBlurEffect，不启用 Win2D 渲染画布。 -->
+    <PackageReference Include="Microsoft.Graphics.Win2D" Version="1.3.2" />
   </ItemGroup>
 
   <!-- 直接引用 Moonlight 仓库里预编译的 SDL2，用来验证原生 DLL 互操作 -->

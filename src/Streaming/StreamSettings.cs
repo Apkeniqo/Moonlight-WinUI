@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace MoonlightWinUI;
 
@@ -63,11 +64,34 @@ public sealed class StreamSettings
     /// <summary>Qt: quitAppAfter —— 串流结束后退出应用。</summary>
     public bool QuitAfterStream { get; set; }
 
-    /// <summary>Xbox 手柄（XInput 兼容控制器）：串流时转发按键/摇杆/扳机与震动。默认开；下次串流生效。</summary>
+    /// <summary>兼容旧配置的 Xbox 手柄开关（XInput 兼容控制器）；运行时统一经 <see cref="GamepadEnabled"/> 读写。默认开。</summary>
     public bool XboxGamepadEnabled { get; set; } = true;
 
-    /// <summary>DualSense / DualShock 手柄：支持按键、摇杆、扳机、DualSense 触控板与震动回传。默认开；下次串流生效。</summary>
+    /// <summary>兼容旧配置的 DualSense / DualShock 手柄开关；运行时统一经 <see cref="GamepadEnabled"/> 读写。默认开。</summary>
     public bool DualSenseGamepadEnabled { get; set; } = true;
+
+    /// <summary>统一手柄开关：任一旧开关开启即启用所有手柄（Xbox、DualSense / DualShock），两者都关才关闭。
+    /// 不单独持久化，读取旧两值的 OR、写入同时设置旧两值；默认开，下次串流生效。</summary>
+    [JsonIgnore]
+    public bool GamepadEnabled
+    {
+        get => XboxGamepadEnabled || DualSenseGamepadEnabled;
+        set
+        {
+            XboxGamepadEnabled = value;
+            DualSenseGamepadEnabled = value;
+        }
+    }
+
+    /// <summary>旧版（1.1.80.1）的「DualSense 以 Xbox 模式串流」布尔开关，仅作为迁移来源保留：
+    /// 旧 settings.json 里为 true 时，Normalized() 会在 <see cref="VirtualGamepadMode"/> 缺失时迁移为 Xbox 360。
+    /// 新偏好 VirtualGamepadMode 一旦写入（包括显式选择自动识别）就优先，不再读这个旧字段。</summary>
+    public bool DualSenseAsXboxMode { get; set; }
+
+    /// <summary>虚拟手柄类型（<see cref="GamepadMode"/>：0 自动识别 / 1 Xbox 360 / 2 DualShock 4 / 3 DualSense）。
+    /// null = 新偏好尚未写入：仅此时按旧 DualSenseAsXboxMode 迁移；有值后始终以新偏好为准，不再反复覆盖。
+    /// 持久化；下次开始串流生效。</summary>
+    public GamepadMode? VirtualGamepadMode { get; set; }
 
     /// <summary>是否记录诊断日志（app.log / childdiag.log / native diag）。关掉可减少磁盘写入。</summary>
     /// <summary>
@@ -197,6 +221,23 @@ public sealed class StreamSettings
         BitrateKbps = Math.Clamp(BitrateKbps, 1000, 1000000);
         Codec = Math.Clamp(Codec, 0, 4);
         FileTransferMaxMb = Math.Clamp(FileTransferMaxMb, 0, 1048576);
+
+        // 手柄开关统一：旧配置只开其中一个时，任一开启即启用所有手柄，并把两个兼容字段归一为一致；
+        // 两个都关时保持关闭。只归一手柄开关，不改虚拟手柄类型。
+        var gamepadEnabled = GamepadEnabled;
+        GamepadEnabled = gamepadEnabled;
+
+        // 虚拟手柄类型：仅当新偏好缺失（旧配置升级）时才从旧布尔迁移：DualSenseAsXboxMode=true → Xbox 360，否则自动识别。
+        // 迁移后新偏好始终非 null：之后即使旧布尔仍为 true，也不会再覆盖用户显式选择的新偏好（含显式「自动识别」）。
+        if (VirtualGamepadMode is null)
+        {
+            VirtualGamepadMode = DualSenseAsXboxMode ? GamepadMode.Xbox360 : GamepadMode.Auto;
+        }
+        else if (!Enum.IsDefined(typeof(GamepadMode), VirtualGamepadMode.Value))
+        {
+            VirtualGamepadMode = GamepadMode.Auto;   // 非法值回自动识别
+        }
+
         return this;
     }
 

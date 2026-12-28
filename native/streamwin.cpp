@@ -205,6 +205,93 @@ bool g_menuDragging = false;
 bool g_menuMoved = false;
 POINT g_menuDragStart = {};
 
+// 最大化（非全屏）时，Win11 的客户区顶部可能高于标题栏按钮的实际下沿：
+// 系统把客户区向上裁短，但原生标题按钮仍按正常标题区高度绘制，底部会压进客户区。
+// 只预留二者重叠的差值；非最大化、全屏、无标题栏时为 0。视频与状态遮罩共用这个差值。
+static int GetCaptionInset(HWND hwnd, int* outCaptionBottom = nullptr, int* outNormalBottom = nullptr)
+{
+    if (outCaptionBottom) { *outCaptionBottom = 0; }
+    if (outNormalBottom) { *outNormalBottom = 0; }
+
+    if (!hwnd || g_fullscreen || !IsZoomed(hwnd))
+    {
+        return 0;
+    }
+
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if ((style & WS_CAPTION) != WS_CAPTION)
+    {
+        return 0;
+    }
+
+    RECT wr = {};
+    RECT cr = {};
+    POINT clientOrigin = { 0, 0 };
+    if (!GetWindowRect(hwnd, &wr) || !GetClientRect(hwnd, &cr) || !ClientToScreen(hwnd, &clientOrigin))
+    {
+        return 0;
+    }
+
+    const int clientH = (int)(cr.bottom - cr.top);
+    if (clientH < 2)
+    {
+        return 0;
+    }
+
+    UINT dpi = GetDpiForWindow(hwnd);
+    if (dpi == 0)
+    {
+        dpi = 96;
+    }
+
+    // 按当前 DPI 取正常标题区高度（标题文字区 + 边框 + 边框填充）。
+    // 兜底基准用工作区可见顶部，而不是带负边框的 GetWindowRect().top，
+    // 否则最大化窗口外扩的不可见边框会被重复扣掉。
+    const int captionMetric = GetSystemMetricsForDpi(SM_CYCAPTION, dpi)
+                            + GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
+                            + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+
+    int visibleTop = (int)wr.top;
+    MONITORINFO mi = { sizeof(mi) };
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi))
+    {
+        visibleTop = (int)max((int)wr.top, (int)mi.rcWork.top);
+    }
+
+    const int normalBottom = visibleTop + captionMetric;
+
+    // 优先用 DWM 返回的实际按钮下沿（window-relative → 屏幕坐标）。
+    // 某些状态下系统会把按钮下沿裁到与 clientTop 齐平，因此仍与正常标题区
+    // 指标取合理上界；无效或异常大的结果不采用，避免预留过多。
+    int captionBottom = normalBottom;
+    RECT buttons = {};
+    const HRESULT hr = DwmGetWindowAttribute(hwnd, DWMWA_CAPTION_BUTTON_BOUNDS, &buttons, sizeof(buttons));
+    if (SUCCEEDED(hr) && buttons.right > buttons.left && buttons.bottom > buttons.top &&
+        buttons.top >= 0 && buttons.bottom <= (wr.bottom - wr.top))
+    {
+        const int dwmBottom = (int)(wr.top + buttons.bottom);
+        const int slack = MulDiv(4, (int)dpi, 96);
+        if (dwmBottom > captionBottom && dwmBottom <= normalBottom + slack)
+        {
+            captionBottom = dwmBottom;
+        }
+    }
+
+    int inset = captionBottom - (int)clientOrigin.y;
+    if (inset < 0)
+    {
+        inset = 0;
+    }
+    if (inset > clientH - 2)
+    {
+        inset = clientH - 2;
+    }
+
+    if (outCaptionBottom) { *outCaptionBottom = captionBottom; }
+    if (outNormalBottom) { *outNormalBottom = normalBottom; }
+    return inset;
+}
+
 // 菜单按钮是 WS_CHILD（父窗口客户区坐标），所有位置都用客户区矩形
 bool GetMenuScreenRect(RECT* out)
 {
@@ -542,11 +629,17 @@ void ResizeVideo()
     RECT rc = {};
     GetClientRect(g_win, &rc);
 
-    const int availW = (int)max(2, (int)rc.right);
-    const int availH = (int)max(2, (int)rc.bottom);
+    int captionBottom = 0;
+    int normalCaptionBottom = 0;
+    const int captionInset = GetCaptionInset(g_win, &captionBottom, &normalCaptionBottom);
 
-    // 保持流的宽高比：比例一致时正好铺满客户区（窗口已经是直角，四角不再被裁）；
-    // 比例不一致时上下/左右留黑边。
+    const int clientW = (int)(rc.right - rc.left);
+    const int clientH = (int)(rc.bottom - rc.top);
+    const int availW = (int)max(2, clientW);
+    const int availH = (int)max(2, clientH - captionInset);
+
+    // 保持流的宽高比：比例一致时正好铺满可用内容区（最大化时顶部已让出标题栏差值）；
+    // 比例不一致时上下/左右留黑边，并在剩余区域内居中。
     int vw = availW;
     int vh = (int)((double)availW * g_aspectH / g_aspectW);
     if (vh > availH)
@@ -558,13 +651,40 @@ void ResizeVideo()
     vw = (int)max(2, vw);
     vh = (int)max(2, vh);
 
-    const int vx = (availW - vw) / 2;
-    const int vy = (availH - vh) / 2;
+    const int vx = (int)rc.left + (availW - vw) / 2;
+    const int vy = (int)rc.top + captionInset + (availH - vh) / 2;
 
     auto child = FindWindowExW(g_win, nullptr, L"MoonlightChildVideoWin32", nullptr);
     if (child)
     {
         SetWindowPos(child, nullptr, vx, vy, vw, vh, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    // 布局诊断：只在最大化存在顶部预留、或刚从该状态恢复，且预留/尺寸变化时记一条，避免刷屏。
+    static int s_lastCaptionInset = 0;
+    static UINT s_lastCaptionDpi = 0;
+    static int s_lastCaptionClientW = 0;
+    static int s_lastCaptionClientH = 0;
+    if (captionInset > 0 || s_lastCaptionInset > 0)
+    {
+        const UINT captionDpi = GetDpiForWindow(g_win);
+        if (captionInset != s_lastCaptionInset || captionDpi != s_lastCaptionDpi ||
+            clientW != s_lastCaptionClientW || clientH != s_lastCaptionClientH)
+        {
+            RECT wr = {};
+            POINT origin = { 0, 0 };
+            GetWindowRect(g_win, &wr);
+            ClientToScreen(g_win, &origin);
+            Diag("视频布局: zoom=%d fullscreen=%d dpi=%u window=%d,%d,%d,%d client=%dx%d origin=%d,%d captionBottom=%d normalBottom=%d inset=%d video=%dx%d@%d,%d",
+                 IsZoomed(g_win) ? 1 : 0, g_fullscreen ? 1 : 0, captionDpi,
+                 (int)wr.left, (int)wr.top, (int)(wr.right - wr.left), (int)(wr.bottom - wr.top),
+                 clientW, clientH, (int)origin.x, (int)origin.y,
+                 captionBottom, normalCaptionBottom, captionInset, vw, vh, vx, vy);
+            s_lastCaptionInset = captionInset;
+            s_lastCaptionDpi = captionDpi;
+            s_lastCaptionClientW = clientW;
+            s_lastCaptionClientH = clientH;
+        }
     }
 
     UpdateFixedVideoSize();
@@ -1220,7 +1340,8 @@ static void LayoutStatusOverlay()
     GetClientRect(g_win, &cr);
 
     const int w = cr.right - cr.left;
-    const int h = cr.bottom - cr.top;
+    const int inset = GetCaptionInset(g_win);
+    const int h = (cr.bottom - cr.top) - inset;
 
     // 窗口最小化/还没布局时客户区为 0：此时别把遮罩缩成 0 尺寸（否则看着就像"没有遮罩"）
     if (w < 4 || h < 4)
@@ -1228,8 +1349,9 @@ static void LayoutStatusOverlay()
         return;
     }
 
-    // 子窗口坐标相对父客户区；HWND_TOP 遮罩压在视频子窗口之上
-    SetWindowPos(g_statusWin, HWND_TOP, 0, 0, w, h,
+    // 子窗口坐标相对父客户区；HWND_TOP 遮罩压在视频子窗口之上。
+    // 最大化时从标题栏按钮下沿开始，避免半透明遮罩压暗按钮底部。
+    SetWindowPos(g_statusWin, HWND_TOP, cr.left, cr.top + inset, w, h,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_statusWin, nullptr, TRUE);
 }

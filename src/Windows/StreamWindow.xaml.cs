@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net.Sockets;
 using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
@@ -56,12 +57,15 @@ public sealed partial class StreamWindow : Window
 
     public bool QuitAfterStream => _settings.QuitAfterStream;
 
+    /// <summary>true = 本会话使用预设快照：临时调整只在内存生效，不写回全局 settings.json，也不跟随全局串流参数。</summary>
+    internal bool UsesPreset { get; }
+
     private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
     private int _videoFrames;
     private double _lastVideoReport = -1;
     private bool _isActive = true;
 
-    public StreamWindow(string host, bool demo, StreamSettings settings, int appId = 1, string? appTitle = null)
+    public StreamWindow(string host, bool demo, StreamSettings settings, int appId = 1, string? appTitle = null, bool usesPreset = false)
     {
         InitializeComponent();
 
@@ -73,6 +77,13 @@ public sealed partial class StreamWindow : Window
         StreamSettings.Saved += OnSettingsSaved;
         _appId = appId;
         _appTitle = appTitle;
+        UsesPreset = usesPreset;
+
+        // 演示流不启用手柄：清掉上一会话可能留在原生层的手动虚拟手柄类型偏好
+        if (_demo)
+        {
+            ClearGamepadLaunchPreference("demo");
+        }
 
         // 和主界面同一套窗口材质 + 自绘标题栏（内容延伸到标题栏，材质才铺得满）
         SystemBackdrop = new MicaBackdrop();
@@ -621,6 +632,13 @@ public sealed partial class StreamWindow : Window
     private const int StallMs = 1500;     // 多久没有新包就判定断线（不等 MLC 的 TCP 超时）
     private bool _gaveUpReconnect;
     private const int MaxReconnectAttempts = 5;
+    private const int HostProbeTimeoutMs = 1500;    // 主动探测：TCP 连接超时（超时=网络失联证据）
+    private const int StallProbeIntervalMs = 5000;   // 视频包停滞时的静默探测冷却：避免每拍都查主机
+    private bool _unknownProbeRunning;    // 未分类中断/停滞的主机状态探测进行中（同一时刻只允许一个）
+    private int _unknownProbeToken;       // 探测/关闭代次：关闭或新会话开始后作废在途探测结果
+    private int _streamEpoch;             // 会话生命周期代次：首连/重启/重连/终态关闭时递增
+    private bool _terminalCloseIssued;    // 终态关闭（含重试耗尽）已发起：防多条异步路径重复 Close/重入
+    private long _lastStallProbeTick;     // 上次停滞探测时刻（限频）
 
     private DispatcherTimer? _panelFollowTimer;   // 面板打开期间跟随串流窗口移动
     private RectInt32 _panelAnchor;
@@ -870,7 +888,7 @@ public sealed partial class StreamWindow : Window
             if (error is null)
             {
                 _settings.BitrateKbps = kbps;
-                _settings.Save();
+                SaveSessionSettings();
             }
             if (_pendingBitrate != kbps) { continue; }
             _pendingBitrate = null;
@@ -905,7 +923,7 @@ public sealed partial class StreamWindow : Window
     private void ControlFullScreenButton_Click(object sender, RoutedEventArgs e)
     {
         _settings.FullScreen = !_settings.FullScreen;
-        _settings.Save();
+        SaveSessionSettings();
         ApplyWindowMode();
         UpdateFullScreenButton();
 
@@ -1005,7 +1023,7 @@ public sealed partial class StreamWindow : Window
         if (fullScreenChanged)
         {
             _settings.FullScreen = wantFullScreen;
-            _settings.Save();
+            SaveSessionSettings();
             ApplyWindowMode();
         }
 
@@ -1093,7 +1111,7 @@ public sealed partial class StreamWindow : Window
                 _settings.Width = wantWidth;
                 _settings.Height = wantHeight;
                 CancelResolutionVerification();
-                _settings.Save();
+                SaveSessionSettings();
                 UpdateTitle();
                 video.SetVideoAspect(wantWidth, wantHeight);
                 _controlWindow?.ShowResolutionStatus($"已切换至 {wantWidth} × {wantHeight}");
@@ -1152,24 +1170,182 @@ public sealed partial class StreamWindow : Window
         await stop;
     }
 
-    private async Task<int> StartAfterStopAsync(VideoSurface video)
+    /// <summary>
+    /// 致命的输出/渲染失败统一出口：只提示一次，置 _closed 后走现有 Close/Closed 清理流程；
+    /// 同时停掉看门狗/超时/阶段计时并作废在途探测与重连，绝不启动、重连或重试。
+    /// </summary>
+    private void CloseForFatal(string source, string title, string message, string detail)
     {
-        video.SetHdrOutput(_settings.HdrMode != 0);
+        if (_closed || _terminalCloseIssued || _endingRemoteApp)
+        {
+            return;
+        }
+
+        _terminalCloseIssued = true;
+        _streamEpoch++;
+        _unknownProbeToken++;
+        _connWatch?.Stop();
+        _connectTimeoutTimer?.Stop();
+        _stageTimer?.Stop();
+        _idrTimer?.Stop();
+        if (_overlayVisible)
+        {
+            HideReconnectOverlay();
+        }
+        else
+        {
+            ReconnectRing.IsActive = false;
+        }
+
+        ChildDiag($"fatal: 安全结束串流（不自动重连/不重启） source={source} detail={detail} " +
+                  $"attempts={_reconnectAttempts} reconnecting={_reconnecting} restarting={_restarting}");
+        _closed = true;   // 先置位：同步/异步续体、看门狗、重启和重连路径立即退出，避免任何重新起流
+        try
+        {
+            _video?.ShowWindowError(title, message);
+        }
+        catch (Exception ex)
+        {
+            ChildDiag($"fatal: 错误提示失败：{ex.Message}");
+        }
+
+        try { Close(); } catch (Exception ex) { ChildDiag($"fatal: 关窗异常 {ex.Message}"); }
+    }
+
+    /// <summary>运行中 D3D 设备丢失（含 Win32 顶层窗口路径）：看门狗早期与渲染入口共用，只提示/关窗一次，不自动重连。</summary>
+    private bool CheckDeviceLostAndAbort(VideoSurface video)
+    {
+        if (_deviceLostReported)
+        {
+            return true;
+        }
+
+        if (_closed || _terminalCloseIssued)
+        {
+            return true;
+        }
+
+        bool lost;
+        try { lost = video.IsDeviceLost(); }
+        catch { lost = false; }
+        if (!lost)
+        {
+            return false;
+        }
+
+        _deviceLostReported = true;
+        ChildDiag("D3D 设备丢失，画面无法继续，提示用户关闭后重新进入（不自动重连/不重启）");
+        CloseForFatal("device-lost", "显卡设备丢失",
+            "显卡设备丢失（可能被驱动重置），本次串流已结束，请关闭后重新进入。",
+            "ML_IsDeviceLost=1");
+        return true;
+    }
+
+    /// <summary>
+    /// 在 UI 线程准备本次会话的 HDR 输出：只降级本次会话的实际模式，从不写持久偏好 _settings.HdrMode。
+    /// 0=成功（可能降级 SDR）；1=成功降级 SDR；负数/其它值=失败，复用 CloseForFatal 安全关窗且不启动/重试。
+    /// preferredHdrMode：首连/手动重启传持久偏好 _settings.HdrMode；自动重连传原会话实际模式 _sessionHdrMode。
+    /// </summary>
+    private HdrStartDecision PrepareHdrForStart(VideoSurface video, int preferredHdrMode)
+    {
+        var preferred = HdrSessionPolicy.NormalizePreference(preferredHdrMode);
+        var canRequestHdr = HdrSessionPolicy.CanRequestHdr(_useChildVideo, _useWin32Stream, _settings.Codec);
+        var requestHdr = canRequestHdr && preferred != HdrSessionPolicy.SdrMode;
+
+        var result = video.SetHdrOutput(requestHdr);
+        bool? actual = null;
+        if (requestHdr && result == 0)
+        {
+            actual = video.GetHdrOutputEnabled();
+        }
+
+        var decision = HdrSessionPolicy.DecideAfterOutputSet(preferred, requestHdr, result, actual);
+        int? reconcileResult = null;
+        if (decision.Action == HdrStartAction.ReconcileSdr)
+        {
+            ChildDiag($"HDR：SetHdrOutput(1) 返回 0，但实际输出未启用 HDR（ML_GetHdrOutput=0），本地收口为 SDR（pref={preferred}，持久偏好不变）");
+            reconcileResult = video.SetHdrOutput(false);
+            decision = HdrSessionPolicy.DecideAfterSdrReconcile(preferred, reconcileResult.Value);
+        }
+
+        if (decision.Action == HdrStartAction.CloseWithoutStart)
+        {
+            ChildDiag($"HDR：输出准备失败 rc={result} reconcileRc={(reconcileResult.HasValue ? reconcileResult.Value.ToString() : "n/a")} " +
+                      $"pref={preferred} requestHdr={requestHdr} child={_useChildVideo} win32={_useWin32Stream} codec={_settings.Codec} " +
+                      $"reason={decision.Reason}，安全关窗，不启动/不重试");
+            CloseForFatal("hdr-output-init", "显卡输出初始化失败",
+                "无法启用或切换显卡输出，本次串流未启动。请检查显卡驱动、显示器 HDR 设置，或关闭 HDR 后重试。",
+                $"requestHdr={requestHdr} rc={result} reconcileRc={(reconcileResult.HasValue ? reconcileResult.Value.ToString() : "n/a")} reason={decision.Reason}");
+            return decision;
+        }
+
+        _sessionHdrMode = decision.EffectiveHdrMode;   // 只更新本会话实际模式；持久偏好 _settings.HdrMode 保持不变
+        var actualText = actual.HasValue ? (actual.Value ? "1" : "0") : "unknown";
+        ChildDiag($"HDR：本次会话实际模式={_sessionHdrMode}（pref={preferred} requestHdr={requestHdr} rc={result} actual={actualText} " +
+                  $"reconcileRc={(reconcileResult.HasValue ? reconcileResult.Value.ToString() : "n/a")} reason={decision.Reason}，持久偏好不变）");
+
+        if (decision.NotifySdrFallback && preferred != HdrSessionPolicy.SdrMode)
+        {
+            var message = canRequestHdr
+                ? "当前显示输出无法启用 HDR，本次串流使用 SDR（HDR 偏好已保留）"
+                : "当前编码或窗口模式仅支持 SDR，本次使用 SDR（HDR 偏好已保留）";
+            try { video.SetToast(message, 4000); } catch { }
+        }
+        return decision;
+    }
+
+    /// <summary>Win32 串流窗口创建前预选要创建的交换链格式；负返回/未知返回必须安全关窗，不继续建窗/起流。</summary>
+    private bool PreselectHdrForStreamWindow(VideoSurface video)
+    {
+        var preferred = HdrSessionPolicy.NormalizePreference(_settings.HdrMode);
+        var canRequestHdr = HdrSessionPolicy.CanRequestHdr(_useChildVideo, _useWin32Stream, _settings.Codec);
+        var requestHdr = canRequestHdr && preferred != HdrSessionPolicy.SdrMode;
+        var result = video.SetHdrOutput(requestHdr);
+        if (HdrSessionPolicy.ClassifyOutputResult(result) == HdrOutputCallResult.Failed)
+        {
+            ChildDiag($"HDR：建窗前 SetHdrOutput({(requestHdr ? 1 : 0)}) 返回 {result}（pref={preferred}），安全关窗，不创建/不启动/不重试");
+            CloseForFatal("hdr-output-preselect", "显卡输出初始化失败",
+                "无法初始化显卡输出，本次串流未启动。请检查显卡驱动、显示器 HDR 设置，或关闭 HDR 后重试。",
+                $"requestHdr={requestHdr} rc={result}");
+            return false;
+        }
+
+        ChildDiag($"HDR：建窗前预选输出 requestHdr={requestHdr} rc={result}（pref={preferred}）");
+        return true;
+    }
+
+    private async Task<int> StartAfterStopAsync(VideoSurface video, bool reconnect = false)
+    {
+        // 自动重连只恢复原会话的实际 HDR 模式（不能用可能刚变的持久偏好另起协商）；
+        // 首连/手动参数重启按持久偏好重新核对实际输出，仍只在本地降级本次会话。
+        var preferredHdrMode = reconnect ? _sessionHdrMode : _settings.HdrMode;
+        var hdr = PrepareHdrForStart(video, preferredHdrMode);
+        if (hdr.Action == HdrStartAction.CloseWithoutStart)
+        {
+            return HdrPrepareAbortedRc;   // CloseForFatal 已安全关窗；不再调用任何原生启动/重试
+        }
+
         var settings = _settings.Clone();
         // 重连 / 按新参数重启同样是真实 StartStream：旧会话已 Stop 完毕，在 UI 线程重新 Prepare 并下发启动位图。
-        // （调用点都在 UI 线程：RestartStreamCoreAsync / ConnectionWatchTick，await 后回到 UI 同步上下文）
+        // （调用点都在 UI 线程：RestartStreamCoreAsync / BeginReconnectAsync，await 后回到 UI 同步上下文）
+        // 自动重连只能用 StartReconnectStream（原生 MS_StartReconnect：仅 /resume 原应用，绝不 /launch）；
+        // 首连和手动改参数重启仍走正常的 StartStream（保留 /launch↔/resume 原逻辑）。
         PrepareGamepadForStart();
-        var start = Task.Run(() => video.StartStream(
-            _host, settings.Width, settings.Height, settings.Fps, settings.BitrateKbps,
-            _appId, settings.Codec, settings.HdrMode, settings.HostPort, settings.HostCertSha256));
+        var sessionHdrMode = hdr.EffectiveHdrMode;
+        var start = Task.Run(() => reconnect
+            ? video.StartReconnectStream(
+                _host, settings.Width, settings.Height, settings.Fps, settings.BitrateKbps,
+                _appId, settings.Codec, sessionHdrMode, settings.HostPort, settings.HostCertSha256)
+            : video.StartStream(
+                _host, settings.Width, settings.Height, settings.Fps, settings.BitrateKbps,
+                _appId, settings.Codec, sessionHdrMode, settings.HostPort, settings.HostCertSha256));
         _nativeSessionOperation = start;
         return await start;
     }
 
     private bool _deviceLostReported;
-    private bool _hdrFallbackTried;   // PyroWave + HDR 失败后只降级一次
-    private string _lastStage = string.Empty;
-    private long _stageStuckSince;    // 阶段开始停滞的时刻（TickCount64），0 = 没停滞
+    private int _sessionHdrMode;      // 本会话/本次重连实际使用的 HDR 模式（0=SDR 1=HDR10 2=HLG），与持久偏好 _settings.HdrMode 分离
+    private const int HdrPrepareAbortedRc = -2000;   // PrepareHdrForStart 致命失败：未调用 native 起流
 
     private async System.Threading.Tasks.Task RestartStreamAsync()
     {
@@ -1185,6 +1361,8 @@ public sealed partial class StreamWindow : Window
         }
 
         _restarting = true;
+        _streamEpoch++;              // 作废在途的 Unknown 探测结果：这是手动重启，不是自动重连
+        _unknownProbeToken++;
         InvalidateBitrateRequests();
         try
         {
@@ -1291,6 +1469,7 @@ public sealed partial class StreamWindow : Window
     private bool _lostBeforeFirstFrame;
     private bool _handshakeComplete;
     private GamepadInput? _gamepad;
+    private GamepadMode _gamepadModeForStream = GamepadMode.Auto;   // 首次构造快照：整次串流（含重连/重启）固定用这一档
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _gamepadTimer;   // UI 线程约 8ms 驱动手柄输入
     private bool _gamepadInitDone;      // 只尝试初始化一次（失败或开关全关后不再重试）
     private bool _gamepadPrepared;      // 本轮 StartStream 已 Prepare 且未 Suspend：只有此时 Tick 才被允许
@@ -1508,7 +1687,16 @@ public sealed partial class StreamWindow : Window
     // ---------------- 剪贴板同步（Sunshine 0x5508） ----------------
     // 主机 → 客户端：控制流回调入队，这里 700ms 轮询一次，写系统剪贴板。
     // 客户端 → 主机：Clipboard.ContentChanged 触发时发送。两边都记住最后处理的文本，避免回声。
-    /// <summary>设置保存后实时跟随：材质下拉框一改，正在串流的窗口立刻换材质。</summary>
+    /// <summary>保存本会话的串流参数；预设会话只在内存生效，不写回全局 settings.json。</summary>
+    private void SaveSessionSettings()
+    {
+        if (!UsesPreset)
+        {
+            _settings.Save();
+        }
+    }
+
+    /// <summary>设置保存后实时跟随：材质、日志等全局项；预设会话不覆盖自身串流参数。</summary>
     private void OnSettingsSaved(StreamSettings saved)
     {
         if (_closed)
@@ -1516,10 +1704,33 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
-        // 主窗口刚切的手柄开关要同步进本窗口的设置快照，否则本窗口随后因改码率/分辨率/全屏保存时
-        // 会用旧开关值覆盖掉主窗口的改动。已创建的 GamepadInput 实例不重建，本次串流不受影响。
-        _settings.XboxGamepadEnabled = saved.XboxGamepadEnabled;
-        _settings.DualSenseGamepadEnabled = saved.DualSenseGamepadEnabled;
+        // 全局项（不属于预设快照的串流参数）：主界面卡片行数、诊断日志。预设会话也要跟随。
+        _settings.AppCardRows = saved.AppCardRows;
+        _settings.LogDir = saved.LogDir;
+        if (_settings.EnableLogging != saved.EnableLogging)
+        {
+            _settings.EnableLogging = saved.EnableLogging;
+            try
+            {
+                _video?.SetLoggingEnabled(saved.EnableLogging);
+            }
+            catch
+            {
+            }
+        }
+
+        if (!UsesPreset)
+        {
+            // 主窗口刚切的手柄开关 / 虚拟手柄类型要同步进本窗口的设置快照，否则本窗口随后因改码率/分辨率/全屏保存时
+            // 会用旧值覆盖掉主窗口的改动。统一开关写入时同步两个兼容字段，旧配置仍可迁移。
+            // 已创建的 GamepadInput 实例与本会话快照不重建，本次串流不受影响。
+            _settings.GamepadEnabled = saved.GamepadEnabled;
+            _settings.DualSenseAsXboxMode = saved.DualSenseAsXboxMode;
+            _settings.VirtualGamepadMode = saved.VirtualGamepadMode;
+            // HdrMode 是持久偏好而非本会话实际模式：同步主窗口刚保存的偏好，避免本窗口随后保存
+            // 码率/全屏/分辨率等其它设置时把旧偏好写回磁盘；不改变 _sessionHdrMode 或当前原生输出。
+            _settings.HdrMode = saved.HdrMode;
+        }
 
         if (saved.BackdropKind == _settings.BackdropKind)
         {
@@ -1615,21 +1826,42 @@ public sealed partial class StreamWindow : Window
 
     private async void ConnectionWatchTick(object? sender, object e)
     {
-        if (_closed || _demo || _video is null || _endingRemoteApp || _reconnecting || _restarting || _gaveUpReconnect ||
-            (!_firstFrameShown && _reconnectAttempts == 0 && !_lostBeforeFirstFrame))
+        if (_closed || _demo || _video is null || _endingRemoteApp || _terminalCloseIssued)
         {
             return;
         }
 
-        // StartStream 只是启动线程，native 侧握手还要几秒：这段时间不判「断线」，
-        // 但**不能**挡住「恢复」判定（否则包回来了还要干等 8 秒才收遮罩）。
-        var inGrace = Environment.TickCount64 < _reconnectGraceUntil;
+        var video = _video;
 
+        // 看门狗是 Win32 顶层窗口路径也会经过的共享入口：设备丢失优先于终态探测/宽限期/
+        // 首帧前保护/重连与重启中的守卫，发现即只提示一次并安全关窗，绝不自动重连或重启。
+        if (CheckDeviceLostAndAbort(video))
+        {
+            return;
+        }
+
+        // 先读原生会话结束分类（独立于 MS_Status 的 Phase/stage）：
+        // 主机正常终止/主机错误/仅 resume 的终态失败优先级最高——哪怕正在宽限期、首帧前、
+        // 被 stalled 判为无包、或正在自动重连/手动重启中，也立即关窗不重试。
+        var end = video.GetEndInfo();
+        if (StreamReconnectPolicy.TryGetTerminalClose(end.Kind, out var terminalDecision))
+        {
+            CloseForTerminal(terminalDecision, end, "watch-terminal");
+            return;
+        }
+
+        if (_reconnecting || _restarting || _gaveUpReconnect)
+        {
+            return;
+        }
+
+        // StartStream 只是启动线程，native 侧握手还要几秒：宽限期不由这里提前返回，
+        // 而是交给纯逻辑判定（恢复判定不受宽限期阻挡）。
         bool connected;
         bool stalled;
         try
         {
-            var (packets, _, isConnected) = _video.StreamStats();
+            var (packets, _, isConnected) = video.StreamStats();
             connected = isConnected;
 
             // 断网时 MLC 要等 TCP 超时（约 10 秒）才报断开，先用「包数停滞」快速判定
@@ -1655,151 +1887,269 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
-        // 热切换只豁免预期的视频静默，不把它算作恢复，也不忽略明确断开。
-        if (connected && _reconnectAttempts == 0 && Environment.TickCount64 < _resolutionSwitchUntil)
-        {
-            return;
-        }
-
-        // 握手、收到压缩包都不等于这一轮已经解出画面。
-        var healthy = connected && _gotPacketsThisSession && !stalled && _video.DecodedFrames > 0;
-        if (_reconnectAttempts == 0 && healthy)
-        {
-            _wasConnected = true;
-            return;
-        }
-
-        // 只有连接仍在且连续两拍各自收到新包，才宣布恢复并重置重试额度。
-        if (_reconnectAttempts > 0 && healthy && _packetsGrew)
-        {
-            if (++_healthyTicks < 2)
-            {
-                return;
-            }
-
-            if (_overlayVisible)
-            {
-                ChildDiag($"reconnect: 已恢复连接（连续 {_healthyTicks} 拍健康）");
-
-                // 恢复时直接收遮罩 + 轻提示，不再用整屏遮罩换文案（那会闪）
-                HideReconnectOverlay();
-                HideStatus();
-                ReconnectRing.IsActive = false;
-                try { _video?.SetToast("已重新连接", 2000); } catch { }
-
-                // 重连后主机可能迟迟不发 IDR（HEVC 下表现就是一片绿/黑），主动催几次
-                StartIdrRecovery();
-            }
-
-            _wasConnected = true;
-            _reconnectAttempts = 0;
-            _reconnectGraceUntil = 0;
-            _healthyTicks = 0;
-            return;
-        }
-        _healthyTicks = 0;
-
-        // 诊断：画面没恢复时每 2 秒打一行状态（定位遮罩卡住）
-        if (_reconnectAttempts > 0 &&
-            Environment.TickCount64 - _lastWatchDiagTick > 2000)
-        {
-            _lastWatchDiagTick = Environment.TickCount64;
-            ChildDiag($"watch: connected={connected} stalled={stalled} " +
-                      $"gotPkt={_gotPacketsThisSession} pkt={_lastPackets} grew={_packetsGrew} " +
-                      $"静默={(Environment.TickCount64 - _lastPacketsTick)}ms attempts={_reconnectAttempts} " +
-                      $"healthy={healthy}");
-        }
-
-        if (inGrace)
-        {
-            return;   // 建连宽限期内不判「断线」（恢复判定在上面，不受影响）
-        }
-
-        if (!_wasConnected && !_lostBeforeFirstFrame && _reconnectAttempts == 0)
-        {
-            return;   // 还没连上过，不当作断线
-        }
-
-        // 重连后正在等首帧：这段时间不判「断线」（会循环），但 native 已经明确失败
-        // （MS_Status == -1，例如 serverinfo 连不上）时不要干等，立刻进入下一轮重试。
+        // 重连后正在等首帧时 native 仍在建立：读取原生状态供纯判定使用。
         int nativeState = 0;
         try
         {
-            nativeState = _video!.StreamStatus().State;
+            nativeState = video.StreamStatus().State;
         }
         catch
         {
         }
 
-        if (_reconnectAttempts > 0 && (nativeState == 1 || (nativeState == 2 && connected)) &&
-            _sessionStartTick > 0 && Environment.TickCount64 - _sessionStartTick < 15000)
+        var now = Environment.TickCount64;
+        var input = new ReconnectWatchInputs
+        {
+            Closed = _closed,
+            Demo = _demo,
+            EndingRemoteApp = _endingRemoteApp,
+            Reconnecting = _reconnecting,
+            Restarting = _restarting,
+            GaveUp = _gaveUpReconnect,
+            EndKind = end.Kind,
+            HostNotified = end.HostNotified,
+            Connected = connected,
+            Stalled = stalled,
+            PacketsGrew = _packetsGrew,
+            GotPacketsThisSession = _gotPacketsThisSession,
+            DecodedFrames = video.DecodedFrames,
+            NativeState = nativeState,
+            InGrace = now < _reconnectGraceUntil,
+            WasConnected = _wasConnected,
+            FirstFrameShown = _firstFrameShown,
+            LostBeforeFirstFrame = _lostBeforeFirstFrame,
+            ResolutionSwitchPending = now < _resolutionSwitchUntil,
+            SessionAgeMs = _sessionStartTick > 0 ? now - _sessionStartTick : -1,
+            Attempts = _reconnectAttempts,
+            MaxAttempts = MaxReconnectAttempts,
+            HealthyTicks = _healthyTicks,
+        };
+
+        var decision = StreamReconnectPolicy.Decide(in input);
+
+        switch (decision)
+        {
+            case ReconnectDecision.Healthy:
+                _wasConnected = true;
+                _lastStallProbeTick = 0;
+                return;
+
+            case ReconnectDecision.ReconnectHealthyTick:
+                _healthyTicks++;
+                return;
+
+            case ReconnectDecision.ReconnectRecovered:
+                _healthyTicks++;
+                if (_overlayVisible)
+                {
+                    ChildDiag($"reconnect: 已恢复连接（连续 {_healthyTicks} 拍健康）");
+
+                    // 恢复时直接收遮罩 + 轻提示，不再用整屏遮罩换文案（那会闪）
+                    HideReconnectOverlay();
+                    HideStatus();
+                    ReconnectRing.IsActive = false;
+                    try { video.SetToast("已重新连接", 2000); } catch { }
+
+                    // 重连后主机可能迟迟不发 IDR（HEVC 下表现就是一片绿/黑），主动催几次
+                    StartIdrRecovery();
+                }
+
+                _wasConnected = true;
+                _reconnectAttempts = 0;
+                _reconnectGraceUntil = 0;
+                _healthyTicks = 0;
+                _lastStallProbeTick = 0;
+                return;
+
+            case ReconnectDecision.ProbeUnknown:
+                _healthyTicks = 0;
+                if (!_unknownProbeRunning)
+                {
+                    _ = ResolveUnclassifiedDisconnectAsync(false, end.Kind, end.ErrorCode, end.HostNotified);
+                }
+                return;
+
+            case ReconnectDecision.ProbeStall:
+                _healthyTicks = 0;
+                // 单独的 1.5s 无新包不算断线（静止画面/主机暂停发送都可能）：静默探测主机状态，
+                // 限制探测频率，探测期间包恢复直接作废旧结果。绝不直接重连或关窗。
+                if (!_unknownProbeRunning && now - _lastStallProbeTick >= StallProbeIntervalMs)
+                {
+                    _lastStallProbeTick = now;
+                    _ = ResolveUnclassifiedDisconnectAsync(true, end.Kind, end.ErrorCode, end.HostNotified);
+                }
+                return;
+
+            case ReconnectDecision.BeginReconnect:
+                _healthyTicks = 0;
+                ChildDiag($"reconnect: 判定断线（网络中断，仅 resume） kind={end.Kind} error={end.ErrorCode} " +
+                          $"hostNotified={end.HostNotified} connected={connected} stalled={stalled} " +
+                          $"lastPkt={_lastPackets} 静默={(now - _lastPacketsTick)}ms state={nativeState} " +
+                          $"decoded={video.DecodedFrames} first={_firstFrameShown} beforeFirst={_lostBeforeFirstFrame}");
+                await BeginReconnectAsync($"watch:{end.Kind}");
+                return;
+
+            case ReconnectDecision.GiveUp:
+                _healthyTicks = 0;
+                ChildDiag($"reconnect: 判定断线（重试额度已用完） kind={end.Kind} error={end.ErrorCode} " +
+                          $"connected={connected} stalled={stalled} attempts={_reconnectAttempts} state={nativeState}");
+                await GiveUpReconnectAsync();
+                return;
+
+            default:
+                _healthyTicks = 0;
+                // 诊断：画面没恢复时每 2 秒打一行状态（定位遮罩卡住）
+                if (_reconnectAttempts > 0 && now - _lastWatchDiagTick > 2000)
+                {
+                    _lastWatchDiagTick = now;
+                    var healthy = connected && _gotPacketsThisSession && !stalled && video.DecodedFrames > 0;
+                    ChildDiag($"watch: connected={connected} stalled={stalled} " +
+                              $"gotPkt={_gotPacketsThisSession} pkt={_lastPackets} grew={_packetsGrew} " +
+                              $"静默={(now - _lastPacketsTick)}ms attempts={_reconnectAttempts} " +
+                              $"healthy={healthy} state={nativeState} kind={end.Kind}");
+                }
+                return;
+        }
+    }
+
+    /// <summary>
+    /// 终态关闭统一入口（主机正常终止/主机错误/重连时无原游戏/明确拒绝/服务停止/Unknown 但主机可达）：
+    /// 不重试；先隐藏重连遮罩、停止看门狗，再置 _closed 后 Close()，重复/并发调用只生效一次。
+    /// </summary>
+    private void CloseForTerminal(
+        ReconnectDecision decision,
+        (StreamEndKind Kind, int ErrorCode, bool HostNotified) end,
+        string source)
+    {
+        if (_closed || _endingRemoteApp || _terminalCloseIssued)
         {
             return;
         }
 
-        ChildDiag($"reconnect: 判定断线 connected={connected} stalled={stalled} " +
-                    $"lastPkt={_lastPackets} 静默={(Environment.TickCount64 - _lastPacketsTick)}ms " +
-                    $"state={nativeState} decoded={_video.DecodedFrames} first={_firstFrameShown} beforeFirst={_lostBeforeFirstFrame}");
+        _terminalCloseIssued = true;
+        _streamEpoch++;
+        _unknownProbeToken++;      // 作废正在等待或刚返回的主机探测结果
+        _connWatch?.Stop();
+        if (_overlayVisible)
+        {
+            HideReconnectOverlay();
+        }
+        else
+        {
+            ReconnectRing.IsActive = false;
+        }
 
-        _lostBeforeFirstFrame = false;
-        _connectTimeoutTimer?.Stop();
-        _wasConnected = false;   // 重连期间不接受"断线"判定，等宽限期过或真正连上
-        _idrTimer?.Stop();
-        _gotPacketsThisSession = false;
-        _lastPacketsTick = 0;
-        _healthyTicks = 0;
+        ChildDiag($"reconnect: 立即结束串流（不自动重试） source={source} decision={decision} " +
+                  $"kind={end.Kind} error={end.ErrorCode} hostNotified={end.HostNotified} " +
+                  $"attempts={_reconnectAttempts} reconnecting={_reconnecting} restarting={_restarting} " +
+                  $"overlay={_overlayVisible}");
+        _closed = true;   // 先置位：同步/异步重入的看门狗、重连或重启续体立即退出
+        try { Close(); } catch (Exception ex) { ChildDiag($"close: 关窗异常 {ex.Message}"); }
+    }
+
+    /// <summary>自动重连重试额度耗尽：关窗并弹一次错误提示（原逻辑保留）。</summary>
+    private async Task GiveUpReconnectAsync()
+    {
+        if (_closed || _endingRemoteApp || _gaveUpReconnect || _terminalCloseIssued)
+        {
+            return;
+        }
+
+        _terminalCloseIssued = true;
+        _gaveUpReconnect = true;
+        _streamEpoch++;
+        _unknownProbeToken++;
+        _connWatch?.Stop();
+        ChildDiag("reconnect: 超出次数，结束串流");
+
+        var host = _host;
+        var message = $"与 {host} 的连接已中断，自动重连 {MaxReconnectAttempts} 次仍未成功，串流已结束。\n"
+                    + "请检查主机是否退出 Sunshine、网络是否可达，然后重新连接。";
+
+        HideReconnectOverlay();
+        _closed = true;
+        try { Close(); } catch (Exception ex) { ChildDiag($"close: 关窗异常 {ex.Message}"); }
+        var main = MainWindow.Instance;
+        if (main is not null)
+        {
+            await main.ShowErrorAsync("串流连接中断", message);
+        }
+    }
+
+    /// <summary>
+    /// 开始一次自动重连（必须走 resume-only 的 StartReconnectStream）。调用方已确认是网络原因；
+    /// 进入时先再读一次原生终态（终止/无游戏/拒绝/服务停止优先于重连），所有 await 之后都检查
+    /// _closed/_terminalCloseIssued，避免关闭后续体重入拉起或重复 Start。
+    /// </summary>
+    private async Task BeginReconnectAsync(string reason)
+    {
+        if (_closed || _terminalCloseIssued || _demo || _endingRemoteApp || _reconnecting || _restarting ||
+            _gaveUpReconnect || _video is not { } video)
+        {
+            return;
+        }
+
         _reconnecting = true;
+        _streamEpoch++;              // 作废在途的 Unknown 探测结果
+        _unknownProbeToken++;
         InvalidateBitrateRequests();
         try
         {
+            // 真正 Stop/Start 之前再确认一次原生终态：终止/无游戏/拒绝/服务停止优先于重连。
+            var endBefore = video.GetEndInfo();
+            if (StreamReconnectPolicy.TryGetTerminalClose(endBefore.Kind, out var terminalBefore))
+            {
+                CloseForTerminal(terminalBefore, endBefore, $"before-reconnect:{reason}");
+                return;
+            }
+
             // 等第 5 次尝试也失败才退出，不能在它启动前就扣完额度。
             if (_reconnectAttempts >= MaxReconnectAttempts)
             {
-                _gaveUpReconnect = true;
-                _connWatch?.Stop();
-                ChildDiag("reconnect: 超出次数，结束串流");
-
-                var host = _host;
-                var message = $"与 {host} 的连接已中断，自动重连 {MaxReconnectAttempts} 次仍未成功，串流已结束。\n"
-                            + "请检查主机是否退出 Sunshine、网络是否可达，然后重新连接。";
-
-                HideReconnectOverlay();
-                try { Close(); } catch { }
-                var main = MainWindow.Instance;
-                if (main is not null)
-                {
-                    await main.ShowErrorAsync("串流连接中断", message);
-                }
+                await GiveUpReconnectAsync();
                 return;
             }
+
+            _lostBeforeFirstFrame = false;
+            _connectTimeoutTimer?.Stop();
+            _wasConnected = false;   // 重连期间不接受"断线"判定，等宽限期过或真正连上
+            _idrTimer?.Stop();
+            _gotPacketsThisSession = false;
+            _lastPacketsTick = 0;
+            _healthyTicks = 0;
 
             CancelResolutionVerification();
             _sessionStartTick = 0;
             _reconnectAttempts++;
-            ChildDiag($"reconnect: 第 {_reconnectAttempts} 次尝试");
+            ChildDiag($"reconnect: 第 {_reconnectAttempts} 次尝试 reason={reason}");
             // 只用整屏遮罩提示，别再叠一个 StatusOverlay 小卡片
             ShowReconnectOverlay(
                 _firstFrameShown ? $"连接中断，正在重新连接…（{_reconnectAttempts}/{MaxReconnectAttempts}）"
                                  : $"首帧前连接中断，正在重试…（{_reconnectAttempts}/{MaxReconnectAttempts}）",
                 string.Empty);
 
-            var video = _video!;
             await StopBeforeRestartAsync(video);
+            if (_closed || _terminalCloseIssued || _endingRemoteApp)
+            {
+                return;
+            }
+
             // 旧会话已退出，只给主机侧留一点收尾时间。
             await Task.Delay(150);
-            if (_closed)
+            if (_closed || _terminalCloseIssued || _endingRemoteApp)
             {
                 return;
             }
 
             _lastPackets = 0;  // MS_Start 会清零；首个有效样本必须和零比较。
-            var rc = await StartAfterStopAsync(video);
-            if (_closed)
+            // 自动重连只能用 StartReconnectStream（原生 MS_StartReconnect：仅 /resume 原应用，绝不 /launch）。
+            var rc = await StartAfterStopAsync(video, reconnect: true);
+            if (_closed || _terminalCloseIssued || _endingRemoteApp)
             {
                 return;
             }
 
-            ChildDiag($"reconnect: StartStream rc={rc}");
+            ChildDiag($"reconnect: StartReconnectStream rc={rc}");
             if (rc == 0)
             {
                 _sessionStartTick = Environment.TickCount64;
@@ -1807,9 +2157,13 @@ public sealed partial class StreamWindow : Window
             }
             else
             {
-                // native 还在收尾（g_busy / MS_Init 返回 -1）：退避再试，别快速重试打转
-                ChildDiag($"reconnect: StartStream rc={rc}，退避 2s 后继续");
+                // native 还在收尾（g_busy / MS_Init 返回 -1）或上一轮终态不允许重连：退避再看下一拍。
+                ChildDiag($"reconnect: StartReconnectStream rc={rc}，退避 2s 后继续");
                 await System.Threading.Tasks.Task.Delay(2000);
+                if (_closed || _terminalCloseIssued || _endingRemoteApp)
+                {
+                    return;
+                }
             }
 
             // 重连后主机的光标模式会重置，重新申请本地光标
@@ -1830,6 +2184,262 @@ public sealed partial class StreamWindow : Window
             _reconnecting = false;
         }
     }
+
+    /// <summary>
+    /// 未分类中断的统一主动探测（不枚举本机网卡，VPN/隧道也适用）：
+    ///  - stalledContext=false：原生 Unknown（-1 等，连接已被终止），主机可达一律保守关窗，只有超时/不可达才重试；
+    ///  - stalledContext=true：仅 1.5s 视频包停滞（可能只是静止画面），先静默探测主机；TCP 拒绝/明确无应用/明确拒绝 → 关窗，
+    ///    仍连且原应用在运行 → 继续等 MLC 终止或明确网络错误（限频再探测），真超时/不可达 → 有限重试。
+    /// 探测返回后重新校验关闭/取消/代次/探测期间包是否增长（有增长丢弃旧结果）/最新终态。
+    /// </summary>
+    private async Task ResolveUnclassifiedDisconnectAsync(bool stalledContext, StreamEndKind endKind, int endError, bool endHostNotified)
+    {
+        if (_closed || _terminalCloseIssued || _endingRemoteApp || _unknownProbeRunning ||
+            _reconnecting || _restarting || _gaveUpReconnect)
+        {
+            return;
+        }
+
+        _unknownProbeRunning = true;
+        var token = ++_unknownProbeToken;
+        var epoch = _streamEpoch;
+        var packetsAtStart = ReadPacketCount();
+        var overlayOwned = false;
+        var mode = stalledContext ? "stall" : "unknown";
+        try
+        {
+            if (stalledContext)
+            {
+                // 静止画面/主机暂停发送也可能超过 1.5s 无新包：静默探测，不覆盖画面，不直接重连或关窗。
+                ChildDiag($"reconnect: 视频包停滞（尚无原生终止分类） 静默={Environment.TickCount64 - _lastPacketsTick}ms " +
+                          $"kind={endKind} error={endError}，静默探测主机状态（间隔={StallProbeIntervalMs}ms，timeout={HostProbeTimeoutMs}ms）");
+            }
+            else
+            {
+                ChildDiag($"reconnect: 未分类中断 kind={endKind} error={endError} hostNotified={endHostNotified} " +
+                          $"主动探测主机状态（timeout={HostProbeTimeoutMs}ms）");
+                ShowReconnectOverlay("正在确认连接状态…", string.Empty);
+                overlayOwned = true;
+            }
+
+            var probe = await ProbeHostForReconnectAsync();
+
+            // 异步返回后重新检查：取消/关闭/代次变化/已进入重连或重启 → 丢弃过期结果。
+            if (_closed || _terminalCloseIssued || _endingRemoteApp || token != _unknownProbeToken ||
+                epoch != _streamEpoch || _reconnecting || _restarting || _gaveUpReconnect)
+            {
+                ChildDiag($"reconnect: 探测结果已过期丢弃 mode={mode} probe={probe} token={token}->{_unknownProbeToken} epoch={epoch}->{_streamEpoch}");
+                return;
+            }
+
+            // 探测期间视频包只要有过增长就说明旧结果已过时：丢弃，不重连也不关窗（画面可能已恢复）。
+            if (HasReceivedPacketsSince(packetsAtStart))
+            {
+                ChildDiag($"reconnect: 探测期间视频包有增长，丢弃旧结果 mode={mode} probe={probe} " +
+                          $"packetsAtStart={packetsAtStart} now={ReadPacketCount()}");
+                return;
+            }
+
+            (StreamEndKind Kind, int ErrorCode, bool HostNotified) nowEnd =
+                _video?.GetEndInfo() ?? (StreamEndKind.None, 0, false);
+            if (StreamReconnectPolicy.TryGetTerminalClose(nowEnd.Kind, out var nowTerminal))
+            {
+                // 首连的非网络初始失败（证书/身份/服务等）：保持原启动错误提示与超时关闭，不静默关窗。
+                if (nowEnd.Kind is not (StreamEndKind.AppExit or StreamEndKind.HostError) &&
+                    _reconnectAttempts == 0 && !_wasConnected && !_firstFrameShown)
+                {
+                    return;
+                }
+
+                overlayOwned = false;
+                CloseForTerminal(nowTerminal, nowEnd, $"probe-recheck:{mode}");
+                return;
+            }
+
+            if (nowEnd.Kind == StreamEndKind.Graceful)
+            {
+                return;
+            }
+
+            ReconnectDecision decision;
+            if (nowEnd.Kind == StreamEndKind.NetworkError)
+            {
+                // 探测期间原生已给出明确网络分类：按明确网络中断处理。
+                decision = _reconnectAttempts >= MaxReconnectAttempts ? ReconnectDecision.GiveUp : ReconnectDecision.BeginReconnect;
+            }
+            else if (nowEnd.Kind == StreamEndKind.Unknown && StreamReconnectPolicy.IsVideoTrafficTimeout(nowEnd.ErrorCode))
+            {
+                // -100/-101（无视频流量/完整帧超时）原生归 Unknown：不直接重试也不直接关，
+                // 探测证实原应用仍在运行才走 resume-only 有限重试。
+                decision = StreamReconnectPolicy.ResolveVideoTimeoutProbe(probe, _reconnectAttempts, MaxReconnectAttempts);
+            }
+            else if (nowEnd.Kind == StreamEndKind.Unknown || (!stalledContext && nowEnd.Kind == StreamEndKind.None))
+            {
+                decision = StreamReconnectPolicy.ResolveUnknown(probe, _reconnectAttempts, MaxReconnectAttempts);
+            }
+            else
+            {
+                decision = StreamReconnectPolicy.ResolveStallProbe(probe, _reconnectAttempts, MaxReconnectAttempts);
+            }
+
+            ChildDiag($"reconnect: 主动探测解析 mode={mode} probe={probe} endKind={nowEnd.Kind} error={nowEnd.ErrorCode} " +
+                      $"attempts={_reconnectAttempts} packetsAtStart={packetsAtStart} → {decision}");
+
+            switch (decision)
+            {
+                case ReconnectDecision.BeginReconnect:
+                    overlayOwned = false;   // BeginReconnectAsync 接手遮罩（显示重连进度）
+                    await BeginReconnectAsync($"{mode}:{probe}");
+                    break;
+
+                case ReconnectDecision.GiveUp:
+                    overlayOwned = false;
+                    await GiveUpReconnectAsync();
+                    break;
+
+                case ReconnectDecision.CloseAppExit:
+                case ReconnectDecision.CloseHostError:
+                case ReconnectDecision.CloseNoGame:
+                case ReconnectDecision.CloseRefused:
+                case ReconnectDecision.CloseServiceStopped:
+                case ReconnectDecision.CloseUnknownReachable:
+                    overlayOwned = false;
+                    CloseForTerminal(decision, nowEnd, $"{mode}:{probe}");
+                    break;
+
+                case ReconnectDecision.Wait:
+                    // 停滞探测发现主机仍连且原应用在运行：保持画面，等 MLC 终止/明确网络错误或包恢复；
+                    // 下一轮探测由看门狗冷却间隔限制。
+                    break;
+
+                default:
+                    // ProbeStall/ProbeUnknown/Ignore 等：交给下一拍看门狗（带冷却）。
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            ChildDiag($"reconnect: 主动探测异常 mode={mode} {ex.GetType().Name} {ex.Message}");
+        }
+        finally
+        {
+            if (overlayOwned && _overlayVisible && !_closed)
+            {
+                HideReconnectOverlay();
+            }
+            _unknownProbeRunning = false;
+        }
+    }
+
+    /// <summary>
+    /// 后台主机探测（不阻塞 UI）：先 TCP 连接 HTTPS 端口（超时/不可达=网络失联证据；连接被拒绝=服务已停止），
+    /// TCP 可达后再用现有客户端身份 HTTPS 查 /serverinfo 的 currentgame（不再用会混淆失败与 0 的 GetCurrentGame）。
+    /// TCP 已达后任何证书/TLS/HTTP/XML 失败都不算网络中断证据，返回 Refused/ReachableUnknown。
+    /// </summary>
+    private async Task<HostProbeOutcome> ProbeHostForReconnectAsync()
+    {
+        var host = _host;
+        var httpsPort = Math.Max(1, _settings.HostPort - 5);
+        try
+        {
+            using var tcp = new TcpClient();
+            using var cts = new System.Threading.CancellationTokenSource(HostProbeTimeoutMs);
+            try
+            {
+                await tcp.ConnectAsync(host, httpsPort, cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return HostProbeOutcome.NetworkError;   // 连接超时：网络失联证据
+            }
+            catch (SocketException ex)
+            {
+                return StreamReconnectPolicy.ClassifySocketConnectFailure(ex.SocketErrorCode);
+            }
+            catch
+            {
+                return HostProbeOutcome.Refused;        // 非网络异常（参数/地址族等）不算网络中断
+            }
+
+            if (!tcp.Connected)
+            {
+                return HostProbeOutcome.NetworkError;
+            }
+
+            // TCP 已可达：主机在线。继续用现有证书/身份查 /serverinfo（currentgame），任何失败都不算网络原因。
+            var query = Task.Run(() =>
+            {
+                try
+                {
+                    var uniqueId = CredStore.GetOrCreateUid();
+                    var target = $"/serverinfo?uniqueid={Uri.EscapeDataString(uniqueId)}&uuid={Uri.EscapeDataString(uniqueId)}&clientname={StreamClientName}";
+                    var pinned = string.IsNullOrWhiteSpace(_settings.HostCertSha256)
+                        ? null
+                        : _settings.HostCertSha256.Trim().ToLowerInvariant();
+                    if (!NativeTls.TryGet(host, httpsPort, target, CredStore.CrtPath, CredStore.KeyPath,
+                            out var body, out _, expectedPin: pinned))
+                    {
+                        return HostProbeOutcome.Refused;   // 证书/TLS/HTTP/读失败：主机可达，不算网络失联
+                    }
+
+                    var root = System.Xml.Linq.XElement.Parse(body);
+                    var code = root.Attribute("status_code")?.Value;
+                    if (!string.Equals(code, "200", StringComparison.Ordinal))
+                    {
+                        return HostProbeOutcome.Refused;   // 主机的 HTTP/XML 错误响应
+                    }
+
+                    var gameText = root.Element("currentgame")?.Value;
+                    if (!int.TryParse(gameText, out var currentGame))
+                    {
+                        return HostProbeOutcome.ReachableUnknown;
+                    }
+
+                    return currentGame == _appId ? HostProbeOutcome.GameRunning : HostProbeOutcome.NoGameOrOther;
+                }
+                catch
+                {
+                    return HostProbeOutcome.Refused;
+                }
+            });
+
+            if (await Task.WhenAny(query, Task.Delay(3000)) != query)
+            {
+                return HostProbeOutcome.Refused;   // TCP 可达但 HTTPS 查询迟迟不返回：不是网络失联证据
+            }
+
+            return await query;
+        }
+        catch (SocketException ex)
+        {
+            return StreamReconnectPolicy.ClassifySocketConnectFailure(ex.SocketErrorCode);
+        }
+        catch
+        {
+            return HostProbeOutcome.Refused;
+        }
+    }
+
+    /// <summary>读当前会话累计收到的视频包数（探测前后比较用；失败按 0）。</summary>
+    private long ReadPacketCount()
+    {
+        try
+        {
+            if (_video is { } video)
+            {
+                var (packets, _, _) = video.StreamStats();
+                return packets;
+            }
+        }
+        catch
+        {
+        }
+        return 0;
+    }
+
+    /// <summary>探测期间视频包是否增长过：有增长说明探测结果已过时，应丢弃（不重连也不关窗）。</summary>
+    private bool HasReceivedPacketsSince(long packetsAtStart)
+        => ReadPacketCount() > packetsAtStart;
 
     private void StartClipboardSync()
     {
@@ -2341,25 +2951,52 @@ public sealed partial class StreamWindow : Window
 
     private static void GamepadDiag(string message) => ChildDiag("gamepad: " + message);
 
-    /// <summary>每次真实 StartStream 前（UI 线程）：枚举/注册手柄，把启动位图交给桥接，成功后启动约 8ms 的 UI 轮询。</summary>
+    /// <summary>清除原生层的手动虚拟手柄类型偏好（传 Auto=0，同时把启动位图置 0）。失败只记日志。</summary>
+    private void ClearGamepadLaunchPreference(string reason)
+    {
+        try
+        {
+            GamepadBridge.SetLaunchOptions(0, (int)GamepadMode.Auto);
+            ChildDiag($"gamepad: 已清除手动类型偏好（{reason}）");
+        }
+        catch (Exception ex)
+        {
+            ChildDiag($"gamepad: 清除类型偏好失败（{reason}，已忽略）：{ex.GetType().Name} {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 每次真实 StartStream 前（UI 线程）：首次按会话快照创建 GamepadInput（统一手柄开关 + 虚拟手柄类型），
+    /// 枚举设备得到启动位图；随后用 GamepadBridge.SetLaunchOptions 下发启动位图与虚拟类型偏好。
+    /// 偏好规则：手动模式且准备成功时保留（无设备也保留，便于串流中热插拔按该类型上报）；
+    /// 自动识别、手柄禁用、构造/准备失败（含 SDL 初始化失败）与演示流一律清偏好。
+    /// </summary>
     private void PrepareGamepadForStart()
     {
         if (!_demo && !_gamepadInitDone)
         {
-            // 开关在本次串流首次准备时定型：两开关全关也置 _gamepadInitDone，重连时不会误开启。
+            // 统一开关与虚拟手柄类型在首次准备时定型为会话快照：之后即使设置变化、重连或按新参数重启，
+            // 本次串流都沿用同一快照；手柄关闭也置 _gamepadInitDone，重连时不会误开启。
             _gamepadInitDone = true;
-            var xbox = _settings.XboxGamepadEnabled;
-            var dual = _settings.DualSenseGamepadEnabled;
-            if (xbox || dual)
+            var enabled = _settings.GamepadEnabled;
+            var mode = _settings.VirtualGamepadMode ?? GamepadMode.Auto;
+            _gamepadModeForStream = Enum.IsDefined(typeof(GamepadMode), mode) ? mode : GamepadMode.Auto;
+            if (enabled)
             {
-                try { _gamepad = new GamepadInput(GamepadDiag, xbox, dual); }
+                try
+                {
+                    // 统一开关启用全部手柄：Xbox / DualSense 两路都传 true，实体仍按各自类别自动识别。
+                    // 第四参：虚拟手柄类型（0 自动识别 / 1 Xbox 360 / 2 DS4 / 3 DS5），构造后整场会话固定
+                    _gamepad = new GamepadInput(GamepadDiag, enabled, enabled, _gamepadModeForStream);
+                    ChildDiag($"gamepad: 会话快照 enabled={enabled} mode={_gamepadModeForStream}");
+                }
                 catch (Exception ex)
                 {
                     _gamepad = null;   // 初始化失败 / SDL 缺失：串流继续，本次只是没有手柄输入
                     ChildDiag($"gamepad: 初始化失败（串流继续）：{ex.GetType().Name} {ex.Message}");
                 }
             }
-            else { ChildDiag("gamepad: Xbox / DualSense 开关均关闭，本次串流不启用手柄"); }
+            else { ChildDiag("gamepad: 手柄开关关闭，本次串流不启用手柄"); }
         }
 
         var mask = 0;
@@ -2367,25 +3004,33 @@ public sealed partial class StreamWindow : Window
         _gamepadPrepared = false;
         try
         {
-            if (_gamepad is not null) { mask = _gamepad.Prepare(); prepared = true; }
+            if (_gamepad is not null)
+            {
+                mask = _gamepad.Prepare();
+                // SdlFailed=true 表示 SDL 初始化失败（视为失败：不 Tick 且清偏好）；false 且 mask=0 只是暂无设备
+                prepared = !_gamepad.SdlFailed;
+            }
         }
         catch (Exception ex)
         {
             mask = 0;   // Prepare 失败：仍要下发 0，不能把上一次的启动位图带给新会话
+            prepared = false;
             ChildDiag($"gamepad: Prepare 失败（已忽略，串流继续）：{ex.GetType().Name} {ex.Message}");
         }
 
+        // 手动模式 + 准备成功（含 mask=0 的热插拔等待）→ 保留偏好；自动 / 禁用 / 失败 → 传 0 清偏好
+        var modeForHost = prepared && _gamepadModeForStream != GamepadMode.Auto ? (int)_gamepadModeForStream : 0;
         try
         {
-            GamepadBridge.SetLaunchMask(mask);
+            GamepadBridge.SetLaunchOptions(mask, modeForHost);
             _gamepadPrepared = prepared;
         }
         catch (Exception ex)
         {
-            ChildDiag($"gamepad: SetLaunchMask 失败（本次不轮询手柄，串流继续）：{ex.GetType().Name} {ex.Message}");
+            ChildDiag($"gamepad: SetLaunchOptions 失败（本次不轮询手柄，串流继续）：{ex.GetType().Name} {ex.Message}");
         }
 
-        ChildDiag($"gamepad: prepare mask=0x{mask:X} prepared={_gamepadPrepared} demo={_demo}");
+        ChildDiag($"gamepad: prepare mask=0x{mask:X} mode={_gamepadModeForStream} hostMode={modeForHost} prepared={_gamepadPrepared} demo={_demo}");
         if (_gamepadPrepared) { StartGamepadTimer(); } else { _gamepadTimer?.Stop(); }
     }
 
@@ -2465,6 +3110,11 @@ public sealed partial class StreamWindow : Window
     /// <summary>把原生子窗口摆到视频矩形上（含信箱留边）。</summary>
     private void UpdateChildVideoRect()
     {
+        if (_closed)
+        {
+            return;
+        }
+
         ChildDiag($"UpdateChildVideoRect: use={_useChildVideo} created={_childVideoCreated} host={VideoHost.ActualWidth:F0}x{VideoHost.ActualHeight:F0}");
         if (!_useChildVideo || VideoHost.ActualWidth < 2 || VideoHost.ActualHeight < 2)
         {
@@ -2482,18 +3132,22 @@ public sealed partial class StreamWindow : Window
             // 0,0 = 由原生按主屏工作区（物理像素）的 70% 计算
             var winW = 0;
             var winH = 0;
-            _video ??= VideoSurface.CreateWin32Stream();
-            // HDR 输出必须在建串流窗口之前告诉原生层（决定交换链格式与色彩空间）
-            _video.SetHdrOutput(_settings.HdrMode != 0);
+            var video = _video ??= VideoSurface.CreateWin32Stream();
+            // 建窗前只预选交换链格式；负返回必须安全关窗，不能继续建窗/起流。
+            if (!PreselectHdrForStreamWindow(video))
+            {
+                return;
+            }
+
             // 材质也要在显示前下发：原生窗口会等在 DWM 材质和视频子窗口就绪后才首次显示。
-            _video.SetBackdrop(_settings.BackdropKind);
-            var rc2 = _video.CreateStreamWindow($"Moonlight 串流 - {_host}", winW, winH);
+            video.SetBackdrop(_settings.BackdropKind);
+            var rc2 = video.CreateStreamWindow($"Moonlight 串流 - {_host}", winW, winH);
             ChildDiag($"CreateStreamWindow rc={rc2}");
 
             if (rc2 == 0)
             {
-                _video.SetLoggingEnabled(MainWindow.LoggingEnabled);   // 跟随设置页的诊断日志开关
-                _video.SetMoveCallback(RepositionPanelNow);   // 窗口一移动就实时挪面板
+                video.SetLoggingEnabled(MainWindow.LoggingEnabled);   // 跟随设置页的诊断日志开关
+                video.SetMoveCallback(RepositionPanelNow);   // 窗口一移动就实时挪面板
             }
 
             if (rc2 == 0)
@@ -2550,39 +3204,26 @@ public sealed partial class StreamWindow : Window
     private void StartConnectTimeout()
     {
         _connectTimeoutTimer?.Stop();
-        // PyroWave 的 HDR 契约失败会卡在「启动音频流」，等 20 秒太久：8 秒就开始介入
-        var timeout = _settings.Codec == 4 && _settings.HdrMode != 0
-            ? TimeSpan.FromSeconds(8)
-            : TimeSpan.FromSeconds(20);
-        _connectTimeoutTimer = new DispatcherTimer { Interval = timeout };
+        // 超时、阶段停滞或 state=-1 都不能证明主机不支持 HDR：绝不再自动降级重连或重新 launch。
+        _connectTimeoutTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(20) };
         _connectTimeoutTimer.Tick += (_, _) =>
         {
             _connectTimeoutTimer?.Stop();
-            if (_video is null || _childVideoCreated == false)
+            if (_closed || _video is not { } video || _childVideoCreated == false)
             {
                 return;
             }
 
             // 已经出画面就不算超时
-            if (_video.DecodedFrames > 0)
+            if (video.DecodedFrames > 0)
             {
                 return;
             }
 
-            // PyroWave + HDR：主机侧颜色契约不满足时会卡在"启动音频流"不出画面，
-            // 这时先降级 SDR 重连一次，而不是直接判超时关闭
-            if (!_hdrFallbackTried && _settings.HdrMode != 0 && _settings.Codec == 4)
-            {
-                _hdrFallbackTried = true;
-                ChildDiag("连接超时（PyroWave + HDR），降级 SDR 重连");
-                _video.SetToast("HDR 不受主机支持，已切换为 SDR", 4000);
-                _settings.HdrMode = 0;
-                _ = RestartStreamAsync();
-                StartConnectTimeout();   // 重新计时
-                return;
-            }
-
-            _video.ShowWindowError("连接超时", "20 秒内没有收到视频画面，请检查主机是否在线或换一台试试。");
+            var hint = _sessionHdrMode != 0
+                ? "\n如果启用了 HDR，可在设置中关闭 HDR 后重试。"
+                : string.Empty;
+            video.ShowWindowError("连接超时", "20 秒内没有收到视频画面，请检查主机是否在线或换一台试试。" + hint);
             Close();
         };
         _connectTimeoutTimer.Start();
@@ -2598,8 +3239,6 @@ public sealed partial class StreamWindow : Window
 
         _stageTimer?.Stop();
         _handshakeComplete = false;
-        _lastStage = string.Empty;
-        _stageStuckSince = 0;
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
         _stageTimer = timer;
         timer.Tick += (_, _) =>
@@ -2640,48 +3279,16 @@ public sealed partial class StreamWindow : Window
                     _video.SetWindowStatus(stage);
                 }
 
-                // 阶段停滞检测：PyroWave + HDR 会永远卡在某个 stage，不等 20 秒超时
-                if (state == 1 && stage == _lastStage)
-                {
-                    if (_stageStuckSince == 0)
-                    {
-                        _stageStuckSince = Environment.TickCount64;
-                    }
-                    else if (Environment.TickCount64 - _stageStuckSince > 6000 &&
-                             _video.DecodedFrames == 0 &&
-                             !_hdrFallbackTried && _settings.HdrMode != 0 && _settings.Codec == 4)
-                    {
-                        _hdrFallbackTried = true;
-                        ChildDiag($"阶段停滞 6s（{stage}），PyroWave + HDR 降级 SDR");
-                        _video.SetToast("HDR 不受主机支持，已切换为 SDR", 4000);
-                        _settings.HdrMode = 0;
-                        _ = RestartStreamAsync();
-                        StartConnectTimeout();
-                        return;
-                    }
-                }
-                else
-                {
-                    _lastStage = stage;
-                    _stageStuckSince = 0;
-                }
-
                 if (state == -1)
                 {
                     timer.Stop();
                     ChildDiag($"startup: 建连失败 stage={stage} elapsed={Environment.TickCount64 - _sessionStartTick}ms");
-                    _video.SetWindowStatus(stage);
-                }
-
-                // PyroWave + HDR：主机侧颜色契约不满足会直接结束视频会话
-                // （PyroWave 的 HDR 合同要求捕获侧真的是 HDR），这里自动降级 SDR 重连一次
-                if (state == -1 && !_hdrFallbackTried && _settings.HdrMode != 0 && _settings.Codec == 4)
-                {
-                    _hdrFallbackTried = true;
-                    ChildDiag("HDR 会话失败（PyroWave），降级 SDR 重连");
-                    _video?.SetToast("HDR 不受主机支持，已切换为 SDR", 4000);
-                    _settings.HdrMode = 0;
-                    _ = RestartStreamAsync();
+                    // 不自动降级/重拉：保留原阶段错误，仅给出手动切 SDR 的保守建议；
+                    // 未出帧时由总超时提示收尾（看门狗仍按现有普通重连规则处理明确网络分类）。
+                    var hint = _sessionHdrMode != 0
+                        ? "（如已启用 HDR，可在设置中关闭 HDR 后重试）"
+                        : string.Empty;
+                    _video.SetWindowStatus(stage + hint);
                 }
             }
             catch
@@ -2693,7 +3300,7 @@ public sealed partial class StreamWindow : Window
     }
     private void StartChildStream()
     {
-        if (_video is null)
+        if (_closed || _terminalCloseIssued || _video is not { } video)
         {
             return;
         }
@@ -2703,29 +3310,33 @@ public sealed partial class StreamWindow : Window
             // 原生子窗口模式也要能播演示流：直接把本地 H.264 当网络包喂进去，
             // 否则窗口里只有背景色（0 fps），本地就没法验证"面板遮挡视频"这类问题。
             var demoPath = System.IO.Path.Combine(AppContext.BaseDirectory, "test-1080p60.h264");
-            var started = _video.StartDemoFile(demoPath, 60.0);
+            var started = video.StartDemoFile(demoPath, 60.0);
             StreamText.Text = started ? "演示流（原生子窗口）" : $"演示流启动失败：{demoPath}";
             return;
         }
 
-        // 窗口可能已经存在（复用），HDR 开关变了必须在这里同步交换链格式，
-        // 否则 HdrMode=HLG 但交换链还是 8-bit SDR → HDR 内容按 SDR 输出 → 过曝
-        _video.SetHdrOutput(_settings.HdrMode != 0);
+        // 窗口可能已经存在（复用）；以实际显示输出为准，不能仅凭偏好向主机请求 HDR。
+        var hdr = PrepareHdrForStart(video, _settings.HdrMode);
+        if (hdr.Action == HdrStartAction.CloseWithoutStart)
+        {
+            return;
+        }
 
         // 普通启动（Win32 顶层串流窗口 / 原生子窗口）：真实 StartStream 前先在 UI 线程 Prepare 并下发启动位图
         PrepareGamepadForStart();
 
-        var rc = _video.StartStream(
+        _streamEpoch++;
+        var rc = video.StartStream(
             _host, _settings.Width, _settings.Height, _settings.Fps, _settings.BitrateKbps,
-            _appId, _settings.Codec, _settings.HdrMode, _settings.HostPort, _settings.HostCertSha256);
+            _appId, _settings.Codec, hdr.EffectiveHdrMode, _settings.HostPort, _settings.HostCertSha256);
 
         if (_useWin32Stream)
         {
             // 告诉原生窗口流的宽高比，窗口缩放时做 letterbox 而不是拉伸
             _sessionStartTick = Environment.TickCount64;
-            ChildDiag($"startup: StartStream rc={rc} decoded={_video.DecodedFrames} codec={_settings.Codec}");
-            _video.SetVideoAspect(_settings.Width, _settings.Height);
-            _video.SetWindowStatus(rc == 0
+            ChildDiag($"startup: StartStream rc={rc} decoded={video.DecodedFrames} codec={_settings.Codec}");
+            video.SetVideoAspect(_settings.Width, _settings.Height);
+            video.SetWindowStatus(rc == 0
                 ? "正在建立视频会话…"
                 : $"启动失败：MS_Start 返回 {rc}");
             StartConnectTimeout();
@@ -3085,6 +3696,11 @@ public sealed partial class StreamWindow : Window
     }
     private void OnVideoPanelSizeChanged(object sender, SizeChangedEventArgs e)
     {
+        if (_closed)
+        {
+            return;
+        }
+
         if (e.NewSize.Width < 2 || e.NewSize.Height < 2)
         {
             return;
@@ -3127,11 +3743,18 @@ public sealed partial class StreamWindow : Window
             }
             else
             {
-                // 备用路径（ML_CHILDVIDEO=0，纯 WinUI 视频面）同样是真实 StartStream：先 Prepare 并下发启动位图
+                // 备用路径（ML_CHILDVIDEO=0，纯 WinUI 视频面，仅 8-bit SDR）同样是真实 StartStream：
+                // 先按实际输出 Prepare 并下发启动位图；_useChildVideo=false 时策略保证只请求 SDR，绝不误请求 HDR。
+                var hdr = PrepareHdrForStart(_video, _settings.HdrMode);
+                if (hdr.Action == HdrStartAction.CloseWithoutStart)
+                {
+                    return;
+                }
+
                 PrepareGamepadForStart();
                 var rc = _video.StartStream(
                     _host, _settings.Width, _settings.Height, _settings.Fps, _settings.BitrateKbps,
-                    _appId, _settings.Codec, _settings.HdrMode, _settings.HostPort, _settings.HostCertSha256);
+                    _appId, _settings.Codec, hdr.EffectiveHdrMode, _settings.HostPort, _settings.HostCertSha256);
                 var codecName = _settings.Codec switch
                 {
                     1 => "H.264",
@@ -3368,7 +3991,13 @@ public sealed partial class StreamWindow : Window
 
     private void RenderTick()
     {
-        if (_video is null)
+        if (_closed || _video is not { } video)
+        {
+            return;
+        }
+
+        // 渲染入口也共用设备丢失检查：发现即只提示一次并按致命失败安全关窗（Win32 路径由看门狗早期兜底）。
+        if (CheckDeviceLostAndAbort(video))
         {
             return;
         }
@@ -3437,15 +4066,6 @@ public sealed partial class StreamWindow : Window
             }
 
             // native 侧的降级/回退事件在 TryShowNativeNotice 里每帧取（不能等 state>=1）
-
-            // D3D 设备丢失（0x887A0005）后画面会永久冻结，且重启串流也不会自愈：
-            // 提示用户并停止轮询，避免一直黑屏干等
-            if (!_deviceLostReported && _video.IsDeviceLost())
-            {
-                _deviceLostReported = true;
-                ChildDiag("D3D 设备丢失，画面无法继续，提示用户重连");
-                ShowStatus("显卡设备丢失（可能被驱动重置），请关闭串流后重新进入");
-            }
 
             // 首帧上屏后把中间的「准备中」浮层收掉
             if (StatusOverlay.Visibility == Visibility.Visible &&
