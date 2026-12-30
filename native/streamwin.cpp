@@ -21,6 +21,7 @@ int  ML_HostChildWin32(void* parent, int w, int h);
 void ML_Resize(int w, int h);
 void ML_SetFixedSwapSize(int w, int h);
 void ML_SetGearEnabled(int enabled);
+void ML_PointerWindowChanged(int active);
 void ML_ClearToBlack(void);
 void PNL_RequestOpen(void);
 void HudMoveNow(void);
@@ -1358,6 +1359,18 @@ static void LayoutStatusOverlay()
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    // 焦点在父窗口时系统把滚轮发到这里。仅当消息屏幕坐标（有符号）下的窗口正是视频子窗口才转交一次；
+    // 标题栏、黑色留边和本地浮层保持原处理，子窗口处理后直接返回，不会反向转发。
+    if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL)
+    {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        const HWND video = FindWindowExW(hwnd, nullptr, L"MoonlightChildVideoWin32", nullptr);
+        if (video && WindowFromPoint(pt) == video)
+        {
+            return SendMessageW(video, msg, wp, lp);
+        }
+    }
+
     switch (msg)
     {
     case WM_SIZING:
@@ -1442,6 +1455,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_SIZE:
+        if (wp == SIZE_MINIMIZED) ML_PointerWindowChanged(0);
         // 全屏时窗口必须正好铺满显示器：任何路径（含异步的 SetVideoAspect / 外部 resize）
         // 想把窗口改小都在这里被拉回来，否则下面会露出桌面。
         if (g_fullscreen)
@@ -1573,6 +1587,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_MOVE:
+        ML_PointerWindowChanged(1);
         HudMoveNow();   // 性能栏立即跟随（比等下一帧 HudDraw 更跟手）
         PositionMenuButton();
         CenterFollowWindow();
@@ -1581,6 +1596,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
 
     case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE) ML_PointerWindowChanged(0);
         // composed lock（实验性）：串流窗口在前台时才需要置顶，切走就藏起来，
         // 免得这个 1x1 置顶窗口干扰别的全屏应用。
         if (g_composedLock)
@@ -1630,6 +1646,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_CLOSE:
+        ML_PointerWindowChanged(0);
         g_closed = true;
         ShowWindow(hwnd, SW_HIDE);
         return 0;

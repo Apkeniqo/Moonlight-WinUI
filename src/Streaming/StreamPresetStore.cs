@@ -88,6 +88,7 @@ internal sealed class StreamPresetSnapshot
     public bool ReverseScroll { get; set; }
     public bool HideRemoteCursor { get; set; }
     public bool AbsoluteMouse { get; set; } = true;
+    public int PointerCaptureMode { get; set; }
     public double MouseSensitivity { get; set; } = 1.0;
 
     public bool XboxGamepadEnabled { get; set; } = true;
@@ -122,6 +123,7 @@ internal sealed class StreamPresetSnapshot
             FullScreen = s.FullScreen, Codec = s.Codec, HdrMode = s.HdrMode,
             SwapMouseButtons = s.SwapMouseButtons, ReverseScroll = s.ReverseScroll, HideRemoteCursor = s.HideRemoteCursor,
             AbsoluteMouse = s.AbsoluteMouse, MouseSensitivity = s.MouseSensitivity,
+            PointerCaptureMode = s.PointerCaptureMode,
             XboxGamepadEnabled = s.XboxGamepadEnabled, DualSenseGamepadEnabled = s.DualSenseGamepadEnabled,
             VirtualGamepadMode = s.VirtualGamepadMode,
             ClipboardImageSync = s.ClipboardImageSync, FileTransferMaxMb = s.FileTransferMaxMb,
@@ -140,6 +142,7 @@ internal sealed class StreamPresetSnapshot
         c.FullScreen = FullScreen; c.Codec = Codec; c.HdrMode = HdrMode;
         c.SwapMouseButtons = SwapMouseButtons; c.ReverseScroll = ReverseScroll; c.HideRemoteCursor = HideRemoteCursor;
         c.AbsoluteMouse = AbsoluteMouse; c.MouseSensitivity = MouseSensitivity;
+        c.PointerCaptureMode = PointerCaptureMode;
         c.XboxGamepadEnabled = XboxGamepadEnabled; c.DualSenseGamepadEnabled = DualSenseGamepadEnabled;
         c.VirtualGamepadMode = VirtualGamepadMode;
         c.ClipboardImageSync = ClipboardImageSync; c.FileTransferMaxMb = FileTransferMaxMb;
@@ -413,6 +416,7 @@ internal sealed class StreamPresetStore
         if (s.BitrateKbps < 1000 || s.BitrateKbps > 1000000) return "码率超出有效范围";
         if (s.Codec < 0 || s.Codec > 4) return "编码选项无效";
         if (s.HdrMode < 0 || s.HdrMode > 2) return "HDR 模式无效";
+        if (s.PointerCaptureMode is < 0 or > 2) return "光标捕获模式无效";
         if (!double.IsFinite(s.MouseSensitivity) || s.MouseSensitivity < 0.2 || s.MouseSensitivity > 3.0) return "鼠标灵敏度超出有效范围";
         if (s.VirtualGamepadMode is { } mode && !Enum.IsDefined(typeof(GamepadMode), mode)) return "虚拟手柄类型无效";
         if (s.FileTransferMaxMb < 0 || s.FileTransferMaxMb > 1048576) return "文件传输大小上限超出有效范围";

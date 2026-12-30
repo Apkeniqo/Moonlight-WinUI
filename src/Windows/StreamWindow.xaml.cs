@@ -741,6 +741,8 @@ public sealed partial class StreamWindow : Window
     private void ShowFluentPanel()
     {
         if (_closed || _endingRemoteApp || !TryGetPanelBounds(out var bounds)) { return; }
+        _resumeAfterPanel = _childVideoCreated && (_pointerLocked || _inGameMenu);
+        ExitPointerLock("control panel", gameMenu: _resumeAfterPanel);
         EnsureControlWindow();
         if (_controlWindow is not { } panel ||
             !panel.ShowAt(bounds.X, bounds.Y, bounds.Width, bounds.Height, _pendingBitrate)) { return; }
@@ -1160,6 +1162,8 @@ public sealed partial class StreamWindow : Window
     private async Task StopBeforeRestartAsync(VideoSurface video)
     {
         // 重连 / 参数重启：后台 StopStream 之前先在 UI 线程停表并 Suspend，直到下一次 Prepare 才恢复 Tick
+        ExitPointerLock("stream restart");
+        _cursorModeApplied = false;
         SuspendGamepadForStop();
         var stop = Task.Run(video.StopStream);
         _nativeSessionOperation = stop;
@@ -1544,6 +1548,17 @@ public sealed partial class StreamWindow : Window
         _pointerTimer.Start();
     }
 
+    private bool _inGameMenu;
+    private bool _resumeAfterPanel;
+
+    private void SetGameMenuTracking(bool enabled)
+    {
+        _inGameMenu = enabled;
+        // 首次判定仍按 250ms 去抖。已经确认是相对输入的会话快速响应游戏 UI 切换。
+        if (_pointerTimer is not null)
+            _pointerTimer.Interval = TimeSpan.FromMilliseconds(enabled || _pointerLocked ? 32 : 250);
+    }
+
     private void PointerAutoLock_Tick(object? sender, object e)
     {
         if (_closed || _demo || _video is null)
@@ -1562,6 +1577,48 @@ public sealed partial class StreamWindow : Window
                 _lastCursorDiagTick = nowTick;
                 ChildDiag($"cursorTick visible={state.Visible} locked={_pointerLocked} applied={_cursorModeApplied}");
             }
+        }
+
+        if (_childVideoCreated)
+        {
+            var command = _video.TakePointerCommand();
+            if (command != 0) SetSessionCaptureMode(command == 1 ? 2 : command == 2 ? 1 : 0);
+            if (_pointerLocked && !_video.PointerLocked) ExitPointerLock("native released");
+        }
+        var mode = _captureOverride ?? _settings.PointerCaptureMode;
+        if (mode == 2 || !CanCapturePointer())
+        {
+            if (mode == 2 || _closed || _restarting || _reconnecting || _overlayVisible)
+                _resumeAfterPanel = false;
+            if (!_resumeAfterPanel || _pointerLocked) ExitPointerLock("disabled, suspended or not foreground");
+            return;
+        }
+        if (_resumeAfterPanel)
+        {
+            _resumeAfterPanel = false;
+            SetGameMenuTracking(true);
+            _video.EnterGameMenu();
+        }
+        if (mode == 1)
+        {
+            if (!_pointerLocked && _video.GetMouseButtons() == 0) TryEnterPointerLock(true, true);
+            return;
+        }
+        if (!_cursorModeApplied) return;
+
+        // 暂停菜单已由一次成功的自动捕获确认。恢复时只等光标隐藏和按键松开，
+        // 不再走初次进入的三拍判断；切换间隙的绝对移动由原生窗口拦截。
+        if (_inGameMenu)
+        {
+            if (!state.Visible && _video.GetMouseButtons() == 0)
+            {
+                if (TryEnterPointerLock(force: false, gameAuto: true))
+                {
+                    ChildDiag("pointer: resumed raw input from game menu");
+                }
+                else ExitPointerLock("menu resume unavailable");
+            }
+            return;
         }
 
         // 主机光标可见性会抖（光标更新间隔/拖动窗口时的短暂隐藏），
@@ -1588,7 +1645,7 @@ public sealed partial class StreamWindow : Window
         }
         else if (state.Visible && _pointerLocked && !_pointerLockForced)
         {
-            ExitPointerLock("host cursor visible（桌面/UI）");
+            ExitPointerLock("host cursor visible（桌面/UI）", gameMenu: _childVideoCreated);
         }
     }
 
@@ -1614,6 +1671,8 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
+        // 即使主机不推送光标形状，仍允许手动切换相对输入。
+        StartPointerAutoLock();
         var features = _video.HostFeatures;
         if ((features & 0x40) == 0)
         {
@@ -1636,10 +1695,6 @@ public sealed partial class StreamWindow : Window
                 _cursorTimer.Tick += CursorTimer_Tick;
                 _cursorTimer.Start();
             }
-
-            // 游戏内自动锁定：Win32 窗口模式下 _cursorTimer 不启动，
-            // 所以单独一个 timer（250ms），所有模式都跑。
-            StartPointerAutoLock();
 
             // 3 秒后记一笔：主机到底有没有推光标更新（诊断用）
             DispatcherQueue.TryEnqueue(async () =>
@@ -1730,6 +1785,33 @@ public sealed partial class StreamWindow : Window
             // HdrMode 是持久偏好而非本会话实际模式：同步主窗口刚保存的偏好，避免本窗口随后保存
             // 码率/全屏/分辨率等其它设置时把旧偏好写回磁盘；不改变 _sessionHdrMode 或当前原生输出。
             _settings.HdrMode = saved.HdrMode;
+            if (_settings.PointerCaptureMode != saved.PointerCaptureMode)
+            {
+                _settings.PointerCaptureMode = saved.PointerCaptureMode;
+                _captureOverride = null;
+                ExitPointerLock("capture setting changed");
+            }
+            _settings.MouseSensitivity = saved.MouseSensitivity;
+            if (_childVideoCreated && _pointerLocked) _video?.SetMouseSensitivity(saved.MouseSensitivity);
+            var swapChanged = _settings.SwapMouseButtons != saved.SwapMouseButtons;
+            var reverseChanged = _settings.ReverseScroll != saved.ReverseScroll;
+            if (swapChanged)
+            {
+                // 原生切换会重映射当前按键；先抬旧映射按住的左右键，中键不互换。
+                SendMouseButton(1, false);
+                SendMouseButton(3, false);
+            }
+            if (reverseChanged)
+            {
+                _wheelRemainder = 0;
+                _wheelHRemainder = 0;
+            }
+            _settings.SwapMouseButtons = saved.SwapMouseButtons;
+            _settings.ReverseScroll = saved.ReverseScroll;
+            if (swapChanged || reverseChanged)
+            {
+                ApplyMouseOptions();
+            }
         }
 
         if (saved.BackdropKind == _settings.BackdropKind)
@@ -3155,6 +3237,7 @@ public sealed partial class StreamWindow : Window
                 _childVideoCreated = true;
                 AppWindow.Hide();          // 串流窗口改成纯 Win32，WinUI 窗口收起来
                 ApplyStreamWindowIcon();   // 原生窗口的图标
+                ApplyMouseOptions();
                 StartChildStream();
             }
             else
@@ -3189,6 +3272,7 @@ public sealed partial class StreamWindow : Window
                 return;
             }
 
+            ApplyMouseOptions();
             StartChildStream();
             return;
         }
@@ -3706,7 +3790,7 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
-        if (_pointerLocked)
+        if (_pointerLocked && !_childVideoCreated)
         {
             // 面板尺寸变了，夹取矩形得跟着更新，否则指针会跑到画面外
             var rect = PanelScreenRect();
@@ -3898,6 +3982,7 @@ public sealed partial class StreamWindow : Window
         // 重连期间由重连逻辑独占遮罩，阶段轮询先停（否则会把「RTSP 握手」盖回来）
         _stageTimer?.Stop();
         _stageTimer = null;
+        ExitPointerLock("stream overlay");
         _overlayVisible = true;
         ReconnectText.Text = text;
         ReconnectSubText.Text = subText;
@@ -4075,7 +4160,7 @@ public sealed partial class StreamWindow : Window
                 HideStatus();
             }
 
-            if (_pointerLocked && !_pointerLockForced && streamState != 2)
+            if (_pointerLocked && streamState != 2)
             {
                 ExitPointerLock("stream ended");
             }
@@ -4105,10 +4190,26 @@ public sealed partial class StreamWindow : Window
     // ---------------- 指针锁定（relative capture） ----------------
 
     private readonly HashSet<int> _keysDown = new();
-    private readonly HashSet<int> _mouseButtonsDown = new();
-    private Windows.Foundation.Point _lastPointerPos;
+    private readonly Dictionary<int, int> _mouseButtonsDownAsSent = new(); // 本次按下(物理键)实际发给主机的键；中键不互换。
+    private int _wheelRemainder;
+    private int _wheelHRemainder;
+    private bool? _mouseOptionsLastSwap;
+    private bool? _mouseOptionsLastReverse;
     private bool _pointerTracking;
+    private Windows.Foundation.Point _lastPointerPos;
     private bool _pointerLocked;
+    private int? _captureOverride; // 快捷键只改变本次会话，重连不清除用户的释放请求。
+
+    private bool CanCapturePointer() => !_demo && !_closed && !_endingRemoteApp &&
+        !_reconnecting && !_restarting && !_overlayVisible && _panelFollowTimer?.IsEnabled != true &&
+        _video is { } video && IsStreamForeground() && video.StreamStatus().State == 2 && video.DecodedFrames > 0;
+
+    private void SetSessionCaptureMode(int mode)
+    {
+        _captureOverride = mode;
+        ExitPointerLock("hotkey mode=" + mode);
+        ChildDiag($"pointer mode={mode} (session override)");
+    }
     private long _lastCursorDiagTick;   // cursorTick 诊断节流
     private int _cursorHiddenTicks;     // 主机光标连续不可见的拍数（自动锁定防抖）
     private bool _controlPrecreated;    // 控制面板是否已预创建
@@ -4167,7 +4268,7 @@ public sealed partial class StreamWindow : Window
         if (!point.Properties.IsMiddleButtonPressed) { SendMouseButton(2, false); }
         if (!point.Properties.IsRightButtonPressed) { SendMouseButton(3, false); }
 
-        if (_mouseButtonsDown.Count == 0 && !_pointerLocked)
+        if (_mouseButtonsDownAsSent.Count == 0 && !_pointerLocked)
         {
             _pointerTracking = false;
             VideoPanel.ReleasePointerCapture(e.Pointer);
@@ -4356,16 +4457,28 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
-        var delta = e.GetCurrentPoint(VideoPanel).Properties.MouseWheelDelta;
-        if (delta != 0)
+        var properties = e.GetCurrentPoint(VideoPanel).Properties;
+        if (properties.IsHorizontalMouseWheel)
         {
-            var clicks = delta / 120;
-            if (_settings.ReverseScroll)
+            // 原生横轴约定正数向左；WinUI 正数向右。反转与纵轴同一开关，余数独立累计。
+            var horizontal = _wheelHRemainder - properties.MouseWheelDelta;
+            var hClicks = horizontal / 120;
+            _wheelHRemainder = horizontal % 120;
+            if (hClicks != 0)
             {
-                clicks = -clicks;
+                _video.SendMouseHScroll(_settings.ReverseScroll ? -hClicks : hClicks);
             }
-
-            _video.SendMouseScroll(clicks);
+        }
+        else if (properties.MouseWheelDelta != 0)
+        {
+            // 先按原生未反转的方向换算整格，余数保留到下一次事件，避免高精度滚轮归零。
+            var total = _wheelRemainder + properties.MouseWheelDelta;
+            var clicks = total / 120;
+            _wheelRemainder = total % 120;
+            if (clicks != 0)
+            {
+                _video.SendMouseScroll(_settings.ReverseScroll ? -clicks : clicks);
+            }
         }
 
         e.Handled = true;
@@ -4396,9 +4509,17 @@ public sealed partial class StreamWindow : Window
             return false;
         }
 
-        if (!force && _video.StreamStatus().State != 2)
+        if (!CanCapturePointer() || (_captureOverride ?? _settings.PointerCaptureMode) == 2) return false;
+        if (_childVideoCreated)
         {
-            return false;
+            // Win32 视频窗口由 native 独占鼠标约束，不能再使用隐藏的 XAML 面板坐标。
+            _video.SetMouseSensitivity(_settings.MouseSensitivity);
+            if (!_video.SetPointerLock(true)) return false;
+            _pointerLocked = true;
+            _pointerLockForced = force;
+            SetGameMenuTracking(false);
+            PointerLockLogStatic($"enter raw input force={force}");
+            return true;
         }
 
         var rect = PanelScreenRect();
@@ -4414,7 +4535,10 @@ public sealed partial class StreamWindow : Window
             SyncAbsoluteToSystemCursor();
         }
 
-        NativeMouse.GetCursorPos(out _cursorSavePos);
+        if (!NativeMouse.GetCursorPos(out _cursorSavePos) ||
+            _cursorSavePos.X < rect.Left || _cursorSavePos.X >= rect.Right ||
+            _cursorSavePos.Y < rect.Top || _cursorSavePos.Y >= rect.Bottom ||
+            !NativeMouse.ClipCursorTo(ref rect)) return false;
         _pointerLocked = true;
         _pointerLockForced = force;
         _awaitCenter = true;
@@ -4432,15 +4556,11 @@ public sealed partial class StreamWindow : Window
         // 而它的光标走输入系统，WM_SETCURSOR 不会被派发到窗口过程（试过子类化，收不到）。
         // 可行做法：锁定期间用定时器反复 SetCursor(NULL)，把框架设回来的光标再抹掉。
 
-        NativeMouse.ClipCursorTo(ref rect);
-        CenterCursor(rect);
-
-        // Win32 串流窗口模式下鼠标事件进的是原生窗口，不在 WinUI 面板上 ——
-        // 让 native 把 WM_MOUSEMOVE 翻译成相对位移，否则锁定后仍在发绝对坐标（视角几乎不动）。
-        _video?.SetMouseSensitivity(_settings.MouseSensitivity);
-        _video?.SetPointerLock(true);
-
-        NativeMouse.GetCursorPos(out var centered);
+        if (!CenterCursor(rect) || !NativeMouse.GetCursorPos(out var centered))
+        {
+            ExitPointerLock("panel center failed");
+            return false;
+        }
 
         _lastCursorPhys = centered;
         _lastPointerPos = new Windows.Foundation.Point(VideoPanel.ActualWidth / 2, VideoPanel.ActualHeight / 2);
@@ -4457,18 +4577,36 @@ public sealed partial class StreamWindow : Window
     }
 
     /// <summary>退出捕获：解夹取、恢复系统指针和原位置、抬起所有按下的键。</summary>
-    private void ExitPointerLock(string reason)
+    private void ExitPointerLock(string reason, bool gameMenu = false)
     {
-        if (!_pointerLocked)
+        _cursorHiddenTicks = 0;
+        if (!gameMenu && _inGameMenu)
         {
-            return;
+            SetGameMenuTracking(false);
+            _video?.SetPointerLock(false);
         }
+        if (!_pointerLocked) return;
 
         _pointerLocked = false;
         _pointerLockForced = false;
         _awaitCenter = false;
 
-        _video?.SetPointerLock(false);
+        if (_childVideoCreated)
+        {
+            if (gameMenu && _video is not null)
+            {
+                _video.EnterGameMenu();
+                SetGameMenuTracking(true);
+            }
+            else
+            {
+                _video?.SetPointerLock(false);
+                SetGameMenuTracking(false);
+            }
+            ReleaseAllInput();
+            PointerLockLogStatic($"exit raw input ({reason})");
+            return;
+        }
         NativeMouse.ClipCursorFree(IntPtr.Zero);
         var showCount = 0;
         for (var i = 0; i < _hideSteps; i++)
@@ -4477,7 +4615,7 @@ public sealed partial class StreamWindow : Window
         }
         _hideSteps = 0;
 
-        NativeMouse.SetCursorPos(_cursorSavePos.X, _cursorSavePos.Y);
+        if (IsStreamForeground()) NativeMouse.SetCursorPos(_cursorSavePos.X, _cursorSavePos.Y);
 
         ReleaseAllInput();
 
@@ -4627,26 +4765,13 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
-        // Ctrl+Alt+Shift+Q 释放指针（和 Moonlight 的默认快捷键一致）；其余按键照常发给主机
-        if (_pointerLocked &&
-            e.Key == Windows.System.VirtualKey.Q &&
+        // 备用 XAML 路径与原生键盘钩子使用相同的会话覆盖规则。
+        if ((e.Key is Windows.System.VirtualKey.Q or Windows.System.VirtualKey.L or Windows.System.VirtualKey.A) &&
             NativeMouse.IsKeyDown(NativeMouse.VkControl) &&
             NativeMouse.IsKeyDown(NativeMouse.VkMenu) &&
             NativeMouse.IsKeyDown(NativeMouse.VkShift))
         {
-            ExitPointerLock("hotkey");
-            e.Handled = true;
-            return;
-        }
-
-        // Ctrl+Alt+Shift+L 手动锁定（窗口化游戏：主机光标可见，自动判定不会锁）
-        if (!_pointerLocked &&
-            e.Key == Windows.System.VirtualKey.L &&
-            NativeMouse.IsKeyDown(NativeMouse.VkControl) &&
-            NativeMouse.IsKeyDown(NativeMouse.VkMenu) &&
-            NativeMouse.IsKeyDown(NativeMouse.VkShift))
-        {
-            TryEnterPointerLock(force: true, gameAuto: true);
+            SetSessionCaptureMode(e.Key == Windows.System.VirtualKey.Q ? 2 : e.Key == Windows.System.VirtualKey.L ? 1 : 0);
             e.Handled = true;
             return;
         }
@@ -4680,6 +4805,27 @@ public sealed partial class StreamWindow : Window
         ExitPointerLock("lost focus");
     }
 
+    private void ApplyMouseOptions()
+    {
+        if (!_childVideoCreated || _video is not { } video)
+        {
+            return;
+        }
+
+        var swap = _settings.SwapMouseButtons;
+        var reverse = _settings.ReverseScroll;
+        var applied = video.SetMouseOptions(swap, reverse);
+        if (_mouseOptionsLastSwap != swap || _mouseOptionsLastReverse != reverse || !applied)
+        {
+            ChildDiag($"mouseOptions: applied={applied} swapButtons={swap} reverseScroll={reverse} videoId={video.GetHashCode()}");
+        }
+        if (applied)
+        {
+            _mouseOptionsLastSwap = swap;
+            _mouseOptionsLastReverse = reverse;
+        }
+    }
+
     private void SendMouseButton(int button, bool down)
     {
         if (_video is null)
@@ -4687,23 +4833,23 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
-        // Qt: swapmousebuttons —— 左右键互换（按下/抬起都换，状态集合里记的是换过之后的键）
-        if (_settings.SwapMouseButtons)
+        if (down)
         {
-            button = button switch
+            if (_mouseButtonsDownAsSent.ContainsKey(button))
             {
-                1 => 3,
-                3 => 1,
-                _ => button,
-            };
-        }
-
-        if (down ? !_mouseButtonsDown.Add(button) : !_mouseButtonsDown.Remove(button))
-        {
+                return; // 已按相同的物理键，不重复发送。
+            }
+            var hostButton = _settings.SwapMouseButtons && button is 1 or 3 ? 4 - button : button;
+            _mouseButtonsDownAsSent[button] = hostButton;
+            _video.SendMouseButton(hostButton, true);
             return;
         }
 
-        _video.SendMouseButton(button, down);
+        if (!_mouseButtonsDownAsSent.Remove(button, out var sentButton))
+        {
+            return; // 用本次按下实际发送的主机键抬起，热切映射不会二次翻转或漏抬。
+        }
+        _video.SendMouseButton(sentButton, false);
     }
 
     private void ReleaseAllInput()
@@ -4719,11 +4865,11 @@ public sealed partial class StreamWindow : Window
         }
         _keysDown.Clear();
 
-        foreach (var button in _mouseButtonsDown.ToArray())
+        foreach (var button in _mouseButtonsDownAsSent.Values)
         {
             _video.SendMouseButton(button, false);
         }
-        _mouseButtonsDown.Clear();
+        _mouseButtonsDownAsSent.Clear();
 
         _pointerTracking = false;
     }

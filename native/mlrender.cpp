@@ -2957,6 +2957,21 @@ static ULONGLONG g_lastBtnUpTick = 0;
 static HHOOK g_kbHook = nullptr;
 static HWND g_kbRoot = nullptr;
 static bool g_kbSwallow = false;
+static int g_pointerCommand = 0; // 1 释放，2 强制，3 自动；由 UI 线程取走
+static bool g_localChord[256] = {};
+static bool g_remoteKeyDown[256] = {};
+static void ResetStreamKeys()
+{
+    for (int vk = 0; vk < 256; ++vk)
+    {
+        if (g_remoteKeyDown[vk]) MS_SendKey(vk, 0, 0);
+    }
+    ZeroMemory(g_remoteKeyDown, sizeof(g_remoteKeyDown));
+    ZeroMemory(g_localChord, sizeof(g_localChord));
+}
+static constexpr UINT kReleasePointer = WM_APP + 0x295;
+static bool HandlePointerChord(int vk, bool down);
+static void MenuAction();
 
 static LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wp, LPARAM lp)
 {
@@ -2977,6 +2992,9 @@ static LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wp, LPARAM lp)
     const int vk = (int)kb->vkCode;
 
     const bool down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+    if (HandlePointerChord(vk, down)) return 1;
+    if (down && (vk == VK_ESCAPE || vk == VK_RETURN || vk == VK_TAB || vk == VK_SPACE) && !g_remoteKeyDown[vk]) MenuAction();
+    if ((unsigned)vk < 256) g_remoteKeyDown[vk] = down;
     MS_SendKey(vk, down ? 1 : 0, KeyModifiers());
     return 1;   // 吞掉，不让本地系统处理（否则 Win 键会弹开始菜单且收不到抬键）
 }
@@ -3001,63 +3019,8 @@ static int KeyModifiers()
     return mods;
 }
 
-// 指针锁定（游戏内）：WM_MOUSEMOVE 改发相对位移，不再发绝对坐标。
-// C# 侧负责 ClipCursor + 把指针钉在中心 + 藏光标；这里只把"位置变化"翻译成相对移动。
-bool  g_pointerLocked = false;
-POINT g_lastMouse = {};
-bool  g_hasLastMouse = false;
-double g_mouseSensitivity = 1.0;   // 锁定模式相对位移倍率（1.0 = 原始）
-
-// 把系统指针钉回画面中心：不归中的话鼠标顶到 ClipCursor 边界就再也
-// 产生不了 WM_MOUSEMOVE（表现就是"视角到边界就停住"）。
-// 锁定期间每 16ms 执行：读真实光标位置 → 把这段时间的位移发给主机 → 指针钉回中心。
-// 关键：位移必须"先发再归中"。之前归中事件被丢弃，快速移动时会丢一段位移，画面就会抽动。
-void LockedMouseSendAndCenter()
-{
-    if (!g_pointerLocked || !g_host.child)
-    {
-        return;
-    }
-
-    RECT rc = {};
-    GetClientRect(g_host.child, &rc);
-    const int cw = rc.right > 0 ? rc.right : 1;
-    const int ch = rc.bottom > 0 ? rc.bottom : 1;
-
-    POINT center = { cw / 2, ch / 2 };   // 客户区坐标
-    POINT centerScreen = center;
-    ClientToScreen(g_host.child, &centerScreen);
-
-    POINT cur = {};
-    if (GetCursorPos(&cur))
-    {
-        POINT cli = cur;
-        ScreenToClient(g_host.child, &cli);
-
-        if (g_hasLastMouse)
-        {
-            const int dx = cli.x - g_lastMouse.x;
-            const int dy = cli.y - g_lastMouse.y;
-            if (dx != 0 || dy != 0)
-            {
-                // 必须用窗口客户区尺寸做基准，不能用交换链尺寸 g.w/g.h：
-                // HDR 固定交换链时 g.w 是“全屏尺寸”，拿它换算会把位移放大（视角跑快）。
-                const int vw = cw;
-                const int vh = ch;
-                const int hx = (int)llround(dx * (double)vw / cw * g_mouseSensitivity);
-                const int hy = (int)llround(dy * (double)vh / ch * g_mouseSensitivity);
-                if (hx != 0 || hy != 0)
-                {
-                    MS_SendMouseMove(hx, hy);
-                }
-            }
-        }
-    }
-
-    SetCursorPos(centerScreen.x, centerScreen.y);
-    g_lastMouse = center;
-    g_hasLastMouse = true;
-}
+// 指针锁定（游戏内）：只用前台 WM_INPUT 相对位移。
+#include "pointer_capture.inl"
 
 bool g_gearEnabled = true;
 int  g_gearDockSide = 0;      // 0=右 1=左 2=上 3=下
@@ -3093,16 +3056,8 @@ bool GearNear(int mx, int my, int w, int h)
     return mx >= gx - 12 && mx <= gx + 56 && my >= gy - 12 && my <= gy + 56;
 }
 
-bool g_leftDown = false;
-bool g_rightDown = false;
-bool g_midDown = false;
-
-void ReleaseAllButtons()
-{
-    if (g_leftDown) { MS_SendMouseButton(1, 0); g_leftDown = false; }
-    if (g_rightDown) { MS_SendMouseButton(3, 0); g_rightDown = false; }
-    if (g_midDown) { MS_SendMouseButton(2, 0); g_midDown = false; }
-}
+// 原生子窗口的左右键交换、滚轮反转及配对释放，集中在本功能自己的内联文件。
+#include "mouse_mapping.inl"
 
 bool g_gearDragging = false;
 bool g_gearMoved = false;
@@ -3214,6 +3169,25 @@ static bool g_touchPrewarmArmed = false;
 
 LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == WM_INPUT)
+    {
+        if (g_pointerLocked) HandleRawMouse((HRAWINPUT)lp);
+        return DefWindowProcW(hwnd, msg, wp, lp); // RIM_INPUT 必须交回系统清理
+    }
+    if (msg == kReleasePointer || msg == WM_DESTROY || (msg == WM_SHOWWINDOW && !wp))
+    {
+        ReleasePointer(msg == kReleasePointer);
+        if (msg == kReleasePointer) return 0;
+        if (msg == WM_DESTROY && hwnd == g_host.child)
+        {
+            g_pointerCommand = 0;
+            ResetStreamKeys();
+            g_kbSwallow = false;
+            g_kbRoot = nullptr;
+            if (g_kbHook) { UnhookWindowsHookEx(g_kbHook); g_kbHook = nullptr; }
+        }
+    }
+    if (msg == WM_WINDOWPOSCHANGED && g_pointerLocked) UpdatePointerClip();
     // 触摸屏会同时产生 WM_TOUCH 和"模拟鼠标消息"。主机支持触摸时，
     // 触摸已经单独发过，这里把鼠标复制品丢掉，否则单击会触发两次。
     // 只过滤"触摸模拟出来的鼠标消息"：WM_TOUCH 绝不能被丢，否则多点触摸只剩单点。
@@ -3269,6 +3243,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
     case WM_SETCURSOR:
     {
+        if (g_pointerLocked) { SetCursor(nullptr); return TRUE; }
         // 先看形状有没有变，再决定要不要重建。
         // BuildCursorFromHost 每次都会 CreateIconIndirect 出一个新 HCURSOR；
         // 旧代码在 id 没变时把新建的那个直接丢掉（既不复用也不 DestroyCursor）——
@@ -3464,10 +3439,9 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         const int mouseW = mouseClient.right > 0 ? mouseClient.right : 1;
         const int mouseH = mouseClient.bottom > 0 ? mouseClient.bottom : 1;
 
-        if (g_pointerLocked)
+        if (!g_gearDragging && BlockMenuPosition(g_leftDown || g_rightDown || g_midDown))
         {
-            // 锁定期间的位移统一由 LockedMouseSendAndCenter（16ms 定时器）读取发送。
-            // 这里只吞掉消息，绝不再走绝对坐标路径。
+            // 捕获期间相对位移只来自 WM_INPUT，不能重复发送绝对位置。
             return 0;
         }
 
@@ -3513,40 +3487,34 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SetCapture(hwnd);
             return 0;
         }
-        MS_SendMouseButton(1, 1);
-        g_leftDown = true;
+        PressNativeMouseButton(1);
         return 0;
 
     case WM_LBUTTONUP:
-        MS_SendMouseButton(1, 0);
-        g_leftDown = false;
+        if (ReleaseNativeMouseButton(1) == 1) MenuAction();
         g_lastBtnUpTick = GetTickCount64();
         return 0;
 
     case WM_RBUTTONDOWN:
-        MS_SendMouseButton(3, 1);
-        g_rightDown = true;
+        PressNativeMouseButton(3);
         return 0;
 
     case WM_RBUTTONUP:
-        MS_SendMouseButton(3, 0);
-        g_rightDown = false;
+        if (ReleaseNativeMouseButton(3) == 1) MenuAction();
         g_lastBtnUpTick = GetTickCount64();
         return 0;
 
     case WM_MBUTTONDOWN:
-        MS_SendMouseButton(2, 1);
-        g_midDown = true;
+        PressNativeMouseButton(2);
         return 0;
 
     case WM_MBUTTONUP:
-        MS_SendMouseButton(2, 0);
-        g_midDown = false;
+        ReleaseNativeMouseButton(2);
         g_lastBtnUpTick = GetTickCount64();
         return 0;
 
-    case WM_MOUSEWHEEL:  MS_SendMouseScroll(GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA); return 0;
-    case WM_MOUSEHWHEEL: MS_SendMouseHScroll(-GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA); return 0;
+    case WM_MOUSEWHEEL:  SendNativeMouseWheel(GET_WHEEL_DELTA_WPARAM(wp), false); return 0;
+    case WM_MOUSEHWHEEL: SendNativeMouseWheel(GET_WHEEL_DELTA_WPARAM(wp), true); return 0;
     case WM_MOUSELEAVE:
         ReleaseAllButtons();
         g_host.lastCursor = nullptr;   // 离开画面后别的窗口会改光标，回来必须重新设置
@@ -3558,11 +3526,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
 
     case WM_TIMER:
-        // 指针锁定：周期性归中，保证鼠标永远有移动空间
-        if (wp == 3 && g_pointerLocked)
-        {
-            LockedMouseSendAndCenter();
-        }
+        if (wp == 1 && g_pointerLocked && !PointerForeground()) ReleasePointer(false);
 
         if (wp == 1 && !g_gearDragging && g_gearShown &&
             GetTickCount64() - g_gearLastHover > 1500)
@@ -3577,9 +3541,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             const bool r = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
             const bool m = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
 
-            if (g_leftDown && !l) { MS_SendMouseButton(1, 0); g_leftDown = false; }
-            if (g_rightDown && !r) { MS_SendMouseButton(3, 0); g_rightDown = false; }
-            if (g_midDown && !m) { MS_SendMouseButton(2, 0); g_midDown = false; }
+            if (PollNativeMouseButtons(l, r, m)) MenuAction();
         }
         return 0;
 
@@ -3894,6 +3856,7 @@ extern "C" __declspec(dllexport) int ML_HostChild(void* parent, int x, int y, in
         x, y, w, h, g_host.parent, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (g_host.child)
     {
+        ResetNativeMouseWheelRemainders();
         ShowWindow(g_host.child, SW_SHOWNOACTIVATE);
         UpdateWindow(g_host.child);
         SetTimer(g_host.child, 1, 200, nullptr);
@@ -4090,6 +4053,7 @@ extern "C" __declspec(dllexport) int ML_HostChildWin32(void* parent, int w, int 
         return -2;
     }
 
+    ResetNativeMouseWheelRemainders();
     ShowWindow(g_host.child, SW_SHOW);
     // TWF_FINETOUCH（不是 TWF_WANTPALM）：不做手掌拒绝，否则第二根手指会被当手掌剔掉，多点只剩单点
     BOOL touchOk = RegisterTouchWindow(g_host.child, TWF_FINETOUCH);
@@ -4160,6 +4124,12 @@ extern "C" __declspec(dllexport) int ML_GetMouseButtons(void)
     return mask;
 }
 
+// 由 UI 线程调用。选项只影响之后发往远端的原生鼠标键和滚轮，始终保持原生子窗口的物理键标记。
+extern "C" __declspec(dllexport) void ML_SetMouseOptions(int swapButtons, int reverseScroll)
+{
+    SetNativeMouseOptions(swapButtons, reverseScroll);
+}
+
 extern "C" __declspec(dllexport) void ML_SetMouseSensitivity(double value)
 {
     if (value < 0.1)
@@ -4173,29 +4143,32 @@ extern "C" __declspec(dllexport) void ML_SetMouseSensitivity(double value)
     g_mouseSensitivity = value;
 }
 
-extern "C" __declspec(dllexport) void ML_SetPointerLock(int locked)
+extern "C" __declspec(dllexport) int ML_SetPointerLock(int locked)
 {
-    const bool on = locked != 0;
-    if (on == g_pointerLocked)
-    {
-        return;
-    }
+    if (locked == 1) return AcquirePointer();
+    if (locked == 2) EnterGameMenu();
+    if (locked == 0) ReleasePointer(true);
+    return g_pointerLocked ? 1 : 0;
+}
 
-    g_pointerLocked = on;
-    g_hasLastMouse = false;   // 切换后第一帧只当锚点
+extern "C" __declspec(dllexport) int ML_TakePointerCommand()
+{
+    const int cmd = g_pointerCommand;
+    g_pointerCommand = 0;
+    return cmd;
+}
 
-    if (g_host.child)
+extern "C" void ML_PointerWindowChanged(int active)
+{
+    if (!active)
     {
-        if (on)
-        {
-            SetTimer(g_host.child, 3, 16, nullptr);   // 16ms：发位移 + 归中
-            LockedMouseSendAndCenter();
-        }
-        else
-        {
-            KillTimer(g_host.child, 3);
-        }
+        const bool wasMenu = g_gameMenu;
+        ReleasePointer(false);
+        g_gameMenu = wasMenu;
+        ReleaseAllButtons();
+        ResetStreamKeys();
     }
+    else if (g_pointerLocked) UpdatePointerClip();
 }
 
 extern "C" __declspec(dllexport) void ML_SetGearEnabled(int enabled)

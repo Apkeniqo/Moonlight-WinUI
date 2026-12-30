@@ -72,12 +72,9 @@ internal static class AppEdgeFadePolicy
 public sealed partial class MainWindow
 {
     // 原 XAML 始终直接显示；仅把 AppContentHost 的合成 Visual 在启用侧裁窄带，
-    // 由同尺寸的清晰副本和上方多档真实高斯覆盖，外缘 alpha 降为零以露出 Mica。
+    // 由同尺寸的清晰副本以纯渐隐接替，外缘 alpha 降为零以露出 Mica。
     // AppScroll 保持不透明作为采样源；输出挂在同级非命中 Canvas，不改变布局或命中。
-    internal const int AppEdgeBlurTierCount = 4;
     internal const int AppEdgeMaskSegments = 18;
-    // Win2D GaussianBlurEffect.BlurAmount，单位 DIP；外强内弱，不是多层平移近似。
-    internal static readonly float[] AppEdgeBlurTierSigmas = { 2.4f, 5.2f, 9.5f, 16f };
 
     private Compositor? _appEdgeCompositor;
     private ContainerVisual? _appEdgeRoot;
@@ -90,10 +87,6 @@ public sealed partial class MainWindow
     private CompositionClip? _appEdgeOriginalClip;
     private InsetClip? _appEdgeSourceClip;
     private bool _appEdgeSourceClipApplied;
-    private readonly SpriteVisual?[] _appEdgeBlurLeft = new SpriteVisual?[AppEdgeBlurTierCount];
-    private readonly SpriteVisual?[] _appEdgeBlurRight = new SpriteVisual?[AppEdgeBlurTierCount];
-    private readonly CompositionLinearGradientBrush?[] _appEdgeBlurLeftMask = new CompositionLinearGradientBrush?[AppEdgeBlurTierCount];
-    private readonly CompositionLinearGradientBrush?[] _appEdgeBlurRightMask = new CompositionLinearGradientBrush?[AppEdgeBlurTierCount];
     private bool _appEdgeAttached;
     private bool _appEdgeUnavailable;
     private bool _appEdgeUpdateQueued;
@@ -165,14 +158,6 @@ public sealed partial class MainWindow
                 UpdateAppEdgeSharpMask(plan.Width, plan.Band, plan.LeftStrength, plan.RightStrength);
             }
 
-            for (var i = 0; i < AppEdgeBlurTierCount; i++)
-            {
-                _appEdgeBlurLeft[i]!.Opacity = plan.LeftStrength;
-                _appEdgeBlurLeft[i]!.IsVisible = plan.LeftStrength > 0;
-                _appEdgeBlurRight[i]!.Opacity = plan.RightStrength;
-                _appEdgeBlurRight[i]!.IsVisible = plan.RightStrength > 0;
-            }
-
             ApplyAppEdgeClips(plan.Width, plan.Height, plan.Band,
                 plan.LeftStrength > 0, plan.RightStrength > 0);
             if (!_appEdgeAttached)
@@ -231,7 +216,7 @@ public sealed partial class MainWindow
         var root = compositor.CreateContainerVisual();
 
         // Win2D AlphaMaskEffect 在图内合成 alpha；不把渐变直接用作只接受 SurfaceBrush 的 CompositionMaskBrush。
-        // 源与遮罩由 CompositionEffectBrush 的真实输入参数绑定，两侧/各档各自复用。
+        // 源与遮罩由 CompositionEffectBrush 的真实输入参数绑定，左右两侧复用同一工厂与遮罩。
         var sharpMask = CreateAppEdgeMask(compositor);
         var sharpGraph = new AlphaMaskEffect
         {
@@ -262,56 +247,12 @@ public sealed partial class MainWindow
         _appEdgeSharpBandRightVisual = sharpRight;
         _appEdgeSharpMask = sharpMask;
         _appEdgeSourceHostVisual = ElementCompositionPreview.GetElementVisual(AppContentHost);
-
-        for (var i = 0; i < AppEdgeBlurTierCount; i++)
-        {
-            var blur = new GaussianBlurEffect
-            {
-                Name = "EdgeBlur",
-                BlurAmount = AppEdgeBlurTierSigmas[i],
-                BorderMode = EffectBorderMode.Hard,
-                Optimization = EffectOptimization.Balanced,
-                Source = new CompositionEffectSourceParameter("source"),
-            };
-            var masked = new AlphaMaskEffect
-            {
-                Name = "EdgeComposite",
-                Source = blur,
-                AlphaMask = new CompositionEffectSourceParameter("mask"),
-            };
-            var factory = compositor.CreateEffectFactory(masked);
-            for (var side = 0; side < 2; side++)
-            {
-                var mask = CreateAppEdgeMask(compositor);
-                var effect = factory.CreateBrush();
-                effect.SetSourceParameter("source", CreateAppEdgeSource(compositor, surface));
-                effect.SetSourceParameter("mask", mask);
-                var sprite = compositor.CreateSpriteVisual();
-                sprite.Brush = effect;
-                sprite.Opacity = 0;
-                sprite.IsVisible = false;
-                // 清晰层在底、模糊层在上：上层按 alpha 覆盖底层，才能保住整体覆盖率而不漏底。
-                root.Children.InsertAtTop(sprite);
-                if (side == 0)
-                {
-                    _appEdgeBlurLeft[i] = sprite;
-                    _appEdgeBlurLeftMask[i] = mask;
-                }
-                else
-                {
-                    _appEdgeBlurRight[i] = sprite;
-                    _appEdgeBlurRightMask[i] = mask;
-                }
-            }
-        }
     }
 
     private void ConfigureAppEdgeMasks(double width, double height, double band)
     {
-        var compositor = _appEdgeCompositor!;
         var w = (float)width;
         var h = (float)height;
-        var b = (float)band;
         _appEdgeSurface!.SourceSize = new Vector2(w, h);
         _appEdgeRoot!.Size = new Vector2(w, h);
         _appEdgeSharpMask!.EndPoint = new Vector2(w, 0);
@@ -322,46 +263,16 @@ public sealed partial class MainWindow
         _appEdgeSharpBandLeftVisual.Offset = Vector3.Zero;
         _appEdgeSharpBandRightVisual.Offset = Vector3.Zero;
 
-        for (var i = 0; i < AppEdgeBlurTierCount; i++)
-        {
-            var tier = i;
-            var left = _appEdgeBlurLeft[i]!;
-            var right = _appEdgeBlurRight[i]!;
-            left.Size = new Vector2(w, h);
-            right.Size = new Vector2(w, h);
-            left.Offset = Vector3.Zero;
-            right.Offset = Vector3.Zero;
-
-            var leftMask = _appEdgeBlurLeftMask[i]!;
-            var rightMask = _appEdgeBlurRightMask[i]!;
-            leftMask.EndPoint = new Vector2(w, 0);
-            rightMask.EndPoint = new Vector2(w, 0);
-            leftMask.ColorStops.Clear();
-            rightMask.ColorStops.Clear();
-            for (var step = 0; step <= AppEdgeMaskSegments; step++)
-            {
-                var fraction = step / (float)AppEdgeMaskSegments;
-                var leftX = fraction * b;
-                var leftAlpha = AppEdgeBandAlpha(tier, leftX, b);
-                var rightX = w - b + fraction * b;
-                var rightAlpha = AppEdgeBandAlpha(tier, (1 - fraction) * b, b);
-                leftMask.ColorStops.Add(compositor.CreateColorGradientStop(leftX / w, Color.FromArgb(ToEdgeAlpha(leftAlpha), 255, 255, 255)));
-                rightMask.ColorStops.Add(compositor.CreateColorGradientStop(rightX / w, Color.FromArgb(ToEdgeAlpha(rightAlpha), 255, 255, 255)));
-            }
-        }
-
         _appEdgeMaskWidth = width;
         _appEdgeMaskHeight = height;
         _appEdgeMaskBand = band;
         _appEdgeSharpLeft = -1;
         _appEdgeSharpRight = -1;
-        LogDiag($"app edge optics: masks width={width:F1} height={height:F1} band={band:F1} " +
-                $"sigmas={string.Join('/', AppEdgeBlurTierSigmas.Select(s => s.ToString("F1")))} tiers={AppEdgeBlurTierCount}");
+        LogDiag($"app edge optics: masks width={width:F1} height={height:F1} band={band:F1} mode=fade");
     }
 
     /// <summary>
-    /// 清晰层只在启用侧边带里被替换；未启用方向保持 alpha=1，中心与空白仍显示原画面。
-    /// 模糊层在清晰层上方，不能直接按 1-t 叠加；先求上方覆盖 B，再解 B+(1-B)S=目标覆盖。
+    /// 清晰层只在启用侧边带里以纯渐隐替换；未启用方向保持 alpha=1，中心与空白仍显示原画面。
     /// </summary>
     private void UpdateAppEdgeSharpMask(double width, double band, float leftStrength, float rightStrength)
     {
@@ -406,41 +317,7 @@ public sealed partial class MainWindow
         _appEdgeSharpRight = rightStrength;
     }
 
-    // d 是从视口外缘向内的距离（DIP）。a 控通向真实背景的整体透明渐隐，t 控模糊→清晰的交叉量。
-    private static float AppEdgeFade(float d, float band) => AppEdgeSmoothStep(0, band * 0.66f, d);
-    private static float AppEdgeBlurMix(float d, float band) => 1 - AppEdgeSmoothStep(band * 0.08f, band * 0.92f, d);
-
-    private float AppEdgeSharpAlpha(float d, float band, float strength)
-    {
-        var target = 1 - strength + strength * AppEdgeFade(d, band);
-        var transparent = 1f;
-        for (var i = 0; i < AppEdgeBlurTierCount; i++)
-        {
-            transparent *= 1 - strength * AppEdgeBandAlpha(i, d, band);
-        }
-        var above = 1 - transparent;
-        if (above >= target - 0.00001f)
-        {
-            return 0;
-        }
-        return Math.Clamp((target - above) / (1 - above), 0, 1);
-    }
-
-    // 模糊层 alpha = a*t*w；四档权重总和为 1；外强内弱，各档真实高斯交叉淡化。
-    private float AppEdgeBandAlpha(int tier, float d, float band)
-    {
-        var q1 = AppEdgeSmoothStep(band * 0.16f, band * 0.40f, d);
-        var q2 = AppEdgeSmoothStep(band * 0.42f, band * 0.68f, d);
-        var q3 = AppEdgeSmoothStep(band * 0.62f, band * 0.88f, d);
-        var weight = tier switch
-        {
-            0 => q1 * q2 * q3,
-            1 => q1 * q2 * (1 - q3),
-            2 => q1 * (1 - q2),
-            _ => 1 - q1,
-        };
-        return AppEdgeFade(d, band) * AppEdgeBlurMix(d, band) * weight;
-    }
+    private static float AppEdgeSharpAlpha(float d, float band, float strength) => 1f - strength * (1f - AppEdgeSmoothStep(0, band, d));
 
     private static float AppEdgeSmoothStep(float from, float to, float value)
     {
@@ -462,7 +339,7 @@ public sealed partial class MainWindow
         var b = (float)band;
         var scale = AppEdgeCanvas.XamlRoot?.RasterizationScale ?? 1;
         if (!double.IsFinite(scale) || scale <= 0) { scale = 1; }
-        // 同一分界取整到物理像素：清晰副本与模糊层的 Clip 和工作区均复用它，避免接缝和重复叠加。
+        // 同一分界取整到物理像素：清晰副本的 Clip 与工作区均复用它，避免接缝和重复叠加。
         // 缓存直接比较对齐后的分界，尺寸不变但 band 或 DPI 变化（切行数/切屏）也不会误复用。
         var leftEnd = (float)(Math.Round(b * scale) / scale);
         var rightStart = (float)(Math.Round((width - b) * scale) / scale);
@@ -491,19 +368,11 @@ public sealed partial class MainWindow
         _appEdgeSharpBandLeftVisual.IsVisible = leftActive;
         _appEdgeSharpBandRightVisual.IsVisible = rightActive;
 
-        for (var i = 0; i < AppEdgeBlurTierCount; i++)
-        {
-            _appEdgeBlurLeft[i]!.Clip = leftClip;
-            _appEdgeBlurRight[i]!.Clip = rightClip;
-            _appEdgeBlurLeft[i]!.IsVisible = leftActive;
-            _appEdgeBlurRight[i]!.IsVisible = rightActive;
-        }
-
         _appEdgeSourceClip!.TopInset = 0;
         _appEdgeSourceClip.BottomInset = 0;
         _appEdgeSourceClip.LeftInset = leftActive ? leftEnd : 0;
         _appEdgeSourceClip.RightInset = rightActive ? w - rightStart : 0;
-        // 中心与未启用方向仍直接显示原层；被裁的启用侧由同范围清晰+模糊副本接替。
+        // 中心与未启用方向仍直接显示原层；被裁的启用侧由同范围清晰副本以纯渐隐接替。
         sourceVisual.Clip = _appEdgeSourceClip;
         _appEdgeClipState = state;
         _appEdgeClipWidth = width;
@@ -537,11 +406,6 @@ public sealed partial class MainWindow
         _appEdgeAttached = false;
         _appEdgeSharpBandLeftVisual!.IsVisible = false;
         _appEdgeSharpBandRightVisual!.IsVisible = false;
-        for (var i = 0; i < AppEdgeBlurTierCount; i++)
-        {
-            _appEdgeBlurLeft[i]!.IsVisible = false;
-            _appEdgeBlurRight[i]!.IsVisible = false;
-        }
         LogDiag($"app edge optics: active=false offset={AppScroll.HorizontalOffset:F1} " +
                 $"scrollable={AppScroll.ScrollableWidth:F1}; original clip restored");
     }
@@ -569,10 +433,6 @@ public sealed partial class MainWindow
         _appEdgeSharpBandLeftVisual = null;
         _appEdgeSharpBandRightVisual = null;
         _appEdgeSharpMask = null;
-        Array.Clear(_appEdgeBlurLeft);
-        Array.Clear(_appEdgeBlurRight);
-        Array.Clear(_appEdgeBlurLeftMask);
-        Array.Clear(_appEdgeBlurRightMask);
         _appEdgeMaskWidth = _appEdgeMaskHeight = _appEdgeMaskBand = -1;
         _appEdgeSharpLeft = _appEdgeSharpRight = -1;
     }

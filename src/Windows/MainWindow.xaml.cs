@@ -82,6 +82,7 @@ public sealed partial class MainWindow : Window
     {
         Instance = this;
         InitializeComponent();
+        InitHostReorder();
         InitSettingsNavigation();
         RefreshHostPresetPicker(null);
         // 鼠标停在分类指示条（三列中的独立列）上滚轮也要能滚设置页：复用视口的同一个滚轮处理器。
@@ -555,6 +556,7 @@ public sealed partial class MainWindow : Window
         // slot 固定尺寸（卡片 ×1.05），卡片在里面整体缩放，命中层不缩放。
         var slot = FluentCard.CreateSlot(card, DeviceList.Items.Count);
         slot.Tag = host;
+        EnableHostReorder(slot);
         slot.Tapped += DeviceCard_Tapped;
         slot.RightTapped += DeviceCard_RightTapped;
         return slot;
@@ -2435,6 +2437,7 @@ public sealed partial class MainWindow : Window
         FileTransferMaxText.Text = _settings.FileTransferMaxMb <= 0
             ? "不限制"
             : $"{_settings.FileTransferMaxMb} MB";
+        PointerCaptureBox.SelectedIndex = _settings.PointerCaptureMode;
         MouseSensitivitySlider.Value = Math.Clamp(_settings.MouseSensitivity, 0.3, 2.0);
         MouseSensitivityText.Text = $"{_settings.MouseSensitivity:F2}×";
         CodecBox.SelectedIndex = Math.Clamp(_settings.Codec, 0, 4);
@@ -2510,6 +2513,13 @@ public sealed partial class MainWindow : Window
 
         _settings.Fps = fps;
         PersistSettings($"{_settings.Width}×{_settings.Height}@{fps}");
+    }
+
+    private void PointerCaptureBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_settingsReady || PointerCaptureBox.SelectedIndex < 0) return;
+        _settings.PointerCaptureMode = PointerCaptureBox.SelectedIndex;
+        PersistSettings($"光标捕获模式 {_settings.PointerCaptureMode}");
     }
 
     private void MouseSensitivitySlider_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
@@ -3014,6 +3024,7 @@ public sealed partial class MainWindow : Window
         _settings.FullScreen = defaults.FullScreen;
         _settings.SwapMouseButtons = defaults.SwapMouseButtons;
         _settings.AbsoluteMouse = defaults.AbsoluteMouse;
+        _settings.PointerCaptureMode = defaults.PointerCaptureMode;
         _settings.MouseSensitivity = defaults.MouseSensitivity;
         _settings.ReverseScroll = defaults.ReverseScroll;
         _settings.ClipboardImageSync = defaults.ClipboardImageSync;

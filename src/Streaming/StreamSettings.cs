@@ -114,6 +114,9 @@ public sealed class StreamSettings
     /// </summary>
     public bool AbsoluteMouse { get; set; } = true;
 
+    /// <summary>捕获策略：0 自动、1 强制、2 禁止。旧设置默认自动。</summary>
+    public int PointerCaptureMode { get; set; }
+
     /// <summary>指针锁定（游戏内）时的相对位移倍率：1.0 = 原始，调小可抵消主机的鼠标加速。</summary>
     public double MouseSensitivity { get; set; } = 1.0;
 
@@ -195,6 +198,7 @@ public sealed class StreamSettings
     /// <summary>把手工改坏的 settings.json 拉回可用范围。</summary>
     public StreamSettings Normalized()
     {
+        if (PointerCaptureMode is < 0 or > 2) PointerCaptureMode = 0;
         if (MouseSensitivity is < 0.2 or > 3.0)
         {
             MouseSensitivity = 1.0;

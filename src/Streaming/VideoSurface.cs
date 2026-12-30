@@ -340,13 +340,26 @@ public sealed class VideoSurface : IDisposable
     private static extern uint MS_HostFeatures();
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void ML_SetPointerLock(int locked);
+    private static extern int ML_SetPointerLock(int locked);
+
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int ML_TakePointerCommand();
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern void ML_SetMouseSensitivity(double value);
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern int ML_GetMouseButtons();
+
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void ML_SetMouseOptions(int swapButtons, int reverseScroll);
+
+    /// <summary>把当前会话的鼠标选项下发给原生子窗口；每次启动都必须下发，包括两个 false。</summary>
+    public bool SetMouseOptions(bool swapButtons, bool reverseScroll)
+    {
+        try { ML_SetMouseOptions(swapButtons ? 1 : 0, reverseScroll ? 1 : 0); return true; }
+        catch (EntryPointNotFoundException) { return false; }
+    }
 
     /// <summary>
     /// 原生子窗口当前的鼠标按键位图（1 左 / 2 右 / 4 中）。
@@ -363,11 +376,11 @@ public sealed class VideoSurface : IDisposable
         try { ML_SetMouseSensitivity(value); } catch { }
     }
 
-    /// <summary>指针锁定：native 侧把 WM_MOUSEMOVE 翻译成相对位移（Win32 串流窗口模式下用）。</summary>
-    public void SetPointerLock(bool locked)
-    {
-        try { ML_SetPointerLock(locked ? 1 : 0); } catch { }
-    }
+    // 原生窗口拥有 Raw Input 和系统指针约束，失焦时可先于托管层释放。
+    public bool SetPointerLock(bool locked) => ML_SetPointerLock(locked ? 1 : 0) != 0;
+    public void EnterGameMenu() => ML_SetPointerLock(2);
+    public bool PointerLocked => ML_SetPointerLock(-1) != 0;
+    public int TakePointerCommand() => ML_TakePointerCommand();
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern int MS_CursorInfo(out int visible, out int shapeId, out int width, out int height, out int hotX, out int hotY);

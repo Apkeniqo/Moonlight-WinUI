@@ -63,7 +63,7 @@
                     <Grid Grid.Row="0">
                         <StackPanel Spacing="2" VerticalAlignment="Center">
                             <TextBlock Text="电脑" FontSize="28" FontWeight="SemiBold" />
-                            <TextBlock Text="选择电脑开始串流；带锁图标的是未配对电脑，点击即可配对" FontSize="12" Opacity="0.6" />
+                            <TextBlock Text="单击连接，拖动已配对电脑可排序；点击带锁电脑进行配对" FontSize="12" Opacity="0.6" />
                             <!-- 精简发现状态：重试已整合到右上角「刷新」按钮；不再单独设「局域网设备」标题和第二个列表 -->
                             <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,4,110,0"
                                         VerticalAlignment="Center">
@@ -470,6 +470,15 @@
                             <!-- 鼠标 -->
                             <StackPanel x:Name="SectionMouse" Spacing="8">
                                 <TextBlock Text="鼠标" FontSize="18" FontWeight="SemiBold" />
+                                <StackPanel Orientation="Horizontal" Spacing="12">
+                                    <TextBlock Text="光标捕获" Width="110" VerticalAlignment="Center" />
+                                    <ComboBox x:Name="PointerCaptureBox" Width="200" SelectionChanged="PointerCaptureBox_SelectionChanged" AutomationProperties.Name="光标捕获">
+                                        <ComboBoxItem Content="自动（游戏内）" />
+                                        <ComboBoxItem Content="强制捕获" />
+                                        <ComboBoxItem Content="禁止捕获" />
+                                    </ComboBox>
+                                </StackPanel>
+                                <TextBlock Text="仅在串流窗口位于前台时捕获。按 Ctrl+Alt+Shift 加 Q 释放并暂停捕获，L 强制捕获，A 恢复自动。快捷键仅影响本次串流。" TextWrapping="Wrap" FontSize="12" Opacity="0.65" />
 
                                 <Grid ColumnSpacing="12">
                                     <Grid.ColumnDefinitions>
