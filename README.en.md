@@ -5,7 +5,7 @@
 **A Moonlight / Sunshine streaming client for Windows**
 WinUI 3 shell + native Win32 render window
 
-![version](https://img.shields.io/badge/version-1.1.83-blue)
+![version](https://img.shields.io/badge/version-1.1.87-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
@@ -54,6 +54,12 @@ Moonlight For PC is a Windows Moonlight client for low-latency streaming from
 - **Distribution**: self-contained executable with the Windows App SDK runtime bundled — no extra dependencies after installation.
 
 ## What's New
+
+### 1.1.87 (stable release)
+
+- **Mouse settings**: The native streaming window now respects swapped mouse buttons and reversed scrolling. Changes apply immediately to sessions using global defaults. Named presets use their own mouse settings.
+- **Pointer capture**: Choose automatic, forced or disabled capture. The native window now uses Raw Input for relative motion, releases the pointer on focus loss and reduces camera jumps when resuming from in-game menus. Hold `Ctrl+Alt+Shift` and press `Q` to release and suspend capture, `L` to force capture or `A` to restore automatic capture for this session.
+- **Cards**: Drag paired PCs across rows to reorder them. The order is saved on drop. App cards now fade without blur at edges where more content is available.
 
 ### 1.1.83 (stable release)
 
@@ -149,16 +155,16 @@ Compared with the previous stable release **1.1.78.1** (including fixes after th
 Grab `MoonlightForPC-Setup-<version>.exe` from
 [Releases](https://github.com/Apkeniqo/Moonlight-WinUI/releases/latest) and run it.
 
-> The installer is **unsigned** (Authenticode status `NotSigned`), so Windows may warn about an unknown publisher or show a SmartScreen warning. Download only from this repository's Releases page and verify the publisher's checksum: compute the SHA-256 with `Get-FileHash .\MoonlightForPC-Setup-1.1.83.exe -Algorithm SHA256` and compare it with the value published by the publisher; do not run the file if the source or checksum does not match.
+> The installer is **unsigned** (Authenticode status `NotSigned`), so Windows may warn about an unknown publisher or show a SmartScreen warning. Download only from this repository's Releases page and verify the publisher's checksum: compute the SHA-256 with `Get-FileHash .\MoonlightForPC-Setup-1.1.87.exe -Algorithm SHA256` and compare it with the value published by the publisher; do not run the file if the source or checksum does not match.
 
 Silent install and uninstall:
 
 ```powershell
 # Silent install to the default path
-MoonlightForPC-Setup-1.1.83.exe /silent
+MoonlightForPC-Setup-1.1.87.exe /silent
 
 # Silent install to a custom path
-MoonlightForPC-Setup-1.1.83.exe /silent /dir="D:\Apps\Moonlight For PC"
+MoonlightForPC-Setup-1.1.87.exe /silent /dir="D:\Apps\Moonlight For PC"
 
 # Uninstall
 & "C:\Program Files\Moonlight For PC\Uninstall.exe" /uninstall

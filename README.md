@@ -5,7 +5,7 @@
 **Windows 上的 Moonlight / Sunshine 串流客户端**
 WinUI 3 界面 + 原生 Win32 渲染窗口
 
-![version](https://img.shields.io/badge/version-1.1.83-blue)
+![version](https://img.shields.io/badge/version-1.1.87-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
@@ -54,6 +54,12 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 - **分发形式**：自包含可执行文件，已内置 Windows App SDK 运行时，安装后无需额外依赖。
 
 ## 最近更新
+
+### 1.1.87（正式版）
+
+- **鼠标设置**：修复「交换鼠标左右键」和「反转滚轮方向」在原生串流窗口中不生效的问题。全局默认会话可实时调整；使用命名预设时，以预设中的选项为准。
+- **光标捕获**：支持自动、强制和禁止捕获。原生窗口使用 Raw Input 读取相对位移，切出窗口时释放光标，减少从游戏菜单恢复时的视角跳动。按 `Ctrl+Alt+Shift` 加 `Q` 释放并暂停捕获、`L` 强制捕获、`A` 恢复自动，仅影响本次串流。
+- **卡片**：已配对电脑可跨行拖动排序，松手后保存。应用列表可滚动的一侧改为透明渐隐，取消高斯模糊。
 
 ### 1.1.83（正式版）
 
@@ -152,16 +158,16 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 前往 [Releases](https://github.com/Apkeniqo/Moonlight-WinUI/releases/latest) 下载
 `MoonlightForPC-Setup-<version>.exe`，双击安装。
 
-> 安装包**未做代码签名**（Authenticode 状态为 `NotSigned`），Windows 可能提示未知发布者或显示 SmartScreen 警告。请只从本仓库 Releases 页面下载，并核对发布方给出的校验值：可用 `Get-FileHash .\MoonlightForPC-Setup-1.1.83.exe -Algorithm SHA256` 计算 SHA-256 后与发布方公布的校验值比对；来源或校验值不符时请不要运行。
+> 安装包**未做代码签名**（Authenticode 状态为 `NotSigned`），Windows 可能提示未知发布者或显示 SmartScreen 警告。请只从本仓库 Releases 页面下载，并核对发布方给出的校验值：可用 `Get-FileHash .\MoonlightForPC-Setup-1.1.87.exe -Algorithm SHA256` 计算 SHA-256 后与发布方公布的校验值比对；来源或校验值不符时请不要运行。
 
 静默安装与卸载：
 
 ```powershell
 # 静默安装到默认路径
-MoonlightForPC-Setup-1.1.83.exe /silent
+MoonlightForPC-Setup-1.1.87.exe /silent
 
 # 静默安装到指定路径
-MoonlightForPC-Setup-1.1.83.exe /silent /dir="D:\Apps\Moonlight For PC"
+MoonlightForPC-Setup-1.1.87.exe /silent /dir="D:\Apps\Moonlight For PC"
 
 # 卸载
 & "C:\Program Files\Moonlight For PC\Uninstall.exe" /uninstall
