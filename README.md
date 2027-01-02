@@ -1,11 +1,11 @@
 <div align="center">
 
-# Moonlight For PC
+# Moonlight for Windows
 
 **Windows 上的 Moonlight / Sunshine 串流客户端**
 WinUI 3 界面 + 原生 Win32 渲染窗口
 
-![version](https://img.shields.io/badge/version-1.1.87-blue)
+![version](https://img.shields.io/badge/version-2027.01.02.0002-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
@@ -37,7 +37,7 @@ WinUI 3 界面 + 原生 Win32 渲染窗口
 
 ## 简介
 
-Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接运行
+Moonlight for Windows 是面向 Windows 的 Moonlight 客户端实现，用于连接运行
 [Sunshine](https://github.com/LizardByte/Sunshine) 的主机进行低延迟串流。
 
 **推荐服务端**：
@@ -54,6 +54,24 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 - **分发形式**：自包含可执行文件，已内置 Windows App SDK 运行时，安装后无需额外依赖。
 
 ## 最近更新
+
+### 2027.01.02.0002（正式版）
+
+本版汇总上一正式版 **1.1.87** 以来的更新，重点改进虚拟剪贴板的文件传输与界面语言。
+
+- **虚拟剪贴板文件**：支持多个文件和文件夹，保留名称、目录结构与长度；按请求偏移定位回读，读满声明长度后释放底层流，后续回读按需重新打开或跳读。清单不完整、同名冲突、源文件不可读或已不存在、发送失败时整批拒绝并提示，不再静默漏发其中一部分。
+- **传输校验**：客户端回传分块时，若源文件大小或修改时间已变化、读取不足或偏移越界，明确返回错误；下载响应支持分块（chunked）跨包增量解析，截断、格式错误或长度不符不再当作成功。
+- **轮询与处理**：发出文件清单后短期加快剪贴板轮询，观察到分块请求或分块仍在处理时保持快速，请求在有界队列中后台处理，空闲后恢复保守间隔；不承诺传输速度或断点续传。收到主机文件清单后不再固定忽略本地剪贴板 4 秒，改为按剪贴板序号只跳过本程序自身写入的回声。
+- **界面语言**：设置页可选跟随系统、简体中文、繁體中文、English、日本語；默认跟随系统显示语言，其他语言回退英文。
+- **版本与名称**：版本号采用北京时间 `yyyy.MM.dd.xxxx`，本版为 `2027.01.02.0002`；应用、安装器及系统快捷方式统一更名为 **Moonlight for Windows**，安装包文件名保持 `MoonlightForPC-Setup-<version>.exe`。
+
+### 2026.12.31.0001（本地构建）
+
+版本号改为北京时间 `yyyy.MM.dd.xxxx`，每天从 `0001` 开始。打包自动编号，普通编译不变。
+
+### 1.1.88（本地开发版）
+
+应用、安装器及系统快捷方式统一更名为 **Moonlight for Windows**。
 
 ### 1.1.87（正式版）
 
@@ -117,8 +135,8 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 | 输入 | 键盘、鼠标（绝对 / 相对两种模式、自动指针锁定、滚轮、灵敏度、左右键交换） |
 | 手柄 | 最多 4 槽，支持 Xbox / PlayStation（DualShock、DualSense）：按键、摇杆、扳机、震动回传、触控板；失焦发中立、可热插拔；设置页为统一「启用手柄」开关（下次串流生效）；SDL 初始化失败才禁用输入，不影响串流。高级反馈按真实设备能力：自适应扳机（仅真实 DualSense / DualSense Edge 且 DS5 身份有效）、LED、体感、电量上报；USB 四声道 48 kHz 原始 PCM 触觉为实验性，需实体端点匹配就绪并配合游戏与 Foundation Sunshine 原生 DualSense 组件，蓝牙无原始 PCM；灯光转发不等于扳机已发送或生效，不宣称实机验证 |
 | 光标 | 本地光标模式（主机推送形状）与视频内合成两种方式 |
-| 剪贴板 | 文本、图片、**文件**双向同步（`0x5508`）：文件走虚拟剪贴板（`FileGroupDescriptorW` + 延迟 `FileContents`），**粘贴时才开始传输**；保留目录结构；单批默认上限 1 GB（可调，超限提示“文件大小超过设定值（xxxMB），将不会复制”）；成功提示可关闭 |
-| 文件传输 | 主机 ⇄ 客户端双方向：主机复制的文件在客户端粘贴（延时拉取 + 系统复制窗口），客户端复制的文件在主机粘贴（kind 4 offer + kind 5 分块回传）；需要 Foundation Sunshine 与 Panel agent |
+| 剪贴板 | 文本、图片、**文件**双向同步（`0x5508`）：文件走虚拟剪贴板（`FileGroupDescriptorW` + 延迟 `FileContents`），**粘贴时才开始传输**；支持多个文件与文件夹，保留名称、目录结构与长度，按偏移回读并校验截断；清单不完整、同名冲突、源不可读或已不存在时整批拒绝并提示；单批默认上限 1 GB（可调，超限提示“文件大小超过设定值（xxxMB），将不会复制”）；成功提示可关闭 |
+| 文件传输 | 主机 ⇄ 客户端双方向：主机复制的文件在客户端粘贴（延时拉取 + 系统复制窗口），客户端复制的文件在主机粘贴（kind 4 offer + kind 5 分块回传）；下载响应支持分块（chunked）跨包解析，截断或长度不符按失败处理，回传时源文件变化、偏移越界或读取不足明确返回错误；发出清单后及分块处理期间加快剪贴板轮询，请求在有界队列中后台处理；不承诺传输速度或断点续传；需要 Foundation Sunshine 与 Panel agent |
 | 触控 | 多点触控：`WM_TOUCH` + `WM_POINTER*` 双路径上报（坐标按视频区归一化） |
 | 非标准端口 | RTSP / 视频 / 控制 / 音频端口全部按主机返回解析，HTTPS 端口按 HTTP 端口 −5 推导；同 IP 不同端口的多个主机可共存 |
 | 多地址 | 同一台电脑可同时记录多个地址（换了 IP 或又加了域名时**不覆盖原地址**）：在线探测与连接并行尝试，任意一个可达就能连；换地址不会要求重新配对（1.1.74） |
@@ -141,6 +159,7 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 - 单实例启动：重复启动直接激活已运行窗口；
 - 设置页支持鼠标滚轮、拖条与触屏拖动（带惯性）；
 - 串流预设：设置页可把当前串流参数保存为命名预设并管理；应用页可为每台电脑选择「全局默认」或已有预设，下次新串流生效；串流菜单中的临时调整不覆写使用中的命名预设或全局默认；端口、证书、日志、主题与卡片布局不存入预设；
+- 界面语言可选跟随系统、简体中文、繁體中文、English、日本語（默认跟随系统，其他语言回退英文）；
 - Wake-on-LAN 远程唤醒。
 
 ### 安装与维护
@@ -158,19 +177,21 @@ Moonlight For PC 是面向 Windows 的 Moonlight 客户端实现，用于连接�
 前往 [Releases](https://github.com/Apkeniqo/Moonlight-WinUI/releases/latest) 下载
 `MoonlightForPC-Setup-<version>.exe`，双击安装。
 
-> 安装包**未做代码签名**（Authenticode 状态为 `NotSigned`），Windows 可能提示未知发布者或显示 SmartScreen 警告。请只从本仓库 Releases 页面下载，并核对发布方给出的校验值：可用 `Get-FileHash .\MoonlightForPC-Setup-1.1.87.exe -Algorithm SHA256` 计算 SHA-256 后与发布方公布的校验值比对；来源或校验值不符时请不要运行。
+自 v2027.01.02.0002 起，应用更名为 **Moonlight for Windows**，安装包文件名保持不变。新安装默认使用新名称作为目录名，覆盖升级沿用原安装目录，保留配对、设置和预设。卸载时请使用实际安装路径。
+
+> 安装包**未做代码签名**（Authenticode 状态为 `NotSigned`），Windows 可能提示未知发布者或显示 SmartScreen 警告。请只从本仓库 Releases 页面下载，并核对发布方给出的校验值：可用 `Get-FileHash .\MoonlightForPC-Setup-2027.01.02.0002.exe -Algorithm SHA256` 计算 SHA-256 后与发布方公布的校验值比对；来源或校验值不符时请不要运行。
 
 静默安装与卸载：
 
 ```powershell
 # 静默安装到默认路径
-MoonlightForPC-Setup-1.1.87.exe /silent
+MoonlightForPC-Setup-2027.01.02.0002.exe /silent
 
 # 静默安装到指定路径
-MoonlightForPC-Setup-1.1.87.exe /silent /dir="D:\Apps\Moonlight For PC"
+MoonlightForPC-Setup-2027.01.02.0002.exe /silent /dir="D:\Apps\Moonlight for Windows"
 
 # 卸载
-& "C:\Program Files\Moonlight For PC\Uninstall.exe" /uninstall
+& "C:\Program Files\Moonlight for Windows\Uninstall.exe" /uninstall
 ```
 
 ## 快速开始
@@ -178,7 +199,7 @@ MoonlightForPC-Setup-1.1.87.exe /silent /dir="D:\Apps\Moonlight For PC"
 > 主机端推荐 [Foundation Sunshine](https://github.com/AlkaidLab/foundation-sunshine)（见上方对比表）。
 
 1. 在**主机**上安装并启动 Sunshine，添加需要串流的应用；
-2. 打开 Moonlight For PC → 电脑页的统一列表会显示已配对电脑和同一局域网内发现的电脑；未配对电脑的图标上覆盖着同等大小的锁，点击它即可进入配对，也可以点「配对电脑」手动输入主机 IP；
+2. 打开 Moonlight for Windows → 电脑页的统一列表会显示已配对电脑和同一局域网内发现的电脑；未配对电脑的图标上覆盖着同等大小的锁，点击它即可进入配对，也可以点「配对电脑」手动输入主机 IP；
 3. 客户端会显示 4 位 PIN，请在主机端的 Sunshine 网页界面输入该 PIN 完成配对；
 4. 在电脑页确认主机在线 → 进入主机详情页 → 选择应用开始串流；
 5. 串流中把鼠标移到画面右上角唤出齿轮菜单，或使用性能浮窗观察指标。
@@ -303,7 +324,7 @@ MoonlightWinUI (C# / WinUI 3)
 |---|---|
 | `0x5506` | 动态参数（分辨率、码率、HDR 白点） |
 | `0x5507` | 分辨率变更通知（主机 → 客户端，触发解码器重建） |
-| `0x5508` | 剪贴板同步（文本 / PNG / blob 引用） |
+| `0x5508` | 剪贴板同步（文本 / PNG / blob 引用 / 文件 offer 与分块请求） |
 | `VIDEO_FORMAT_PYROWAVE`（`0x00010000`） | 实验性 PyroWave 帧内编码，SDP 用 `x-ss-pyrowave.*` 属性协商（协议版本 / 码流版本 / 载荷版本 / 能力位 / 最大包长） |
 
 HTTP 侧接口：
@@ -329,7 +350,7 @@ HTTP 侧接口：
 - **安装包未做代码签名**（Authenticode 状态为 `NotSigned`）：Windows 可能提示「未知发布者」或显示 SmartScreen 警告。请只从本仓库 Releases 页面下载并核对发布方给出的校验值，不要忽略来源或校验值不符的警告（正在申请 SignPath / Azure Trusted Signing）；
 - **日志在 `%LOCALAPPDATA%\MoonlightForPC`**：安装目录（Program Files）普通权限不可写，从 1.1.75 起不再往那里写日志；
 - **多地址**：换 IP 后旧地址会保留为备选，可在「电脑详情」里逐条删除；串流中途断线不会自动切到备选地址（退出重进即可）。
-- **文件传输**：需主机为 Foundation Sunshine（含 `file_transfer`）且 `clipboard_sync` 开启、Panel agent 在运行；单批默认上限 1 GB（设置里可改，0 = 不限制）；客户端侧目录结构完整保留，主机端目录取决于 Panel 实现；尚未提供传输面板/取消（粘贴后可点系统复制窗口的取消，或等 Explorer 取消）。
+- **文件传输**：需主机为 Foundation Sunshine（含 `file_transfer`）且 `clipboard_sync` 开启、Panel agent 在运行；单批默认上限 1 GB（设置里可改，0 = 不限制）；客户端侧目录结构完整保留，主机端目录取决于 Panel 实现；尚未提供传输面板/取消（粘贴后可点系统复制窗口的取消，或等 Explorer 取消）；传输速度取决于主机、网络与磁盘，不承诺断点续传。
 - **设置保存在三个候选位置**：`%LOCALAPPDATA%\MoonlightForPC` → `%TEMP%\MoonlightForPC` → 程序目录，取第一个可写的。
 
 ## 路线图

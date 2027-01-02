@@ -1,11 +1,11 @@
 <div align="center">
 
-# Moonlight For PC
+# Moonlight for Windows
 
 **A Moonlight / Sunshine streaming client for Windows**
 WinUI 3 shell + native Win32 render window
 
-![version](https://img.shields.io/badge/version-1.1.87-blue)
+![version](https://img.shields.io/badge/version-2027.01.02.0002-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![runtime](https://img.shields.io/badge/runtime-.NET%208%20%2F%20WinUI%203-purple)
 ![license](https://img.shields.io/badge/license-GPLv3-green)
@@ -37,7 +37,7 @@ WinUI 3 shell + native Win32 render window
 
 ## Overview
 
-Moonlight For PC is a Windows Moonlight client for low-latency streaming from
+Moonlight for Windows is a Windows Moonlight client for low-latency streaming from
 [Sunshine](https://github.com/LizardByte/Sunshine) hosts.
 
 **Recommended host server**:
@@ -54,6 +54,24 @@ Moonlight For PC is a Windows Moonlight client for low-latency streaming from
 - **Distribution**: self-contained executable with the Windows App SDK runtime bundled — no extra dependencies after installation.
 
 ## What's New
+
+### 2027.01.02.0002 (stable release)
+
+This release collects the updates since the previous stable release, **1.1.87**, focusing on virtual-clipboard file transfer and UI language.
+
+- **Virtual clipboard files**: Multiple files and folders are supported with their names, folder structure and lengths preserved. Reads are positioned at the requested offset; after a file reaches its declared length the underlying stream is released, and later reads reopen it or skip to the requested position as needed. Incomplete listings, duplicate names, unreadable or missing sources and failed sends reject the whole batch with a message instead of silently sending only part of it.
+- **Transfer validation**: When replying to a host chunk request, a source file whose size or modification time has changed, a short read or an out-of-range offset is reported as an error. Download responses handle chunked transfer encoding incrementally across reads; truncation, malformed framing or a length mismatch is no longer treated as success.
+- **Polling and processing**: Clipboard polling runs faster for a short period after a file list is sent and stays fast while chunk requests are observed or still being processed; requests are handled in the background through a bounded queue, and polling returns to a conservative interval when idle. No transfer speed or resume support is promised. After receiving a host file list, local clipboard copies are no longer ignored for a fixed 4 seconds; only echoes of the app's own clipboard writes are skipped, identified by the clipboard sequence number.
+- **UI language**: Settings offers Follow system, Simplified Chinese, Traditional Chinese, English and Japanese. The default follows the system display language, with other languages falling back to English.
+- **Version and name**: Version numbers use Beijing time in the form `yyyy.MM.dd.xxxx`; this release is `2027.01.02.0002`. The app, installer and Windows shortcuts are now named **Moonlight for Windows**, while installer files keep the `MoonlightForPC-Setup-<version>.exe` name.
+
+### 2026.12.31.0001 (local build)
+
+Packaging assigns `yyyy.MM.dd.xxxx` in Beijing time, starting at `0001` daily. Ordinary compilation keeps the current version.
+
+### 1.1.88 (local development build)
+
+The app, installer and Windows shortcuts now use the name **Moonlight for Windows**.
 
 ### 1.1.87 (stable release)
 
@@ -117,8 +135,8 @@ Compared with the previous stable release **1.1.78.1** (including fixes after th
 | Input | Keyboard and mouse (absolute / relative modes, automatic pointer lock, wheel, sensitivity, button swap) |
 | Gamepad | Up to four slots for Xbox / PlayStation controllers (DualShock, DualSense): buttons, sticks, triggers, rumble feedback and touchpad; neutral input on focus loss and hot-plugging while streaming. Settings has one unified "Enable gamepad" switch (applies to the next stream); only failed SDL initialization disables gamepad input, without affecting streaming. Advanced feedback follows real device capabilities: adaptive triggers (genuine DualSense / DualSense Edge with a valid DS5 identity only), LED lighting, motion and battery reporting. Raw PCM haptics over the four-channel 48 kHz USB endpoint is experimental, requiring a matching ready physical endpoint and cooperation from the game and Foundation Sunshine's native DualSense component; Bluetooth has no raw PCM, and forwarded lighting does not mean triggers were sent or applied. No hardware verification is claimed |
 | Cursor | Local cursor mode (host-pushed shape) or in-video composition |
-| Clipboard | Two-way text, image, and **file** sync (`0x5508`): files use delayed virtual-clipboard transfer, starting only on paste, preserve folder structure, and default to a 1 GB batch limit (configurable) |
-| File transfer | Bidirectional host ⇄ client transfer: paste host-copied files on the client, or paste client-copied files on the host; requires Foundation Sunshine and the Panel agent |
+| Clipboard | Two-way text, image, and **file** sync (`0x5508`): files use the virtual clipboard (`FileGroupDescriptorW` + delayed `FileContents`) and transfer starts only on paste. Multiple files and folders are supported with names, folder structure and lengths preserved; reads follow the requested offset and detect truncation. Incomplete listings, duplicate names, unreadable or missing sources and failed sends reject the whole batch with a message. The default batch limit is 1 GB (configurable) |
+| File transfer | Bidirectional host ⇄ client transfer: paste host-copied files on the client (delayed fetch and the system copy dialog), or paste client-copied files on the host (kind 4 offer + kind 5 chunk replies). Download responses handle chunked encoding across reads, and truncation or a length mismatch is treated as failure; a source that changes, an out-of-range offset or a short read during chunk replies is reported as an error; clipboard polling speeds up after a file list is sent and while chunks are processed, with requests handled in the background through a bounded queue. No transfer speed or resume support is promised; requires Foundation Sunshine and the Panel agent |
 | Touch | Multi-touch: `WM_TOUCH` + `WM_POINTER*` dual reporting (coordinates normalized to the video area) |
 | Non-standard ports | RTSP/video/control/audio ports follow the host response; HTTPS is derived as HTTP − 5; multiple hosts sharing an IP with different ports are supported |
 | Multiple addresses | Each PC can keep several addresses (old IPs and added hostnames are preserved); probes and connections try them in parallel, and streaming does not require re-pairing |
@@ -140,6 +158,7 @@ Compared with the previous stable release **1.1.78.1** (including fixes after th
 - Single instance: launching again activates the existing window;
 - Settings page supports mouse wheel, scrollbar and touch dragging with inertia;
 - Stream presets: save the current streaming parameters as a named preset in Settings and manage presets; choose the global default or an existing preset per PC on the Apps page (applies to the next new stream). Temporary in-stream menu adjustments do not overwrite the active named preset or the global default; ports, certificates, logs, theme and card layout are not stored in presets;
+- UI language: Follow system, Simplified Chinese, Traditional Chinese, English or Japanese (Follow system by default; other languages fall back to English);
 - Wake-on-LAN.
 
 ### Installation & maintenance
@@ -155,19 +174,21 @@ Compared with the previous stable release **1.1.78.1** (including fixes after th
 Grab `MoonlightForPC-Setup-<version>.exe` from
 [Releases](https://github.com/Apkeniqo/Moonlight-WinUI/releases/latest) and run it.
 
-> The installer is **unsigned** (Authenticode status `NotSigned`), so Windows may warn about an unknown publisher or show a SmartScreen warning. Download only from this repository's Releases page and verify the publisher's checksum: compute the SHA-256 with `Get-FileHash .\MoonlightForPC-Setup-1.1.87.exe -Algorithm SHA256` and compare it with the value published by the publisher; do not run the file if the source or checksum does not match.
+Starting with v2027.01.02.0002, the app is called **Moonlight for Windows**. The installer filename is unchanged. New installations use the new name for the default folder, while upgrades keep the original path, pairings, settings and presets. Use the actual installation path when uninstalling.
+
+> The installer is **unsigned** (Authenticode status `NotSigned`), so Windows may warn about an unknown publisher or show a SmartScreen warning. Download only from this repository's Releases page and verify the publisher's checksum: compute the SHA-256 with `Get-FileHash .\MoonlightForPC-Setup-2027.01.02.0002.exe -Algorithm SHA256` and compare it with the value published by the publisher; do not run the file if the source or checksum does not match.
 
 Silent install and uninstall:
 
 ```powershell
 # Silent install to the default path
-MoonlightForPC-Setup-1.1.87.exe /silent
+MoonlightForPC-Setup-2027.01.02.0002.exe /silent
 
 # Silent install to a custom path
-MoonlightForPC-Setup-1.1.87.exe /silent /dir="D:\Apps\Moonlight For PC"
+MoonlightForPC-Setup-2027.01.02.0002.exe /silent /dir="D:\Apps\Moonlight for Windows"
 
 # Uninstall
-& "C:\Program Files\Moonlight For PC\Uninstall.exe" /uninstall
+& "C:\Program Files\Moonlight for Windows\Uninstall.exe" /uninstall
 ```
 
 ## Quick Start
@@ -175,7 +196,7 @@ MoonlightForPC-Setup-1.1.87.exe /silent /dir="D:\Apps\Moonlight For PC"
 > [Foundation Sunshine](https://github.com/AlkaidLab/foundation-sunshine) is recommended on the host side (see the comparison table above).
 
 1. Install and start Sunshine on the **host** and add the apps you want to stream;
-2. Open Moonlight For PC → the Computers page lists paired PCs together with PCs discovered on the same LAN; an unpaired PC has a lock of the same size over its icon, and clicking it starts pairing. You can also click "Pair PC" to enter its address manually;
+2. Open Moonlight for Windows → the Computers page lists paired PCs together with PCs discovered on the same LAN; an unpaired PC has a lock of the same size over its icon, and clicking it starts pairing. You can also click "Pair PC" to enter its address manually;
 3. The client shows a 4-digit PIN — enter it in the Sunshine web UI on the host to finish pairing;
 4. Confirm the host is online on the hosts page → open the host page → pick an app to start streaming;
 5. While streaming, move the mouse to the top-right corner to reveal the gear menu, or watch the performance overlay.
@@ -301,7 +322,7 @@ MoonlightWinUI (C# / WinUI 3)
 |---|---|
 | `0x5506` | Dynamic parameters (resolution, bitrate, HDR white point) |
 | `0x5507` | Resolution change notification (host → client, triggers decoder rebuild) |
-| `0x5508` | Clipboard sync (text / PNG / blob references) |
+| `0x5508` | Clipboard sync (text / PNG / blob references / file offers and chunk requests) |
 | `VIDEO_FORMAT_PYROWAVE` (`0x00010000`) | Experimental PyroWave intra codec, negotiated through SDP `x-ss-pyrowave.*` attributes (protocol / bitstream / payload versions, capability bits, max packet size) |
 
 HTTP endpoints:
@@ -323,7 +344,7 @@ HTTP endpoints:
 - **PyroWave GPU zero-copy is enabled by default**: set `ML_PYROWAVE_GPU=0` to force CPU readback;
 - **The installer is unsigned** (Authenticode status `NotSigned`): Windows may warn about an unknown publisher or show a SmartScreen warning. Download only from this repository's Releases page and verify the publisher's checksum; do not dismiss warnings for files whose source or checksum does not match (SignPath / Azure Trusted Signing applications are in progress);
 - **Logs** live under `%LOCALAPPDATA%\MoonlightForPC`; the program directory is not used for logs;
-- **Host file transfer** requires Foundation Sunshine with `file_transfer`, `clipboard_sync`, and the Panel agent; the default batch limit is 1 GB (0 = unlimited);
+- **Host file transfer** requires Foundation Sunshine with `file_transfer`, `clipboard_sync`, and the Panel agent; the default batch limit is 1 GB (0 = unlimited); transfer speed depends on the host, network and disks, and resume is not promised;
 - **Settings may live in three candidate locations**: `%LOCALAPPDATA%\MoonlightForPC` → `%TEMP%\MoonlightForPC` → the program directory, using the first one that is writable.
 
 ## Roadmap
