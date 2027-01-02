@@ -9,6 +9,8 @@ namespace MoonlightWinUI;
 
 public partial class App : Application
 {
+    internal const string ProductName = "Moonlight for Windows";
+
     // ---- 单实例 ----
     // 命名互斥量判定“是否已有实例”；第二次启动通过命名管道通知已有实例把窗口前置，然后自己退出。
     // 用 Local\ 前缀：同一登录会话内单实例（多用户各开一个互不影响）。

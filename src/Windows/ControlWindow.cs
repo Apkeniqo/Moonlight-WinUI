@@ -37,6 +37,14 @@ internal sealed partial class ControlWindow : Window
         Minimum = 1, Maximum = 1000, SmallChange = 1, LargeChange = 10,
         SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
     };
+    private readonly LanguageBindings _labels = new();
+    internal void RefreshLanguage()
+    {
+        if (_closed) return;
+        Title = Locale.T("传输控制");
+        _labels.Refresh();
+    }
+
     private readonly TextBlock _bitrateText = Label(string.Empty);
     private readonly TextBlock _resolutionText = Label(string.Empty);
     private readonly Flyout _confirmExit = new();
@@ -100,7 +108,7 @@ internal sealed partial class ControlWindow : Window
         _apply = applyAction;
         _host = host ?? string.Empty;
 
-        Title = "传输控制";
+        Title = Locale.T("传输控制");
 
         var root = new Grid
         {
@@ -287,6 +295,10 @@ internal sealed partial class ControlWindow : Window
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
         };
 
+        _labels.Apply(root);
+        _labels.Apply(confirmation);
+        _labels.Status(_bitrateText, _resolutionText, _hostScaleHint);
+        Closed += (_, _) => _labels.Clear();
         // 材质跟主窗口/串流窗口一致（设置里选的那种）
         ApplyBackdrop(_settings.BackdropKind);
         StreamSettings.Saved += OnSettingsSaved;

@@ -4,6 +4,7 @@ using System.Linq;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
 using Microsoft.UI;
 using Microsoft.UI.Composition;
 using Microsoft.UI.Composition.SystemBackdrops;
@@ -78,10 +79,74 @@ public sealed partial class MainWindow : Window
     private bool _cardSizeDirty;
     private long _lastRunningCheckTick;
 
+    private void RunningBadge_Loaded(object sender, RoutedEventArgs e)
+    {
+        var badge = (FrameworkElement)sender;
+        void Update() => ToolTipService.SetToolTip(badge, Locale.T("主机正在运行这个应用"));
+        void Detach(object source, RoutedEventArgs args)
+        {
+            LocalizedUi.LanguageChanged -= Update;
+            badge.Unloaded -= Detach;
+        }
+        Update();
+        LocalizedUi.LanguageChanged += Update;
+        badge.Unloaded += Detach;
+    }
+
+    private readonly LanguageBindings _labels = new();
+    private readonly LanguageBindings _pairedLabels = new();
+    private readonly LanguageBindings _discoveredLabels = new();
+    private string? _lastSettingsSummary;
+    private void ChangeLanguage(object sender, SelectionChangedEventArgs args)
+    {
+        var index = LanguageBox.SelectedIndex;
+        if (index < 0 || index == Locale.Choice) return;
+        try { Locale.Save(index); }
+        catch
+        {
+            LanguageBox.SelectedIndex = Locale.Choice;
+            LanguageNotice.Text = Locale.T("无法保存语言设置。");
+            LanguageNotice.Visibility = Visibility.Visible;
+            return;
+        }
+        LanguageNotice.Visibility = Visibility.Collapsed;
+        _labels.Refresh();
+        _pairedLabels.Refresh();
+        _discoveredLabels.Refresh();
+        if (SettingsHost.Visibility == Visibility.Visible) Title = $"{Locale.T("设置")} - {App.ProductName}";
+        if (ResolutionBox.Items.FirstOrDefault() is ComboBoxItem { Content: LanguageOption native }) native.Refresh();
+        if (_lastSettingsSummary != null) SettingsStatusText.Text = $"已保存：{Locale.T(_lastSettingsSummary)}";
+        ToolTipService.SetToolTip(PresetBarHint, PresetBarHint.Text);
+        foreach (var item in HostPresetPicker.Items.OfType<ComboBoxItem>())
+        {
+            if (item.Content is LanguageOption defaults)
+            {
+                defaults.Refresh();
+                ToolTipService.SetToolTip(item, BuildGlobalPresetToolTip());
+            }
+            else if (item.Tag is string id && _presetStore.Find(id) is { } preset)
+                ToolTipService.SetToolTip(item, Locale.T("预设") + ": " + preset.Name + "\n" + LocalSummary(preset));
+        }
+        UpdateHostPresetToolTip();
+        RefreshNavigationLanguage();
+        _streamWindow?.RefreshLanguage();
+        LocalizedUi.Refresh();
+    }
+
     public MainWindow()
     {
         Instance = this;
         InitializeComponent();
+        var system = new ComboBoxItem { Content = "跟随系统" };
+        LanguageBox.Items.Add(system);
+        foreach (var language in new[] { "简体中文", "English", "繁體中文", "日本語" })
+            LanguageBox.Items.Add(new ComboBoxItem { Content = language });
+        _labels.Apply(Content);
+        _labels.Status(LanDiscoveryStatus, HostStatus, HostMessage, SettingsStatusText, SettingsPathText,
+            FileTransferMaxText, HostScaleHint, TestDualSenseRumbleText, AboutVersionText, AboutUpdateStatus, PresetBarHint);
+        LanguageBox.SelectedIndex = Locale.Choice;
+        LanguageBox.SelectionChanged += ChangeLanguage;
+        Closed += (_, _) => { _labels.Clear(); _pairedLabels.Clear(); _discoveredLabels.Clear(); };
         InitHostReorder();
         InitSettingsNavigation();
         RefreshHostPresetPicker(null);
@@ -89,8 +154,8 @@ public sealed partial class MainWindow : Window
         // 只在指示条自身绑定，外层不重复绑，避免一次滚轮被处理两次。
         SettingsCategoryRail.PointerWheelChanged += SettingsPage_PointerWheelChanged;
 
-        Title = "Moonlight For PC";
-        TitleText.Text = "Moonlight For PC";
+        Title = App.ProductName;
+        TitleText.Text = AboutProductName.Text = App.ProductName;
 
         // WinUI 3 的关键能力：内容延伸进标题栏，但最小化/最大化/关闭仍由系统绘制
         ExtendsContentIntoTitleBar = true;
@@ -438,12 +503,14 @@ public sealed partial class MainWindow : Window
         // 这里**不能**再 HostStore.Load()：保存失败时会把刚删掉的电脑从旧文件里读回来，
         // 表现为"删除电脑闪一下又出现"。
         DeviceList.Items.Clear();
+        _pairedLabels.Clear();
         _statusLabels.Clear();
 
         foreach (var host in _hosts)
         {
             var card = BuildCard(host, "检测中…", out var statusText);
             DeviceList.Items.Add(card);
+            _pairedLabels.Status(statusText);
             _statusLabels[HostKey(host)] = statusText;
         }
 
@@ -681,6 +748,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private (int UnpairedCount, int SameNameCount, int HiddenKnownCount) RefreshDiscoveredHostCards()
     {
+        _discoveredLabels.Clear();
         // 只移除上一次异步/同步添加的发现卡片，保留已保存卡片及其状态标签
         for (var i = DeviceList.Items.Count - 1; i >= 0; i--)
         {
@@ -829,9 +897,11 @@ public sealed partial class MainWindow : Window
         var slot = FluentCard.CreateSlot(card, index);
         slot.Tag = host;
         slot.Tapped += DiscoveredCard_Tapped;
-        ToolTipService.SetToolTip(slot, $"未配对：点击配对 {host.DisplayName}（{host.Address}:{host.HttpPort}）");
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(slot,
-            $"未配对电脑 {host.DisplayName}，{host.Address}，端口 {host.HttpPort}，点击配对");
+        _discoveredLabels.Status((TextBlock)texts.Children[1]);
+        _discoveredLabels.Bind($"未配对：点击配对 {host.DisplayName}（{host.Address}:{host.HttpPort}）",
+            value => ToolTipService.SetToolTip(slot, value));
+        _discoveredLabels.Bind($"未配对电脑 {host.DisplayName}，{host.Address}，端口 {host.HttpPort}，点击配对",
+            value => Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(slot, value));
         return slot;
     }
 
@@ -993,6 +1063,7 @@ public sealed partial class MainWindow : Window
         remove.Click += async (_, _) => await RemoveHostAsync(host);
         menu.Items.Add(remove);
 
+        LocalizedUi.Menu(menu);
         menu.ShowAt(element, new FlyoutShowOptions { Position = e.GetPosition(element) });
         e.Handled = true;
     }
@@ -1130,7 +1201,7 @@ public sealed partial class MainWindow : Window
             });
         }
 
-        await dialog.ShowAsync();
+        await dialog.ShowLocalizedAsync();
     }
 
     /// <summary>
@@ -1189,7 +1260,7 @@ public sealed partial class MainWindow : Window
                 Content = new TextBlock { Text = "没有记录这台电脑的 MAC 地址，无法发送唤醒包。先连一次（或主机在线时查看详情）再试。", TextWrapping = TextWrapping.Wrap },
                 CloseButtonText = "好",
                 XamlRoot = RootGrid.XamlRoot,
-            }.ShowAsync();
+            }.ShowLocalizedAsync();
             return;
         }
 
@@ -1200,7 +1271,7 @@ public sealed partial class MainWindow : Window
             Content = new TextBlock { Text = ok ? $"已向 {mac} 发送魔术包。" : "发送失败，请检查网络/防火墙。", TextWrapping = TextWrapping.Wrap },
             CloseButtonText = "好",
             XamlRoot = RootGrid.XamlRoot,
-        }.ShowAsync();
+        }.ShowLocalizedAsync();
     }
 
     private async Task RemoveHostAsync(HostEntry host)
@@ -1215,7 +1286,7 @@ public sealed partial class MainWindow : Window
             XamlRoot = RootGrid.XamlRoot,
         };
 
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+        if (await dialog.ShowLocalizedAsync() != ContentDialogResult.Primary)
         {
             return;
         }
@@ -1598,6 +1669,7 @@ public sealed partial class MainWindow : Window
         flyout.Items.Add(resume);
         flyout.Items.Add(switchTo);
 
+        LocalizedUi.Menu(flyout);
         flyout.ShowAt(target, new FlyoutShowOptions { Position = position });
     }
 
@@ -1623,6 +1695,7 @@ public sealed partial class MainWindow : Window
         flyout.Items.Add(resume);
         flyout.Items.Add(stop);
 
+        LocalizedUi.Menu(flyout);
         flyout.ShowAt(target, new FlyoutShowOptions { Position = position });
     }
 
@@ -1895,6 +1968,9 @@ public sealed partial class MainWindow : Window
             AppWindow.Show();
             Activate();
             LogDiag("main window shown+activated after stream close");
+            var resumedAt = Environment.TickCount64;
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+                () => LogDiag($"post-stream UI dispatch: {Environment.TickCount64 - resumedAt} ms"));
         }
         catch (Exception ex)
         {
@@ -1938,7 +2014,7 @@ public sealed partial class MainWindow : Window
             XamlRoot = Content.XamlRoot,
         };
 
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary || double.IsNaN(box.Value))
+        if (await dialog.ShowLocalizedAsync() != ContentDialogResult.Primary || double.IsNaN(box.Value))
         {
             return;
         }
@@ -2000,10 +2076,49 @@ public sealed partial class MainWindow : Window
 
     // ---------------- 检查更新 ----------------
 
+#if MICROSOFT_STORE
+    private async void CheckUpdateButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (await Windows.System.Launcher.LaunchUriAsync(new Uri("ms-windows-store://pdp/?productid=9N8NH16J46GB")))
+            {
+                AboutUpdateStatus.Text = string.Empty;
+                return;
+            }
+        }
+        catch (Exception ex) { LogDiag($"Store launch failed: {ex.HResult:X8}"); }
+        AboutUpdateStatus.Text = Locale.T("请打开 Microsoft Store，在库中检查更新。");
+    }
+#else
     private bool _updateChecking;
 
-    private sealed record ReleaseAsset(string Name, string Url);
+    private sealed record ReleaseAsset(string Name, string Url, string? Digest);
     private sealed record ReleaseInfo(string Tag, string HtmlUrl, string Body, List<ReleaseAsset> Assets);
+
+    // 动态值只在取得目标语言模板后填入，不参与词表匹配或模板捕获。
+    private static string LocalizeUpdateFormat(string template, params object[] args)
+    {
+        return string.Format(Locale.T(template), args);
+    }
+
+    // 发布说明是外部正文：逐段查词表，保留原有段落分隔；段内 URL 原样保留，只翻译其余片段。
+    private static readonly Regex UpdateParagraphSeparator = new(@"(\r?\n(?:[ \t]*\r?\n)+)", RegexOptions.Compiled);
+    private static readonly Regex UpdateUrlPattern = new(@"(https?://[^\s<>""]+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static string LocalizeUpdateBody(string body)
+    {
+        var paragraphs = UpdateParagraphSeparator.Split(body);
+        for (var i = 0; i < paragraphs.Length; i++)
+        {
+            if (i % 2 == 1) continue;
+            var translated = new System.Text.StringBuilder();
+            foreach (var fragment in UpdateUrlPattern.Split(paragraphs[i]))
+                translated.Append(UpdateUrlPattern.IsMatch(fragment) ? fragment : Locale.T(fragment));
+            paragraphs[i] = translated.ToString();
+        }
+        return string.Join(string.Empty, paragraphs);
+    }
 
     private async void CheckUpdateButton_Click(object sender, RoutedEventArgs e)
     {
@@ -2016,7 +2131,7 @@ public sealed partial class MainWindow : Window
         CheckUpdateButton.IsEnabled = false;
         UpdateCheckRing.Visibility = Visibility.Visible;
         UpdateCheckRing.IsActive = true;
-        AboutUpdateStatus.Text = "正在检查更新…";
+        AboutUpdateStatus.Text = Locale.T("正在检查更新…");
 
         try
         {
@@ -2024,7 +2139,7 @@ public sealed partial class MainWindow : Window
             if (rel is null)
             {
                 AboutUpdateStatus.Text = string.Empty;
-                await ShowInfoDialogAsync("检查更新失败", "无法访问 GitHub，请检查网络（或代理）后重试。");
+                await ShowInfoDialogAsync(Locale.T("检查更新失败"), Locale.T("无法访问 GitHub，请检查网络（或代理）后重试。"));
                 return;
             }
 
@@ -2036,11 +2151,11 @@ public sealed partial class MainWindow : Window
             if (!isNewer)
             {
                 AboutUpdateStatus.Text = string.Empty;
-                await ShowInfoDialogAsync("已是最新版本", $"当前版本 v{AppVersion.Current}，没有可用更新。");
+                await ShowInfoDialogAsync(Locale.T("已是最新版本"), LocalizeUpdateFormat("当前版本 v{0}，没有可用更新。", AppVersion.Current));
                 return;
             }
 
-            AboutUpdateStatus.Text = $"发现新版本 {rel.Tag}";
+            AboutUpdateStatus.Text = LocalizeUpdateFormat("发现新版本 {0}", rel.Tag);
             switch (await ShowUpdatePromptAsync(rel))
             {
                 case "download":
@@ -2061,7 +2176,7 @@ public sealed partial class MainWindow : Window
         {
             LogDiag($"update: failed {ex.Message}");
             AboutUpdateStatus.Text = string.Empty;
-            await ShowInfoDialogAsync("检查更新失败", ex.Message);
+            await ShowInfoDialogAsync(Locale.T("检查更新失败"), ex.Message);
         }
         finally
         {
@@ -2096,9 +2211,11 @@ public sealed partial class MainWindow : Window
                 {
                     var name = a.TryGetProperty("name", out var n) ? (n.GetString() ?? string.Empty) : string.Empty;
                     var url = a.TryGetProperty("browser_download_url", out var d) ? (d.GetString() ?? string.Empty) : string.Empty;
+                    var digest = a.TryGetProperty("digest", out var g) && g.ValueKind == System.Text.Json.JsonValueKind.String
+                        ? g.GetString() : null;
                     if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(url))
                     {
-                        assets.Add(new ReleaseAsset(name, url));
+                        assets.Add(new ReleaseAsset(name, url, digest));
                     }
                 }
             }
@@ -2131,10 +2248,10 @@ public sealed partial class MainWindow : Window
 
     private async Task<string> ShowUpdatePromptAsync(ReleaseInfo rel)
     {
-        var body = string.IsNullOrWhiteSpace(rel.Body) ? "（该版本未提供更新说明）" : TrimReleaseBody(rel.Body);
+        var body = string.IsNullOrWhiteSpace(rel.Body) ? Locale.T("（该版本未提供更新说明）") : LocalizeUpdateBody(TrimReleaseBody(rel.Body));
         var dialog = new ContentDialog
         {
-            Title = $"发现新版本 {rel.Tag}",
+            Title = LocalizeUpdateFormat("发现新版本 {0}", rel.Tag),
             Content = new ScrollViewer
             {
                 MaxHeight = 220,
@@ -2144,16 +2261,17 @@ public sealed partial class MainWindow : Window
                     Text = body,
                     TextWrapping = TextWrapping.Wrap,
                     FontSize = 12,
+                    Tag = "Literal", // 正文已逐段本地化；禁止绑定器把含 URL 的整段再次送入词表。
                 },
             },
-            PrimaryButtonText = "下载并安装",
-            SecondaryButtonText = "打开 GitHub",
-            CloseButtonText = "取消",
+            PrimaryButtonText = Locale.T("下载并安装"),
+            SecondaryButtonText = Locale.T("打开 GitHub"),
+            CloseButtonText = Locale.T("取消"),
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = Content.XamlRoot,
         };
 
-        return (await dialog.ShowAsync()) switch
+        return (await dialog.ShowLocalizedAsync()) switch
         {
             ContentDialogResult.Primary => "download",
             ContentDialogResult.Secondary => "github",
@@ -2164,9 +2282,14 @@ public sealed partial class MainWindow : Window
     private static string TrimReleaseBody(string body)
     {
         var text = body.Replace("\r\n", "\n").Trim();
-        return text.Length > 1500 ? text[..1500] + "\n\n…（完整说明见 GitHub）" : text;
+        if (text.Length <= 1500) return text;
+        var cut = 1500;
+        // 截断点不能把 UTF-16 代理对拆成孤立的高代理项（说明里的 emoji 等会变乱码）。
+        if (char.IsHighSurrogate(text[cut - 1])) cut--;
+        return text[..cut] + "\n\n" + Locale.T("…（完整说明见 GitHub）");
     }
 
+#endif
     private async Task ShowInfoDialogAsync(string title, string message)
     {
         var dialog = new ContentDialog
@@ -2176,21 +2299,177 @@ public sealed partial class MainWindow : Window
             CloseButtonText = "确定",
             XamlRoot = Content.XamlRoot,
         };
-        await dialog.ShowAsync();
+        await dialog.ShowLocalizedAsync();
     }
 
     /// <summary>下载安装包到临时目录，完成后可立即运行。</summary>
+#if !MICROSOFT_STORE
+    private enum InstallerDownloadStatus { Verified, Incomplete, DigestMismatch }
+    private sealed record InstallerDownloadResult(InstallerDownloadStatus Status, long ReceivedBytes, long ExpectedBytes);
+
+    /// <summary>只接受与 release 标签同一版本的正式安装包名（MoonlightForPC-Setup-&lt;version&gt;.exe）。</summary>
+    private static bool TryGetReleaseInstallerName(string? tag, out string installerName)
+    {
+        installerName = string.Empty;
+        if (string.IsNullOrWhiteSpace(tag)) return false;
+        var version = tag.Trim();
+        if (version[0] == 'v' || version[0] == 'V') version = version[1..];
+        // 只认纯数字点分的版本号：预发布后缀等不能落到另一个正式包名；包名沿用标签里的原始写法（含日期版本的零填充）。
+        if (version.Length == 0 || !Version.TryParse(version, out _) || version.Any(c => c != '.' && (c < '0' || c > '9'))) return false;
+        installerName = $"MoonlightForPC-Setup-{version}.exe";
+        return true;
+    }
+
+    /// <summary>资产名必须与当前 release 的版本精确一致，且只能有一个候选；任意 .exe 都不算。</summary>
+    private static bool TrySelectInstallerAsset(ReleaseInfo rel, out string expectedName, out ReleaseAsset? asset)
+    {
+        asset = null;
+        if (!TryGetReleaseInstallerName(rel.Tag, out expectedName)) return false;
+        ReleaseAsset? found = null;
+        foreach (var candidate in rel.Assets)
+        {
+            if (!string.Equals(candidate.Name, expectedName, StringComparison.Ordinal)) continue;
+            if (found is not null) return false; // 同名歧义：不猜测哪一个才是真的
+            found = candidate;
+        }
+        asset = found;
+        return found is not null;
+    }
+
+    /// <summary>GitHub release asset 的 digest 只接受 sha256:&lt;64 位十六进制&gt;；缺失、空值或其他算法一律不通过。</summary>
+    private static bool TryParseSha256Digest(string? digest, out byte[] hash)
+    {
+        hash = Array.Empty<byte>();
+        const string prefix = "sha256:";
+        if (digest is null || digest.Length != prefix.Length + 64 ||
+            !digest.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        var hex = digest.AsSpan(prefix.Length);
+        foreach (var c in hex)
+        {
+            if (!Uri.IsHexDigit(c)) return false;
+        }
+        hash = Convert.FromHexString(hex);
+        return true;
+    }
+
+    /// <summary>下载安装包并校验落盘内容的 SHA-256；只返回结果，绝不启动任何进程。</summary>
+    private static async Task<InstallerDownloadResult> DownloadAndVerifyInstallerAsync(
+        System.Net.Http.HttpClient http, string url, string file, byte[] expectedSha256, Action<long, long> reportProgress)
+    {
+        using var resp = await http.GetAsync(url, System.Net.Http.HttpCompletionOption.ResponseHeadersRead);
+        resp.EnsureSuccessStatusCode();
+        var total = resp.Content.Headers.ContentLength ?? 0;
+
+        long read = 0;
+        await using (var src = await resp.Content.ReadAsStreamAsync())
+        await using (var dst = System.IO.File.Create(file))
+        {
+            var buf = new byte[81920];
+            int n;
+            while ((n = await src.ReadAsync(buf)) > 0)
+            {
+                await dst.WriteAsync(buf.AsMemory(0, n));
+                read += n;
+                reportProgress(read, total);
+            }
+        }
+
+        // 原有 Content-Length 完整性检查保留：网络/代理中断时流会提前 EOF，先快速拒绝半截文件。
+        if (total > 0 && read != total)
+        {
+            return new InstallerDownloadResult(InstallerDownloadStatus.Incomplete, read, total);
+        }
+
+        // 长度一致也不能证明内容正确（可能被替换或截断后重写长度）；运行前必须核对 GitHub 返回的 SHA-256。
+        await using var check = new System.IO.FileStream(file, System.IO.FileMode.Open, System.IO.FileAccess.Read,
+            System.IO.FileShare.Read, 81920, System.IO.FileOptions.Asynchronous);
+        var actualSha256 = await SHA256.HashDataAsync(check);
+        var verified = CryptographicOperations.FixedTimeEquals(actualSha256, expectedSha256);
+        return new InstallerDownloadResult(verified ? InstallerDownloadStatus.Verified : InstallerDownloadStatus.DigestMismatch, read, total);
+    }
+
+    /// <summary>手动下载入口沿用 GitHub release 的 html_url；返回异常时退回仓库的发布页。</summary>
+    private static Uri ReleasePageUri(ReleaseInfo rel)
+    {
+        if (Uri.TryCreate(rel.HtmlUrl, UriKind.Absolute, out var page) &&
+            page.Scheme == Uri.UriSchemeHttps &&
+            string.Equals(page.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return page;
+        }
+        return new Uri("https://github.com/Apkeniqo/Moonlight-WinUI/releases/latest");
+    }
+
+    private static async Task OpenReleasePageAsync(Uri uri)
+    {
+        try
+        {
+            if (await Windows.System.Launcher.LaunchUriAsync(uri)) return;
+        }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[update] LaunchUriAsync failed: {ex.HResult:X8}"); }
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = uri.AbsoluteUri, UseShellExecute = true });
+            return;
+        }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[update] Process.Start failed: {ex.HResult:X8}"); }
+        LogDiag($"update: cannot open release page {uri.AbsoluteUri}");
+    }
+
+    /// <summary>拒绝自动安装时只提供既有手动发布页入口；沿用 ShowLocalizedAsync 的原有翻译机制。</summary>
+    private async Task ShowUpdateManualAsync(ReleaseInfo rel, string title, string message)
+    {
+        var page = ReleasePageUri(rel);
+        var dialog = new ContentDialog
+        {
+            Title = Locale.T(title),
+            // 提示正文由调用方先本地化；发布页链接仅作为模板参数填入，整段不再交给词表。
+            Content = new TextBlock { Text = message + "\n\n" + LocalizeUpdateFormat("发布页：{0}", page.AbsoluteUri), TextWrapping = TextWrapping.Wrap, Tag = "Literal" },
+            SecondaryButtonText = Locale.T("打开 GitHub"),
+            CloseButtonText = Locale.T("取消"),
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = Content.XamlRoot,
+        };
+        if (await dialog.ShowLocalizedAsync() == ContentDialogResult.Secondary)
+            await OpenReleasePageAsync(page);
+    }
+
+    /// <summary>只清理本次唯一创建的安装文件和空目录，不递归、不触碰其他内容。</summary>
+    private static void DeleteUpdateDownload(string dir, string file)
+    {
+        try { if (System.IO.File.Exists(file)) System.IO.File.Delete(file); } catch { }
+        try
+        {
+            if (System.IO.Directory.Exists(dir) && !System.IO.Directory.EnumerateFileSystemEntries(dir).Any())
+                System.IO.Directory.Delete(dir);
+        }
+        catch { }
+    }
+
+    /// <summary>下载并校验与当前 release 版本精确匹配的安装包；只有 SHA-256 摘要通过后才运行。</summary>
     private async Task DownloadInstallerAsync(ReleaseInfo rel)
     {
-        var asset = rel.Assets.FirstOrDefault(a => a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
-        if (asset is null)
+        if (!TrySelectInstallerAsset(rel, out var expectedName, out var asset) || asset is null)
         {
             AboutUpdateStatus.Text = string.Empty;
-            await ShowInfoDialogAsync("没有可下载的安装包", "该版本未提供安装包，请到 GitHub 页面手动下载。");
+            LogDiag($"update: installer asset rejected tag={rel.Tag} expected={expectedName}");
+            await ShowUpdateManualAsync(rel, "未找到匹配的安装包",
+                string.IsNullOrEmpty(expectedName)
+                    ? Locale.T("该版本的标签无法与正式安装包文件名精确匹配，已停止应用内安装。请到 GitHub 发布页手动下载。")
+                    : LocalizeUpdateFormat("该版本没有唯一对应 {0} 的安装包，已停止应用内安装。请到 GitHub 发布页手动下载。", expectedName));
             return;
         }
 
-        // 每次用独立子目录：同名旧目录可能属于别的账户/被占用，直接写会 Access denied
+        if (!TryParseSha256Digest(asset.Digest, out var expectedSha256))
+        {
+            AboutUpdateStatus.Text = string.Empty;
+            LogDiag($"update: sha256 digest missing or malformed for {asset.Name}; install refused");
+            await ShowUpdateManualAsync(rel, "缺少安装包校验值",
+                Locale.T("GitHub 未返回该安装包的有效 SHA-256 校验值，已拒绝运行。请到 GitHub 发布页手动下载并核对 SHA-256。"));
+            return;
+        }
+
+        // 每次用独立唯一子目录：旧目录可能属于别的账户/被占用，同一秒内的重试也不能复用。
         // 优先放应用自己的数据目录（系统临时目录在部分环境会被拦截），失败再退回 Temp。
         var candidates = new System.Collections.Generic.List<string>
         {
@@ -2205,8 +2484,8 @@ public sealed partial class MainWindow : Window
         {
             try
             {
-                dir = System.IO.Path.Combine(baseDir, DateTime.Now.ToString("yyyyMMdd-HHmmss"));
-                System.IO.Directory.CreateDirectory(dir);
+                var attempt = System.IO.Path.Combine(baseDir, $"{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}");
+                dir = System.IO.Directory.CreateDirectory(attempt).FullName;
                 break;
             }
             catch (Exception ex)
@@ -2219,7 +2498,8 @@ public sealed partial class MainWindow : Window
         if (dir is null)
         {
             AboutUpdateStatus.Text = string.Empty;
-            await ShowInfoDialogAsync("无法准备下载目录", "本地数据目录和临时目录都不可写，请到 GitHub 页面手动下载。");
+            LogDiag("update: no writable download directory");
+            await ShowUpdateManualAsync(rel, "无法准备下载目录", Locale.T("本地数据目录和临时目录都不可写，请到 GitHub 发布页手动下载。"));
             return;
         }
         var file = System.IO.Path.Combine(dir, asset.Name);
@@ -2229,49 +2509,63 @@ public sealed partial class MainWindow : Window
             using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromMinutes(30) };
             http.DefaultRequestHeaders.UserAgent.ParseAdd("MoonlightForPC/" + AppVersion.Current);
 
-            using var resp = await http.GetAsync(asset.Url, System.Net.Http.HttpCompletionOption.ResponseHeadersRead);
-            resp.EnsureSuccessStatusCode();
-            var total = resp.Content.Headers.ContentLength ?? 0;
-
-            long read = 0;
-            await using (var src = await resp.Content.ReadAsStreamAsync())
-            await using (var dst = System.IO.File.Create(file))
+            var result = await DownloadAndVerifyInstallerAsync(http, asset.Url, file, expectedSha256, (read, total) =>
             {
-                var buf = new byte[81920];
-                int n;
-                while ((n = await src.ReadAsync(buf)) > 0)
-                {
-                    await dst.WriteAsync(buf.AsMemory(0, n));
-                    read += n;
-                    AboutUpdateStatus.Text = total > 0
-                        ? $"正在下载 {read * 100.0 / total:F0}%（{read / 1048576.0:F1} / {total / 1048576.0:F1} MB）"
-                        : $"正在下载 {read / 1048576.0:F1} MB";
-                }
-            }
+                AboutUpdateStatus.Text = total > 0
+                    ? LocalizeUpdateFormat("正在下载 {0}%（{1} / {2} MB）", $"{read * 100.0 / total:F0}", $"{read / 1048576.0:F1}", $"{total / 1048576.0:F1}")
+                    : LocalizeUpdateFormat("正在下载 {0} MB", $"{read / 1048576.0:F1}");
+            });
 
-            // 校验完整性：网络/代理中断时流会提前 EOF，不检查就会把半截安装包当成功
-            if (total > 0 && read != total)
+            if (result.Status == InstallerDownloadStatus.Incomplete)
             {
-                try { System.IO.File.Delete(file); } catch { }
+                DeleteUpdateDownload(dir, file);
                 AboutUpdateStatus.Text = string.Empty;
-                LogDiag($"update: incomplete {read}/{total} bytes");
-                await ShowInfoDialogAsync("下载不完整",
-                    $"只收到 {read / 1048576.0:F1} MB / {total / 1048576.0:F1} MB，可能网络中断或被代理截断。请重试，或到 GitHub 页面手动下载。");
+                LogDiag($"update: incomplete {result.ReceivedBytes}/{result.ExpectedBytes} bytes");
+                await ShowUpdateManualAsync(rel, "下载不完整",
+                    LocalizeUpdateFormat("只收到 {0} MB / {1} MB，可能网络中断或被代理截断。安装包已删除，请重试或手动下载。", $"{result.ReceivedBytes / 1048576.0:F1}", $"{result.ExpectedBytes / 1048576.0:F1}"));
                 return;
             }
 
-            AboutUpdateStatus.Text = "下载完成，正在启动安装程序…";
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file) { UseShellExecute = true });
-            AboutUpdateStatus.Text = "安装程序已启动";
+            if (result.Status != InstallerDownloadStatus.Verified)
+            {
+                DeleteUpdateDownload(dir, file);
+                AboutUpdateStatus.Text = string.Empty;
+                LogDiag($"update: sha256 digest mismatch for {asset.Name}; install refused");
+                await ShowUpdateManualAsync(rel, "安装包校验失败",
+                    Locale.T("下载的安装包与 GitHub 返回的 SHA-256 摘要不一致，已拒绝运行。请重试，或到 GitHub 发布页手动下载并核对 SHA-256。"));
+                return;
+            }
+
+            LogDiag($"update: sha256 verified for {asset.Name} ({result.ReceivedBytes} bytes)");
+            AboutUpdateStatus.Text = Locale.T("下载完成，正在启动安装程序…");
         }
         catch (Exception ex)
         {
+            DeleteUpdateDownload(dir, file);
             LogDiag($"update: download failed {ex.Message}");
             AboutUpdateStatus.Text = string.Empty;
-            await ShowInfoDialogAsync("下载失败", ex.Message + "\n\n可到 GitHub 页面手动下载。");
+            // 异常原文原样保留，只本地化其后的固定说明段。
+            await ShowUpdateManualAsync(rel, "下载失败", ex.Message + "\n\n" + Locale.T("已停止自动安装。请重试，或到 GitHub 发布页手动下载。"));
+            return;
         }
+
+        // 只有下载完成且落盘 SHA-256 与 GitHub 摘要一致才会走到这里。
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            DeleteUpdateDownload(dir, file);
+            LogDiag($"update: launch failed {ex.Message}");
+            AboutUpdateStatus.Text = string.Empty;
+            await ShowUpdateManualAsync(rel, "无法启动安装程序", ex.Message + "\n\n" + Locale.T("请到 GitHub 发布页手动下载。"));
+            return;
+        }
+        AboutUpdateStatus.Text = Locale.T("安装程序已启动");
     }
 
+#endif
     private void DeleteResolutionButton_Click(object sender, RoutedEventArgs e)
     {
         if (ResolutionBox.SelectedItem is not ComboBoxItem item ||
@@ -2344,7 +2638,7 @@ public sealed partial class MainWindow : Window
             XamlRoot = Content.XamlRoot,
         };
 
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+        if (await dialog.ShowLocalizedAsync() != ContentDialogResult.Primary)
         {
             return;
         }
@@ -2383,7 +2677,9 @@ public sealed partial class MainWindow : Window
     private void InitSettingsControls()
     {
         // 「本机分辨率」放在最前，Tag 为 (0,0)，选它时按当前显示器解析
-        ResolutionBox.Items.Add(new ComboBoxItem { Content = "本机分辨率", Tag = (0, 0) });
+        var nativeOption = new ComboBoxItem { Tag = (0, 0) };
+        LanguageBindings.SetOption(nativeOption, "本机分辨率");
+        ResolutionBox.Items.Add(nativeOption);
 
         foreach (var (width, height) in StreamSettings.Resolutions)
         {
@@ -2729,7 +3025,7 @@ public sealed partial class MainWindow : Window
             XamlRoot = Content.XamlRoot,
         };
 
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+        if (await dialog.ShowLocalizedAsync() != ContentDialogResult.Primary)
         {
             return;
         }
@@ -2976,7 +3272,7 @@ public sealed partial class MainWindow : Window
                 XamlRoot = RootGrid.XamlRoot,
             };
 
-            await dialog.ShowAsync();
+            await dialog.ShowLocalizedAsync();
         }
         catch
         {
@@ -2987,7 +3283,8 @@ public sealed partial class MainWindow : Window
     private void PersistSettings(string summary)
     {
         _settings.Save();
-        SettingsStatusText.Text = $"已保存：{summary}";
+        _lastSettingsSummary = summary;
+        SettingsStatusText.Text = $"已保存：{Locale.T(summary)}";
         LogDiag($"设置保存：{summary} | res={_settings.Width}x{_settings.Height} fps={_settings.Fps} bitrate={_settings.BitrateKbps} codec={_settings.Codec}");
     }
 
@@ -3043,6 +3340,7 @@ public sealed partial class MainWindow : Window
         _settings.Save();
 
         UpdateBitrateText();
+        _lastSettingsSummary = null;
         SettingsStatusText.Text = $"已恢复默认：{defaults}";
     }
 
@@ -3114,6 +3412,7 @@ public sealed partial class MainWindow : Window
             TextAlignment = TextAlignment.Center,
             Text = string.Empty,
         };
+        pinHint.Tag = "LocalizedStatus";
         var waitSlide = new TranslateTransform();
         var waitSection = new StackPanel
         {
@@ -3493,7 +3792,7 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        await dialog.ShowAsync();
+        await dialog.ShowLocalizedAsync();
     }
 
     /// <summary>
@@ -4712,7 +5011,7 @@ public sealed partial class MainWindow : Window
                 XamlRoot = RootGrid.XamlRoot,
             };
 
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+            if (await dialog.ShowLocalizedAsync() != ContentDialogResult.Primary)
             {
                 return;
             }
@@ -4789,10 +5088,10 @@ public sealed partial class MainWindow : Window
 
             Title = tag switch
             {
-                "settings" => "设置 - Moonlight For PC",
-                "about" => "关于 - Moonlight For PC",
-                "help" => "帮助 - Moonlight For PC",
-                _ => "Moonlight For PC"
+                "settings" => $"{Locale.T("设置")} - {App.ProductName}",
+                "about" => $"{Locale.T("关于")} - {App.ProductName}",
+                "help" => $"{Locale.T("帮助")} - {App.ProductName}",
+                _ => App.ProductName
             };
         }
     }

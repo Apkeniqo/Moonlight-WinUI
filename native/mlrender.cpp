@@ -564,7 +564,8 @@ bool CanRebuildHostSwapChain();
 bool RebuildHostSwapChain(int targetW, int targetH, const char* reason);
 void StopPresentation(const char* reason, bool releaseHostSwap);
 
-extern "C" void LiRequestIdrFrame(void);
+// mlsession 的会话内调度入口（无需导出 DLL ABI）：setup 可早于就绪，只登记、不跨会话发 MLC。
+extern "C" void MS_QueueDecoderIdr(void);
 
 void RequestIdrSoon();   // 定义在下方
 
@@ -614,26 +615,15 @@ extern "C" __declspec(dllexport) void ML_ResetKeyFrame(void)
         g.queueDepth = 0;
     }
 
-    // 此时还未初始化 MLC 控制队列；首帧请求由 ClConnectionStarted 发出。
+    // 此时还未初始化 MLC 控制队列；首帧请求由 ClConnectionStarted 登记，与会话内其它 IDR 统一投递。
     // 日志由调用方（MS_Start）记录，这里在 Log 定义之前不能调用
 }
 
-// 请求主机补发关键帧（换解码器 / 分辨率变化后用），后台线程延迟 200ms 发，避免打断当前流程
+// 请求主机补发关键帧（换解码器 / 分辨率变化后用）：登记到当前会话，由会话线程延迟 200ms
+// 且确认本轮就绪后发；MS_Start 换代/停机自动废弃，不遗留旧线程。重复请求由会话合并。
 void RequestIdrSoon()
 {
-    static std::atomic<int> pending{ 0 };
-
-    if (pending.exchange(1) != 0)
-    {
-        return;
-    }
-
-    std::thread([]()
-    {
-        Sleep(200);
-        LiRequestIdrFrame();
-        pending.store(0);
-    }).detach();
+    MS_QueueDecoderIdr();
 }
 
 // ---------------------------------------------------------------- 工具
@@ -4260,7 +4250,10 @@ extern "C" __declspec(dllexport) int ML_PushYuvFrame(const void* y, const void* 
 // mlsession 用 pyrowave_image_create 导入这块纹理的 NT handle，Vulkan 直接解码进同一块显存，
 // 解完再把它拷到上屏纹理（零拷贝，不需要 GPU→CPU 回读）。
 static ID3D11Texture2D* g_pyroSharedTex = nullptr;
-static HANDLE g_pyroSharedHandle = nullptr;
+#include "pyro_handles.h"
+static PyroHandles pyroHandles;
+static HANDLE& g_pyroSharedHandle = pyroHandles.slots[PyroHandles::Packed];
+extern "C" void PyroImported(int plane) { pyroHandles.imported(plane); }
 static ID3D11Texture2D* g_pyroStagingTex = nullptr;
 
 extern "C" __declspec(dllexport) void ML_PyroDestroyShared(void)
@@ -4288,11 +4281,7 @@ extern "C" __declspec(dllexport) void ML_PyroDestroyShared(void)
         g_pyroSharedTex->Release();
         g_pyroSharedTex = nullptr;
     }
-    if (g_pyroSharedHandle)
-    {
-        CloseHandle(g_pyroSharedHandle);
-        g_pyroSharedHandle = nullptr;
-    }
+    pyroHandles.release(PyroHandles::Packed);
 }
 
 // 取上屏 D3D11 设备所在适配器的 LUID（给 PyroWave 选同一块 GPU）
@@ -4394,7 +4383,7 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateShared(int width, int height
 // 方案 B：拆成单平面共享纹理（R8 的 Y / R8 的 Cb / R8 的 Cr），
 // 避免"整张 NV12 跨 API 导入"在 NVIDIA 上的平面布局不一致问题。
 static ID3D11Texture2D* g_pyroSharedTexY = nullptr;
-static HANDLE g_pyroSharedHandleY = nullptr;
+static HANDLE& g_pyroSharedHandleY = pyroHandles.slots[PyroHandles::Y];
 
 static HANDLE CreateSharedPlane(int width, int height, DXGI_FORMAT format, ID3D11Texture2D** outTex)
 {
@@ -4453,7 +4442,7 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateSharedY(int width, int heigh
     }
 
     if (g_pyroSharedTexY) { g_pyroSharedTexY->Release(); g_pyroSharedTexY = nullptr; }
-    if (g_pyroSharedHandleY) { CloseHandle(g_pyroSharedHandleY); g_pyroSharedHandleY = nullptr; }
+    pyroHandles.release(PyroHandles::Y);
     // HDR 会话用 R16_UNORM：pyrowave.h 明确 R16 “more or less required for HDR10”，
     // 而 R8 会走 dithering（纯色区出现噪点/杂色）。
     const DXGI_FORMAT planeFormat = (g.hdrFormat.load() != 0) ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
@@ -4463,8 +4452,8 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateSharedY(int width, int heigh
 
 static ID3D11Texture2D* g_pyroTexCb = nullptr;
 static ID3D11Texture2D* g_pyroTexCr = nullptr;
-static HANDLE g_pyroSharedHandleCb = nullptr;
-static HANDLE g_pyroSharedHandleCr = nullptr;
+static HANDLE& g_pyroSharedHandleCb = pyroHandles.slots[PyroHandles::Cb];
+static HANDLE& g_pyroSharedHandleCr = pyroHandles.slots[PyroHandles::Cr];
 
 extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCb(int width, int height)
 {
@@ -4474,7 +4463,7 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCb(int width, int heig
     }
 
     if (g_pyroTexCb) { g_pyroTexCb->Release(); g_pyroTexCb = nullptr; }
-    if (g_pyroSharedHandleCb) { CloseHandle(g_pyroSharedHandleCb); }
+    pyroHandles.release(PyroHandles::Cb);
     const DXGI_FORMAT chromaFormat = (g.hdrFormat.load() != 0) ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
     g_pyroSharedHandleCb = CreateSharedPlane((width + 1) / 2, (height + 1) / 2, chromaFormat, &g_pyroTexCb);
     return g_pyroSharedHandleCb;
@@ -4488,7 +4477,7 @@ extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCr(int width, int heig
     }
 
     if (g_pyroTexCr) { g_pyroTexCr->Release(); g_pyroTexCr = nullptr; }
-    if (g_pyroSharedHandleCr) { CloseHandle(g_pyroSharedHandleCr); }
+    pyroHandles.release(PyroHandles::Cr);
     const DXGI_FORMAT chromaFormatCr = (g.hdrFormat.load() != 0) ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
     g_pyroSharedHandleCr = CreateSharedPlane((width + 1) / 2, (height + 1) / 2, chromaFormatCr, &g_pyroTexCr);
     return g_pyroSharedHandleCr;
@@ -4554,11 +4543,11 @@ extern "C" __declspec(dllexport) void ML_PyroDestroyPlanes(void)
     g.copyTenBit = false;
 
     if (g_pyroSharedTexY) { g_pyroSharedTexY->Release(); g_pyroSharedTexY = nullptr; }
-    if (g_pyroSharedHandleY) { CloseHandle(g_pyroSharedHandleY); g_pyroSharedHandleY = nullptr; }
+    pyroHandles.release(PyroHandles::Y);
     if (g_pyroTexCb) { g_pyroTexCb->Release(); g_pyroTexCb = nullptr; }
     if (g_pyroTexCr) { g_pyroTexCr->Release(); g_pyroTexCr = nullptr; }
-    if (g_pyroSharedHandleCb) { CloseHandle(g_pyroSharedHandleCb); g_pyroSharedHandleCb = nullptr; }
-    if (g_pyroSharedHandleCr) { CloseHandle(g_pyroSharedHandleCr); g_pyroSharedHandleCr = nullptr; }
+    pyroHandles.release(PyroHandles::Cb);
+    pyroHandles.release(PyroHandles::Cr);
 }
 
 extern "C" __declspec(dllexport) int ML_PyroPresentShared(void)

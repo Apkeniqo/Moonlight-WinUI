@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Windows.Storage;
+using FileAttributes = System.IO.FileAttributes;
 
 namespace MoonlightWinUI;
 
@@ -20,102 +22,239 @@ internal static class HostFileOffer
     private const int MaxEntries = 10000;
     private const int MaxPathUnits = 259;
     private const int MaxDepth = 32;
-    /// <summary>发送前的大小上限（字节），由调用方按设置传入；&lt;= 0 表示不限制。</summary>
-    public static long MaxTotalBytes = 1024L * 1024 * 1024;
+    private const int MaxJsonChars = 60000;
+    private const int MaxPublishedOffers = 4;
+    // 常规分块请求为 1 MiB；异常的超大请求最多只分配这么多，避免按请求长度直接分配。
+    private const int MaxChunkBytes = 4 * 1024 * 1024;
+
+    internal enum PublishStatus
+    {
+        Success,
+        Empty,
+        Unavailable,
+        Duplicate,
+        TooLarge,
+        ManifestTooLarge,
+        SendFailed,
+    }
+
+    /// <summary>发布结果；FileCount 仅在 Success 时表示实际发送的清单文件数。</summary>
+    internal readonly record struct PublishResult(PublishStatus Status, int FileCount = 0);
+
+    private sealed class PublishedFile
+    {
+        public string RelPath = string.Empty;
+        public string FullPath = string.Empty;
+        public long Size;
+        public long LastWriteTimeUtcTicks;
+    }
 
     private sealed class Published
     {
         public string Id = string.Empty;
-        public List<(string RelPath, string FullPath)> Files = new();
+        public List<PublishedFile> Files = new();
         public long TotalSize;
-        public DateTime CreatedUtc = DateTime.UtcNow;
     }
 
+    private sealed class CollectResult
+    {
+        public List<(string Rel, long Size, long Mtime, bool Dir)> Entries = new();
+        public List<PublishedFile> Files = new();
+        public long Total;
+    }
+
+    private sealed class CollectException : Exception
+    {
+        public PublishStatus Status { get; }
+
+        public CollectException(PublishStatus status, string message) : base(message)
+        {
+            Status = status;
+        }
+    }
+
+    private static readonly object PublishedLock = new();
     private static readonly List<Published> PublishedOffers = new();
+    private static int _publishGeneration;
 
     public static Action<string>? Logger;
 
-    /// <summary>把本地剪贴板里的文件列表发给主机。返回 false 表示没发（空列表/校验失败/发送失败）。</summary>
-    public static async Task<bool> PublishAsync(IReadOnlyList<IStorageItem> items)
+    /// <summary>
+    /// 把本地剪贴板里的文件列表发给主机。列表项不完整、重名、超限或发送失败时整批拒绝，
+    /// 不会只发送其中一部分。取消时抛出 <see cref="OperationCanceledException"/>。
+    /// </summary>
+    public static async Task<PublishResult> PublishAsync(
+        IReadOnlyList<IStorageItem> items, long maxTotalBytes, CancellationToken cancellationToken)
     {
-        if (items.Count == 0)
+        cancellationToken.ThrowIfCancellationRequested();
+        if (items is null || items.Count == 0)
         {
-            return false;
+            return new PublishResult(PublishStatus.Empty);
         }
 
         // 剪贴板里的 StorageItem 可能是快捷方式/虚拟项（.Name 会给出奇怪的相对路径），
         // 所以统一以 item.Path 为准，用 System.IO 判断文件/目录。
-        var roots = new List<string>();
+        var roots = new List<string>(items.Count);
         foreach (var item in items)
         {
-            var path = item.Path;
+            cancellationToken.ThrowIfCancellationRequested();
+            string? path;
+            try
+            {
+                path = item?.Path;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Logger?.Invoke("file offer：无法读取剪贴板项路径，不发送");
+                return new PublishResult(PublishStatus.Unavailable);
+            }
+
             if (string.IsNullOrWhiteSpace(path))
             {
-                Logger?.Invoke($"file offer：跳过没有本地路径的项（{item.Name}）");
-                continue;
+                Logger?.Invoke("file offer：存在没有本地路径的项，不发送");
+                return new PublishResult(PublishStatus.Unavailable);
             }
 
             roots.Add(path);
         }
 
-        if (roots.Count == 0)
+        int startGeneration;
+        lock (PublishedLock)
         {
-            return false;
+            startGeneration = _publishGeneration;
         }
 
-        List<(string Rel, long Size, long Mtime, bool Dir)> entries;
-        List<(string RelPath, string FullPath)> map;
-        long total;
-
+        CollectResult collected;
         try
         {
-            (entries, map, total) = await Task.Run(() => Collect(roots)).ConfigureAwait(false);
+            collected = await Task.Run(() => Collect(roots, cancellationToken), cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (CollectException ex)
+        {
+            Logger?.Invoke($"file offer：{ex.Message}，不发送");
+            return new PublishResult(ex.Status);
         }
         catch (Exception ex)
         {
-            Logger?.Invoke($"file offer：收集文件失败 {ex.Message}");
-            return false;
+            Logger?.Invoke($"file offer：收集文件失败（{ex.GetType().Name}），不发送");
+            return new PublishResult(PublishStatus.Unavailable);
         }
 
-        if (map.Count == 0)
+        if (collected.Files.Count == 0)
         {
             Logger?.Invoke("file offer：没有可发送的文件");
-            return false;
+            return new PublishResult(PublishStatus.Empty);
         }
 
-        if (MaxTotalBytes > 0 && total > MaxTotalBytes)
+        if (maxTotalBytes > 0 && collected.Total > maxTotalBytes)
         {
-            Logger?.Invoke($"file offer：总量 {total} 字节超过上限 {MaxTotalBytes}，不发送");
-            return false;
+            Logger?.Invoke($"file offer：总量 {collected.Total} 字节超过上限 {maxTotalBytes}，不发送");
+            return new PublishResult(PublishStatus.TooLarge);
         }
 
         var id = NewId();
-        var json = BuildJson(id, entries);
+        var json = BuildJson(id, collected.Entries);
         if (json.Length == 0)
         {
-            return false;
+            Logger?.Invoke("file offer：JSON 构造失败，不发送");
+            return new PublishResult(PublishStatus.Unavailable);
         }
 
-        if (json.Length > 60000)
+        if (json.Length > MaxJsonChars)
         {
-            Logger?.Invoke($"file offer：JSON 太大（{json.Length} 字节，{map.Count} 个文件），不发送");
-            return false;
+            Logger?.Invoke($"file offer：JSON 太大（{json.Length} 字节，{collected.Files.Count} 个文件），不发送");
+            return new PublishResult(PublishStatus.ManifestTooLarge);
         }
 
-        var rc = VideoSurface.SendClipboardFileOffer(json);
-        Logger?.Invoke($"file offer → host id={id[..8]}… files={map.Count} bytes={total} json={json.Length} rc={rc}");
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // 先登记再发送：主机可能在 SendClipboardFileOffer 返回前就立刻来取分块。
+        // 失败时撤销；ClearPublishedOffers 会清空并推进 generation，避免关闭后重新登记。
+        var published = new Published { Id = id, Files = collected.Files, TotalSize = collected.Total };
+        lock (PublishedLock)
+        {
+            if (_publishGeneration != startGeneration)
+            {
+                Logger?.Invoke("file offer：发布已取消，不发送");
+                return new PublishResult(PublishStatus.SendFailed);
+            }
+
+            // 先只登记，不淘汰旧项：发送失败时旧发布仍可继续被主机拉取。
+            PublishedOffers.Add(published);
+        }
+
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        catch
+        {
+            RemovePublished(id);
+            throw;
+        }
+
+        int rc;
+        try
+        {
+            rc = VideoSurface.SendClipboardFileOffer(json);
+        }
+        catch (Exception ex)
+        {
+            RemovePublished(id);
+            Logger?.Invoke($"file offer → host 发送异常 {ex.GetType().Name} files={collected.Files.Count} bytes={collected.Total}");
+            return new PublishResult(PublishStatus.SendFailed);
+        }
+
         if (rc != 0)
         {
-            return false;
+            RemovePublished(id);
+            Logger?.Invoke($"file offer → host id_len={id.Length} files={collected.Files.Count} bytes={collected.Total} json={json.Length} rc={rc}");
+            return new PublishResult(PublishStatus.SendFailed);
         }
 
-        PublishedOffers.Add(new Published { Id = id, Files = map, TotalSize = total });
-        while (PublishedOffers.Count > 4)
+        lock (PublishedLock)
         {
-            PublishedOffers.RemoveAt(0);
+            while (PublishedOffers.Count > MaxPublishedOffers)
+            {
+                PublishedOffers.RemoveAt(0);
+            }
         }
 
-        return true;
+        Logger?.Invoke($"file offer → host id_len={id.Length} files={collected.Files.Count} bytes={collected.Total} json={json.Length} rc={rc}");
+        return new PublishResult(PublishStatus.Success, collected.Files.Count);
+    }
+
+    /// <summary>窗口关闭时清空已发布列表，之后到达的分块请求按 gone 处理。</summary>
+    public static void ClearPublishedOffers()
+    {
+        lock (PublishedLock)
+        {
+            PublishedOffers.Clear();
+            _publishGeneration++;
+        }
+    }
+
+    private static void RemovePublished(string id)
+    {
+        lock (PublishedLock)
+        {
+            for (var i = PublishedOffers.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(PublishedOffers[i].Id, id, StringComparison.Ordinal))
+                {
+                    PublishedOffers.RemoveAt(i);
+                }
+            }
+        }
+    }
+
+    private static void PostChunkError(string host, int httpsPort, string ticket, string errorWord)
+    {
+        NativeTls.TryPostChunk(host, httpsPort, ticket, Array.Empty<byte>(), errorWord, out _);
     }
 
     /// <summary>处理主机的分块请求（kind 5）。成功返回 true。</summary>
@@ -131,55 +270,89 @@ internal static class HostFileOffer
         {
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
-            ticket = root.TryGetProperty("ticket", out var t) ? t.GetString() ?? string.Empty : string.Empty;
-            id = root.TryGetProperty("id", out var i) ? i.GetString() ?? string.Empty : string.Empty;
-            index = root.TryGetProperty("index", out var ix) && ix.TryGetInt32(out var ixv) ? ixv : -1;
-            offset = root.TryGetProperty("offset", out var o) && o.TryGetInt64(out var ov) ? ov : -1;
-            length = root.TryGetProperty("length", out var l) && l.TryGetInt64(out var lv) ? lv : -1;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                Logger?.Invoke("chunk 请求参数非法：不是对象");
+                return false;
+            }
+
+            ticket = ReadString(root, "ticket");
+            id = ReadString(root, "id");
+            index = root.TryGetProperty("index", out var ix) && ix.ValueKind == JsonValueKind.Number && ix.TryGetInt32(out var ixv) ? ixv : -1;
+            offset = root.TryGetProperty("offset", out var o) && o.ValueKind == JsonValueKind.Number && o.TryGetInt64(out var ov) ? ov : -1;
+            length = root.TryGetProperty("length", out var l) && l.ValueKind == JsonValueKind.Number && l.TryGetInt64(out var lv) ? lv : -1;
         }
         catch (JsonException ex)
         {
-            Logger?.Invoke($"chunk 请求 JSON 解析失败：{ex.Message}");
+            Logger?.Invoke($"chunk 请求 JSON 解析失败（{ex.GetType().Name} line={ex.LineNumber} pos={ex.BytePositionInLine}）");
             return false;
         }
 
         if (ticket.Length == 0 || id.Length == 0 || index < 0 || offset < 0 || length <= 0)
         {
-            Logger?.Invoke($"chunk 请求参数非法 ticket={ticket} id={id} index={index} offset={offset} length={length}");
+            Logger?.Invoke($"chunk 请求参数非法 id_len={id.Length} index={index} offset={offset} length={length}");
             return false;
         }
 
-        Published? offer = null;
-        foreach (var p in PublishedOffers)
+        PublishedFile? file = null;
+        lock (PublishedLock)
         {
-            if (string.Equals(p.Id, id, StringComparison.Ordinal) && index < p.Files.Count)
+            foreach (var p in PublishedOffers)
             {
-                offer = p;
-                break;
+                if (string.Equals(p.Id, id, StringComparison.Ordinal))
+                {
+                    if (index < p.Files.Count)
+                    {
+                        file = p.Files[index];
+                    }
+
+                    break;
+                }
             }
         }
 
-        if (offer is null)
+        if (file is null)
         {
-            Logger?.Invoke($"chunk 请求找不到本地文件 id={id[..Math.Min(8, id.Length)]}… index={index}");
-            NativeTls.TryPostChunk(host, httpsPort, ticket, Array.Empty<byte>(), "gone", out _);
+            Logger?.Invoke($"chunk 请求找不到本地文件 id_len={id.Length} index={index}");
+            PostChunkError(host, httpsPort, ticket, "gone");
             return false;
         }
 
-        var fullPath = offer.Files[index].FullPath;
+        var fullPath = file.FullPath;
         byte[] body;
 
         try
         {
-            using var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            if (offset > stream.Length)
+            var info = new FileInfo(fullPath);
+            if (!info.Exists || info.Length != file.Size || info.LastWriteTimeUtc.Ticks != file.LastWriteTimeUtcTicks)
             {
-                Logger?.Invoke($"chunk 请求 offset 越界 file={fullPath} offset={offset} size={stream.Length}");
-                NativeTls.TryPostChunk(host, httpsPort, ticket, Array.Empty<byte>(), "changed", out _);
+                Logger?.Invoke($"chunk 请求源文件已变更 id_len={id.Length} index={index} offset={offset}");
+                PostChunkError(host, httpsPort, ticket, "changed");
                 return false;
             }
 
-            var want = (int)Math.Min(length, stream.Length - offset);
+            using var stream = OpenReadShared(fullPath);
+            if (stream.Length != file.Size || !StillMatches(file))
+            {
+                Logger?.Invoke($"chunk 请求源文件已变更 id_len={id.Length} index={index} offset={offset}");
+                PostChunkError(host, httpsPort, ticket, "changed");
+                return false;
+            }
+
+            if (offset > stream.Length)
+            {
+                Logger?.Invoke($"chunk 请求 offset 越界 id_len={id.Length} index={index} offset={offset} size={stream.Length}");
+                PostChunkError(host, httpsPort, ticket, "changed");
+                return false;
+            }
+
+            long requested = Math.Min(length, MaxChunkBytes);
+            if (length > MaxChunkBytes)
+            {
+                Logger?.Invoke($"chunk 请求长度超限，按上限 {MaxChunkBytes} 字节处理 index={index}");
+            }
+
+            var want = (int)Math.Min(requested, stream.Length - offset);
             body = new byte[want];
             stream.Position = offset;
             var read = 0;
@@ -196,138 +369,192 @@ internal static class HostFileOffer
 
             if (read != want)
             {
-                body = body[..read];
+                Logger?.Invoke($"chunk 请求源文件读取不足 id_len={id.Length} index={index} offset={offset} want={want} read={read}");
+                PostChunkError(host, httpsPort, ticket, "changed");
+                return false;
             }
+
+            if (stream.Length != file.Size || !StillMatches(file))
+            {
+                Logger?.Invoke($"chunk 请求源文件已变更 id_len={id.Length} index={index} offset={offset}");
+                PostChunkError(host, httpsPort, ticket, "changed");
+                return false;
+            }
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            Logger?.Invoke($"chunk 请求源文件已变更 id_len={id.Length} index={index} offset={offset}");
+            PostChunkError(host, httpsPort, ticket, "changed");
+            return false;
         }
         catch (Exception ex)
         {
-            Logger?.Invoke($"chunk 请求读文件失败 file={fullPath}：{ex.Message}");
-            NativeTls.TryPostChunk(host, httpsPort, ticket, Array.Empty<byte>(), "unreadable", out _);
+            Logger?.Invoke($"chunk 请求读文件失败 id_len={id.Length} index={index}（{ex.GetType().Name}）");
+            PostChunkError(host, httpsPort, ticket, "unreadable");
             return false;
         }
 
         var ok = NativeTls.TryPostChunk(host, httpsPort, ticket, body, null, out var error);
-        Logger?.Invoke($"chunk → host ticket={ticket[..Math.Min(8, ticket.Length)]}… index={index} " +
-                       $"offset={offset} bytes={body.Length} ok={ok}" +
-                       (error.Length > 0 ? $" err={error}" : string.Empty));
+        Logger?.Invoke($"chunk → host index={index} offset={offset} bytes={body.Length} ok={ok}" +
+                       (error.Length > 0 ? $" err_len={error.Length}" : string.Empty));
         return ok;
     }
 
+    private static string ReadString(JsonElement root, string name)
+    {
+        return root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString() ?? string.Empty
+            : string.Empty;
+    }
+
+    private static bool StillMatches(PublishedFile file)
+    {
+        var info = new FileInfo(file.FullPath);
+        return info.Exists && info.Length == file.Size && info.LastWriteTimeUtc.Ticks == file.LastWriteTimeUtcTicks;
+    }
+
+    private static FileStream OpenReadShared(string path) =>
+        new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+
     // ---------------- 本地文件枚举 ----------------
 
-    private static (List<(string Rel, long Size, long Mtime, bool Dir)> Entries,
-                    List<(string RelPath, string FullPath)> Map,
-                    long Total) Collect(IReadOnlyList<string> roots)
+    private static CollectResult Collect(IReadOnlyList<string> roots, CancellationToken cancellationToken)
     {
-        var entries = new List<(string, long, long, bool)>();
-        var map = new List<(string, string)>();
+        var result = new CollectResult();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        long total = 0;
 
         foreach (var root in roots)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var name = LeafName(root);
-            if (name.Length == 0)
+            if (name.Length == 0 || !IsValidRelative(name))
             {
-                continue;
+                throw new CollectException(PublishStatus.Unavailable, "存在无法表示的剪贴板项路径");
             }
 
-            if (Directory.Exists(root))
+            FileAttributes rootAttributes;
+            try
             {
-                WalkDir(root, name, 0, entries, map, seen, ref total);
+                rootAttributes = File.GetAttributes(root);
             }
-            else if (File.Exists(root))
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                AddFile(root, name, entries, map, seen, ref total);
+                throw new CollectException(PublishStatus.Unavailable, $"剪贴板项已不存在或无法访问（{ex.GetType().Name}）");
+            }
+
+            if (rootAttributes.HasFlag(FileAttributes.ReparsePoint))
+            {
+                throw new CollectException(PublishStatus.Unavailable, "包含不支持的重解析点");
+            }
+
+            if (rootAttributes.HasFlag(FileAttributes.Directory))
+            {
+                WalkDir(root, name, 0, result, seen, cancellationToken);
             }
             else
             {
-                Logger?.Invoke($"file offer：跳过不存在的路径 {root}");
+                AddFile(root, name, result, seen, cancellationToken);
             }
         }
 
-        return (entries, map, total);
+        return result;
     }
 
     private static void WalkDir(
         string dir,
         string rel,
         int depth,
-        List<(string Rel, long Size, long Mtime, bool Dir)> entries,
-        List<(string RelPath, string FullPath)> map,
+        CollectResult result,
         HashSet<string> seen,
-        ref long total)
+        CancellationToken cancellationToken)
     {
-        if (depth > MaxDepth || entries.Count >= MaxEntries)
+        cancellationToken.ThrowIfCancellationRequested();
+        if (depth > MaxDepth)
         {
-            return;
+            throw new CollectException(PublishStatus.Unavailable, "目录层级过深");
         }
 
-        if (!seen.Add(rel) || !IsValidRelative(rel))
+        if (!IsValidRelative(rel))
         {
-            Logger?.Invoke($"file offer：跳过非法/重复目录 {rel}");
-            return;
+            throw new CollectException(PublishStatus.Unavailable, "存在无法表示的相对路径");
         }
 
         long mtime;
         try
         {
-            mtime = ToUnixSeconds(new DirectoryInfo(dir).LastWriteTimeUtc);
+            var info = new DirectoryInfo(dir);
+            if (info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            {
+                throw new CollectException(PublishStatus.Unavailable, "包含不支持的重解析点");
+            }
+
+            mtime = ToUnixSeconds(info.LastWriteTimeUtc);
         }
-        catch
+        catch (CollectException)
         {
-            mtime = 0;
+            throw;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new CollectException(PublishStatus.Unavailable, $"读取目录信息失败（{ex.GetType().Name}）");
+        }
+
+        if (!seen.Add(rel))
+        {
+            throw new CollectException(PublishStatus.Duplicate, "存在同名或重复项，请改名或分开后重试");
+        }
+
+        if (result.Entries.Count >= MaxEntries)
+        {
+            throw new CollectException(PublishStatus.ManifestTooLarge, "清单条目过多");
         }
 
         // 目录条目必须在子项之前（主机校验 folder listed first）
-        entries.Add((rel, 0, mtime, true));
+        result.Entries.Add((rel, 0, mtime, true));
 
-        IEnumerable<string> children;
+        string[] children;
         try
         {
-            children = Directory.EnumerateFileSystemEntries(dir);
+            children = Directory.GetFileSystemEntries(dir);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Logger?.Invoke($"file offer：读取目录失败 {rel}：{ex.Message}");
-            return;
+            throw new CollectException(PublishStatus.Unavailable, $"读取目录失败（{ex.GetType().Name}）");
         }
 
         foreach (var child in children)
         {
-            if (entries.Count >= MaxEntries)
-            {
-                return;
-            }
-
+            cancellationToken.ThrowIfCancellationRequested();
             var name = LeafName(child);
             if (name.Length == 0)
             {
-                continue;
+                throw new CollectException(PublishStatus.Unavailable, "存在无法表示的子项路径");
             }
 
             var childRel = rel + "/" + name;
+            FileAttributes attributes;
             try
             {
-                var info = new FileInfo(child);
-                if (info.Attributes.HasFlag(System.IO.FileAttributes.ReparsePoint))
-                {
-                    // 不跟随符号链接/联接点，避免环
-                    continue;
-                }
-
-                if (Directory.Exists(child))
-                {
-                    WalkDir(child, childRel, depth + 1, entries, map, seen, ref total);
-                }
-                else
-                {
-                    AddFile(child, childRel, entries, map, seen, ref total);
-                }
+                attributes = File.GetAttributes(child);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                Logger?.Invoke($"file offer：跳过 {name}（{ex.Message}）");
+                throw new CollectException(PublishStatus.Unavailable, $"读取子项信息失败（{ex.GetType().Name}）");
+            }
+
+            if (attributes.HasFlag(FileAttributes.ReparsePoint))
+            {
+                // 不跟随符号链接/联接点；但也不能默默跳过而造成部分清单。
+                throw new CollectException(PublishStatus.Unavailable, "包含不支持的重解析点");
+            }
+
+            if (attributes.HasFlag(FileAttributes.Directory))
+            {
+                WalkDir(child, childRel, depth + 1, result, seen, cancellationToken);
+            }
+            else
+            {
+                AddFile(child, childRel, result, seen, cancellationToken);
             }
         }
     }
@@ -335,32 +562,82 @@ internal static class HostFileOffer
     private static void AddFile(
         string fullPath,
         string rel,
-        List<(string Rel, long Size, long Mtime, bool Dir)> entries,
-        List<(string RelPath, string FullPath)> map,
+        CollectResult result,
         HashSet<string> seen,
-        ref long total)
+        CancellationToken cancellationToken)
     {
-        if (!seen.Add(rel) || !IsValidRelative(rel))
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!IsValidRelative(rel))
         {
-            Logger?.Invoke($"file offer：跳过非法/重复文件 {rel}");
-            return;
+            throw new CollectException(PublishStatus.Unavailable, "存在无法表示的相对路径");
         }
 
-        long size = 0;
-        long mtime = 0;
+        if (!seen.Add(rel))
+        {
+            throw new CollectException(PublishStatus.Duplicate, "存在同名或重复项，请改名或分开后重试");
+        }
+
+        long size;
+        long mtime;
+        long lastWriteUtcTicks;
         try
         {
             var info = new FileInfo(fullPath);
+            if (!info.Exists)
+            {
+                throw new CollectException(PublishStatus.Unavailable, "文件已不存在或无法访问");
+            }
+
+            if (info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            {
+                throw new CollectException(PublishStatus.Unavailable, "包含不支持的重解析点");
+            }
+
             size = info.Length;
-            mtime = ToUnixSeconds(info.LastWriteTimeUtc);
+            var lastWriteUtc = info.LastWriteTimeUtc;
+            mtime = ToUnixSeconds(lastWriteUtc);
+            lastWriteUtcTicks = lastWriteUtc.Ticks;
         }
-        catch
+        catch (CollectException)
         {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new CollectException(PublishStatus.Unavailable, $"读取文件信息失败（{ex.GetType().Name}）");
         }
 
-        total += size;
-        entries.Add((rel, size, mtime, false));
-        map.Add((rel, fullPath));
+        // 元数据可读不代表内容可读：只打开只读句柄探测，不读取内容；不可访问或独占锁时整批拒绝。
+        try
+        {
+            using (OpenReadShared(fullPath))
+            {
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new CollectException(PublishStatus.Unavailable, $"文件无法以只读方式打开（{ex.GetType().Name}）");
+        }
+
+        if (result.Entries.Count >= MaxEntries)
+        {
+            throw new CollectException(PublishStatus.ManifestTooLarge, "清单条目过多");
+        }
+
+        if (size > long.MaxValue - result.Total)
+        {
+            throw new CollectException(PublishStatus.TooLarge, "文件总量过大");
+        }
+
+        result.Total += size;
+        result.Entries.Add((rel, size, mtime, false));
+        result.Files.Add(new PublishedFile
+        {
+            RelPath = rel,
+            FullPath = fullPath,
+            Size = size,
+            LastWriteTimeUtcTicks = lastWriteUtcTicks,
+        });
     }
 
     /// <summary>取路径最后一段（兼容末尾带分隔符的目录路径）。</summary>
@@ -407,22 +684,31 @@ internal static class HostFileOffer
 
             return System.Text.Encoding.UTF8.GetString(buffer.ToArray());
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            Logger?.Invoke($"file offer：JSON 构造失败 {ex.Message}");
+            Logger?.Invoke("file offer：JSON 构造失败");
             return string.Empty;
         }
     }
 
     /// <summary>单段都合法 + 总长度不超限（对齐 foundation-panel 的 valid_component/MAX_PATH_UNITS）。</summary>
-    private static bool IsValidRelative(string rel)
+    internal static bool IsValidRelative(string rel)
     {
         if (string.IsNullOrEmpty(rel))
         {
             return false;
         }
 
-        if (rel.Replace('/', '\\').Length > MaxPathUnits)
+        rel = rel.Replace('\\', '/');
+        foreach (var ch in rel)
+        {
+            if (char.IsControl(ch))
+            {
+                return false;
+            }
+        }
+
+        if (rel.Length > MaxPathUnits)
         {
             return false;
         }
@@ -434,7 +720,7 @@ internal static class HostFileOffer
                 return false;
             }
 
-            if (seg.IndexOfAny(new[] { '\\', ':', '*', '?', '"', '<', '>', '|' }) >= 0)
+            if (seg.IndexOfAny(new[] { ':', '*', '?', '"', '<', '>', '|' }) >= 0)
             {
                 return false;
             }

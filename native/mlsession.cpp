@@ -65,6 +65,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <condition_variable>
 #include <deque>
 #include <string>
 #include <string_view>
@@ -88,6 +89,7 @@ static void Ds5PcmSetHostCapable(bool capable);
 extern "C" void ML_PushPacket(const void* data, int len);
 extern "C" void ML_PushPacketEx(const void* data, int len, int isKey);
 
+// 同 DLL 的 mlrender 经此登记解码器 IDR 请求；由会话循环延迟投递，不导出 DLL ABI。
 // mlrender.cpp：按协商结果切 H.264 / HEVC 解码器（VIDEO_FORMAT_* 值）
 extern "C" int ML_SetVideoFormat(int mlcFormat);
 extern "C" void ML_ResetKeyFrame(void);   // mlrender.cpp：重置"等关键帧"标志
@@ -178,6 +180,146 @@ int g_originalAppId = 0;   // 首次/手动 MS_Start 记录的会话 appId；MS_
 // 锁顺序固定：g_mlLock → g_padLock。MLC 回调线程只取 g_padLock，绝不取 g_mlLock。
 std::mutex g_mlLock;
 std::atomic<bool> g_mlReady{false};    // MLC 输入流就绪（发送是否可用还要求 g_connected 且 !g_stop）
+
+// PCM 主机能力只由会话线程发布，终止/Stop 可异步撤销。标志与 hostNegotiated 同锁更新，
+// 避免终止回调撤销后又被刚返回的 LiStartConnection 覆盖；不在此锁内调用 MLC 或 DS5 启停。
+std::mutex g_pcmHostLock;
+void RevokeDs5HostCapability()
+{
+    std::lock_guard<std::mutex> lock(g_pcmHostLock);
+    Ds5PcmSetHostCapable(false);
+}
+void PublishDs5HostCapability(bool callbackRegistered)
+{
+    // 能力查询在锁外；即使查询期间终止回调已撤销，下面的同锁复核仍会拒绝迟发布。
+    const bool hostSupports = (LiGetHostFeatureFlags() & LI_FF_DS5_HAPTICS_PCM) != 0;
+    std::lock_guard<std::mutex> lock(g_pcmHostLock);
+    Ds5PcmSetHostCapable(callbackRegistered && hostSupports && g_connected.load() && !g_stop.load());
+}
+
+// ---- 会话内 IDR 请求 ----
+// 回调 / UI / setup 只登记；只有 SessionThread 在输入流就绪后持 g_mlLock 调 MLC。
+// g_idr.lock 从不嵌套 g_mlLock / g_pcmHostLock，调 MLC 时不持任何调度锁。发送时保留 pending 位以合并同期间的重复请求。
+enum IdrRequest : unsigned
+{
+    IdrFirst = 1u << 0,      // ClConnectionStarted：本次连接的首帧请求，立即发
+    IdrManual = 1u << 1,     // MS_RequestIdr：UI 卡顿恢复，50ms 内合并
+    IdrDecoder = 1u << 2,    // 解码器切换：200ms 内合并，等待本次连接就绪
+};
+using IdrClock = std::chrono::steady_clock;
+constexpr auto kIdrManualDelay = std::chrono::milliseconds(50);
+constexpr auto kIdrDecoderDelay = std::chrono::milliseconds(200);
+struct IdrSchedule
+{
+    std::mutex lock;
+    std::condition_variable cv;
+    bool active = false;
+    unsigned generation = 0;   // 非 0；停机立刻作废旧代次，新会话从空闲状态开始
+    unsigned pending = 0;
+    IdrClock::time_point manualDue{};
+    IdrClock::time_point decoderDue{};
+};
+IdrSchedule g_idr;
+thread_local unsigned g_idrWorkerGeneration = 0;
+
+unsigned NextIdrGenerationLocked()
+{
+    ++g_idr.generation;
+    if (g_idr.generation == 0) ++g_idr.generation;
+    return g_idr.generation;
+}
+void OpenIdrSession()
+{
+    std::lock_guard<std::mutex> lock(g_idr.lock);
+    NextIdrGenerationLocked();
+    g_idr.active = true;
+    g_idr.pending = 0;
+}
+void CancelIdrSession()
+{
+    std::lock_guard<std::mutex> lock(g_idr.lock);
+    NextIdrGenerationLocked();
+    g_idr.active = false;
+    g_idr.pending = 0;
+    g_idr.cv.notify_all();
+}
+unsigned IdrWorkerToken()
+{
+    std::lock_guard<std::mutex> lock(g_idr.lock);
+    return g_idr.active ? g_idr.generation : 0;
+}
+void PostFirstIdr()
+{
+    std::lock_guard<std::mutex> lock(g_idr.lock);
+    if (!g_idr.active || g_stop.load()) return;
+    g_idr.pending |= IdrFirst;
+    g_idr.cv.notify_all();
+}
+void RequestManualIdr()
+{
+    std::lock_guard<std::mutex> lock(g_idr.lock);
+    if (!g_idr.active || g_stop.load() || (g_idr.pending & IdrManual)) return;
+    g_idr.pending |= IdrManual;
+    g_idr.manualDue = IdrClock::now() + kIdrManualDelay;
+    g_idr.cv.notify_all();
+}
+void RequestDecoderIdr()
+{
+    std::lock_guard<std::mutex> lock(g_idr.lock);
+    if (!g_idr.active || g_stop.load() || (g_idr.pending & IdrDecoder)) return;
+    g_idr.pending |= IdrDecoder;
+    g_idr.decoderDue = IdrClock::now() + kIdrDecoderDelay;
+    g_idr.cv.notify_all();
+}
+void ServiceIdrRequests(unsigned generation)
+{
+    while (!g_stop.load())
+    {
+        unsigned due = 0;
+        {
+            std::unique_lock<std::mutex> lock(g_idr.lock);
+            if (!g_idr.active || generation == 0 || g_idr.generation != generation) return;
+            const auto now = IdrClock::now();
+            if (g_idr.pending & IdrFirst) due |= IdrFirst;
+            if ((g_idr.pending & IdrManual) && now >= g_idr.manualDue) due |= IdrManual;
+            if ((g_idr.pending & IdrDecoder) && now >= g_idr.decoderDue) due |= IdrDecoder;
+            if (due == 0)
+            {
+                auto wake = now + std::chrono::milliseconds(20);   // g_stop 的静默兜底检查
+                if ((g_idr.pending & IdrManual) && g_idr.manualDue < wake) wake = g_idr.manualDue;
+                if ((g_idr.pending & IdrDecoder) && g_idr.decoderDue < wake) wake = g_idr.decoderDue;
+                g_idr.cv.wait_until(lock, wake);
+                continue;
+            }
+            if (!g_mlReady.load() || !g_connected.load())
+            {
+                g_idr.cv.wait_for(lock, std::chrono::milliseconds(20));
+                continue;
+            }
+        }
+        bool maySend = false;
+        {
+            // 用现有发送生命周期锁只做就绪态快照，取得许可后立即放锁，绝不在持锁时调 MLC。
+            std::lock_guard<std::mutex> lock(g_mlLock);
+            maySend = g_mlReady.load() && g_connected.load() && !g_stop.load();
+        }
+        // 只有本工作线程会在循环退出后 LiStopConnection；MS_Stop 只打断并 join 本线程。
+        // 因而签发的这一笔调用期间控制流仍活着，停止/换代不会销毁它或落到下一轮。
+        bool sent = false;
+        if (maySend)
+        {
+            LiRequestIdrFrame();
+            sent = true;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_idr.lock);
+            if (!g_idr.active || g_idr.generation != generation) return;
+            if (sent) g_idr.pending &= ~due;
+            else if (g_stop.load()) g_idr.pending = 0;
+        }
+    }
+}
+
 // 启动选项打包保存：bit0..3 = 活动手柄位图，bit4..5 = 手柄类型偏好（0 自动 / 1 Xbox360 / 2 DS4 / 3 DS5）。
 // 单次原子 store / load 保证 mask 与 mode 是整体快照：MS_Start 取一次，/launch、/resume 及重试共用。
 std::atomic<int> g_launchOptions{0};
@@ -258,6 +400,8 @@ constexpr uint64_t kPyroGpuSyncTimeoutNs = 200ULL * 1000 * 1000;
 static int g_pyroLastTransfer = -1;
 static int g_pyroLastPrimaries = -1;
 
+#include "pyro_handles.h"
+extern "C" void PyroImported(int plane);
 extern "C" __declspec(dllexport) void* ML_PyroCreateShared(int width, int height);
 extern "C" __declspec(dllexport) void* ML_PyroCreateSharedY(int width, int height);
 extern "C" __declspec(dllexport) void* ML_PyroCreateSharedCb(int width, int height);
@@ -446,7 +590,8 @@ static int DrSetupPyrowave(int width, int height, int redrawRate)
 
             const pyrowave_result imageResult = pyrowave_image_create(&imageInfo, &g_pyroImage);
             bool gpuOk = imageResult == PYROWAVE_SUCCESS;
-            SLog("PyroWave: image_create result=%d", (int)imageResult);
+            if (gpuOk) PyroImported(PyroHandles::Packed);
+            SLog("PyroWave: image_create result=%d consumed=%d", (int)imageResult, (int)gpuOk);
             if (gpuOk)
             {
                 gpuOk = pyrowave_image_get_image_view(g_pyroImage, VK_IMAGE_ASPECT_PLANE_0_BIT,
@@ -822,7 +967,8 @@ static bool SetupPyroGpuTwoPlane(int width, int height)
         imageInfo.image_create_info = &imageCreate;
 
         const pyrowave_result r = pyrowave_image_create(&imageInfo, targets[i]);
-        SLog("PyroWave: three-plane image_create[%d]=%d", i, (int)r);
+        if (r == PYROWAVE_SUCCESS) PyroImported(i);
+        SLog("PyroWave: three-plane image_create[%d]=%d consumed=%d", i, (int)r, int(r == PYROWAVE_SUCCESS));
         if (r != PYROWAVE_SUCCESS)
         {
             return false;
@@ -860,6 +1006,9 @@ static bool SetupPyroGpuTwoPlane(int width, int height)
 
 static void DrCleanupPyrowave()
 {
+    const auto start = GetTickCount64();
+    const bool active = g_pyroDev != nullptr;
+    if (active) SLog("PyroWave: cleanup begin");
     if (g_pyroDec)
     {
         // 由 libpyrowave 回收队列引用，D3D11 共享对象保留到 Vulkan 设备销毁后。
@@ -897,8 +1046,10 @@ static void DrCleanupPyrowave()
         pyrowave_device_destroy(g_pyroDev);
         g_pyroDev = nullptr;
     }
+    if (active) SLog("PyroWave: device released after %llu ms", GetTickCount64() - start);
     ML_PyroDestroyShared();
     ML_PyroDestroyPlanes();
+    if (active) SLog("PyroWave: cleanup finished after %llu ms", GetTickCount64() - start);
     memset(g_pyroViews, 0, sizeof(g_pyroViews));
     g_pyroGpu = false;
     g_pyroTwoPlane = false;
@@ -1745,6 +1896,7 @@ void ClStageFailed(int stage, int errorCode)
 {
     Fail("%s 失败（错误码 %d）", LiGetStageName(stage), errorCode);
     g_stop = true;
+    CancelIdrSession();
 }
 
 void ClConnectionStarted(void)
@@ -1752,8 +1904,8 @@ void ClConnectionStarted(void)
     // MS_Start 已经清零。视频线程可能先于此回调收到首帧，不能再抹掉计数。
     g_connected = true;
     SetStage(Phase::Streaming, "已连接，等待首帧");
-    // 控制流已就绪，避免在 /resume 等待期间访问上一轮已销毁的事件和队列。
-    if (!g_stop && g_packets.load() == 0) { LiRequestIdrFrame(); }
+    // 启动回调早于 LiStartConnection 返回和输入流就绪：只登记本轮首帧请求，由工作循环投递。
+    if (!g_stop && g_packets.load() == 0) { PostFirstIdr(); }
     SLog("主机能力位：0x%x（本地光标模式 %s）", LiGetHostFeatureFlags(), (LiGetHostFeatureFlags() & 0x40) ? "支持" : "不支持");
     SLog("触摸支持：%s（能力位 0x%x）", (LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS) ? "是" : "否", LiGetHostFeatureFlags());
 }
@@ -1762,9 +1914,6 @@ void ClConnectionTerminated(int errorCode)
 {
     SLog("connectionTerminated: error=%d stop=%d packets=%lld", errorCode, (int)g_stop.load(), g_packets.load());
     RecordTerminationInfo(errorCode);   // 独立保存结束分类（回调后 worker 收尾覆盖阶段也不影响）
-    Ds5PcmSetHostCapable(false);
-    Ds5PcmOnSessionStop();   // 终止通知到达即停 PCM 输出/清队列（线程安全幂等；worker 收尾后会再调一次）
-    g_connected = false;
     if (errorCode == ML_ERROR_GRACEFUL_TERMINATION)
     {
         SetStage(Phase::Stopped, "主机关闭了会话（应用退出）");
@@ -1773,7 +1922,14 @@ void ClConnectionTerminated(int errorCode)
     {
         SetStage(Phase::Stopped, "连接中断（错误码 %d）", errorCode);
     }
-    g_stop = true; // 让工作线程去收尾
+    {
+        std::lock_guard<std::mutex> lock(g_pcmHostLock);
+        Ds5PcmSetHostCapable(false);
+        g_connected = false;
+        g_stop = true; // 与撤销同一临界区，拒绝与建流返回并发的迟发布
+    }
+    CancelIdrSession();
+    Ds5PcmOnSessionStop();   // 终止通知到达即停 PCM 输出/清队列（线程安全幂等；worker 收尾后会再调一次）
 }
 
 // MLC 的日志回调是变参的，先格式化再落盘
@@ -2439,11 +2595,15 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     {
         ~BusyGuard()
         {
+            // 线程退出（包括握手失败/提前返回）就注销本轮；未投递的请求不留给下一轮。
+            g_idrWorkerGeneration = 0;
+            CancelIdrSession();
             g_mlReady = false;
             g_connected = false;
             g_busy = false;
         }
     } guard;
+    g_idrWorkerGeneration = IdrWorkerToken();
 
     // 1) 流配置：rikey/rikeyid 必须在 /launch 之前填好，MLC 之后用同一组 key 加密控制流
     STREAM_CONFIGURATION sc;
@@ -2877,7 +3037,8 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     // ML_FF_DS5_HAPTICS_PCM）。纯蓝牙/无设备/未就绪会话必须保持回调为 NULL，让主机走普通马达回退；
     // 每次尝试都显式覆盖，避免上一轮的注册残留。回调内部只做有界队列复制，不取 g_padLock/g_mlLock。
     Ds5PcmOnSessionStart();
-    g_connCb.ds5HapticsPcm = Ds5PcmShouldEnable() ? Ds5PcmOnMlcPcmFrame : nullptr;
+    const bool ds5PcmCallbackRegistered = Ds5PcmShouldEnable();
+    g_connCb.ds5HapticsPcm = ds5PcmCallbackRegistered ? Ds5PcmOnMlcPcmFrame : nullptr;
     g_connCb.ds5HapticsIrV2 = nullptr;   // MLC 要求物理 PCM 与模拟 IR 互斥，二者不能同时非空
 
     // LiStartConnection 不持锁：握手/建流期间 g_mlReady 仍为 false，手柄发送走快路径
@@ -2886,7 +3047,7 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
                                       nullptr, 0, nullptr, 0);
     if (err != 0)
     {
-        Ds5PcmSetHostCapable(false);
+        RevokeDs5HostCapability();
         Ds5PcmOnSessionStop();
         // LiStartConnection 的返回值就是失败的阶段号（MLC 内部已自行清理）。
         // 重连时 /resume 已经 200，RTSP/建流失败归 Unknown（5）：上层可再探测主机状态，不直接当可重试网络错误。
@@ -2898,8 +3059,9 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
         return;
     }
 
-    // 连接成功：按 MLC 协商出的主机能力位通知 PCM 模块（只有具备主机能力且物理端点就绪才允许输出）。
-    Ds5PcmSetHostCapable((LiGetHostFeatureFlags() & LI_FF_DS5_HAPTICS_PCM) != 0);
+    // 连接成功：仅本次实际注册了回调、仍属当前连接且主机支持才允许通告/输出 PCM；
+    // 物理端点稍后就绪由 DS5 模块自行更新 ready 位，不能替代本轮回调与主机协商。
+    PublishDs5HostCapability(ds5PcmCallbackRegistered);
     {
         // 建流成功返回后才置就绪；若返回前已收到终止（g_connected 已撤销 / g_stop 已置位）
         // 就不置，随后立即进入停止收尾。
@@ -2912,11 +3074,8 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
 
     // ClConnectionStarted 已发布连接状态；不能覆盖握手返回前到达的终止回调。
 
-    // 等停止指令（主机主动断开时由回调置位）
-    while (!g_stop)
-    {
-        Sleep(20);
-    }
+    // 等停止指令，并在同一工作循环投递本轮 IDR；不再由回调 / UI / setup 起脱离生命周期的线程。
+    ServiceIdrRequests(g_idrWorkerGeneration);
 
     {
         // 锁内撤销就绪：拿到 g_mlLock 即说明所有在途手柄发送（全程持锁调用 MLC 入队）都已离开；
@@ -2927,7 +3086,7 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
     }
     SLog("开始收尾：LiStopConnection()");
     LiStopConnection();
-    Ds5PcmSetHostCapable(false);
+    RevokeDs5HostCapability();
     Ds5PcmOnSessionStop();   // 停流/重连清理：清 PCM 队列、静音并撤销 advertise（幂等、非阻塞；不持 g_padLock）
     g_connected = false;
     // 停流后四槽清零并标记更新：上层下一次 TakeFeedback 取到 0 值停震，重连不残留旧反馈。
@@ -2944,6 +3103,12 @@ void SessionThread(std::string host, int width, int height, int fps, int bitrate
 }
 
 } // namespace
+
+// 同 DLL 调用（mlrender 的 setup 可能早于控制/视频流就绪）。锁只用于登记，绝不在调用方线程发 MLC。
+extern "C" void MS_QueueDecoderIdr(void)
+{
+    RequestDecoderIdr();
+}
 
 // ---------------------------------------------------------------- 导出
 
@@ -3185,6 +3350,7 @@ static int StartSessionCore(const char* host, int width, int height, int fps, in
     g_busy = true;
     SetStage(Phase::Starting, "正在建立视频会话…");
     ML_SetRenderPaused(0);
+    OpenIdrSession();
 
     g_worker = std::thread(SessionThread, std::string(host), width, height, fps, bitrateKbps,
                            sessionAppId, launchMask, gamepadMode, resumeOnly);
@@ -3239,6 +3405,8 @@ __declspec(dllexport) void MS_Stop(void)
     // 先让渲染线程空转：否则 join 会卡在 Present/共享纹理路径上（PyroWave 实测 7 秒）
     ML_SetRenderPaused(1);
     g_stop = true;
+    RevokeDs5HostCapability();
+    CancelIdrSession();
 
     // 打断可能还卡在 HTTPS 上的工作线程
     SOCKET s = g_httpSocket.exchange(INVALID_SOCKET);
@@ -3539,17 +3707,8 @@ extern "C" __declspec(dllexport) int MS_SendTouch(int type, unsigned int pointer
 // 请求主机立刻发一个关键帧（画面卡住时用来恢复）
 extern "C" __declspec(dllexport) int MS_RequestIdr(void)
 {
-    // 后台线程发，避免控制流忙时把 UI 线程卡住；带 pending 保护，避免线程堆积
-    static std::atomic<bool> pending{ false };
-    if (!pending.exchange(true))
-    {
-        std::thread([]()
-        {
-            Sleep(50);
-            LiRequestIdrFrame();
-            pending.store(false);
-        }).detach();
-    }
+    // 只向当前会话登记；UI 不等待 MLC/锁外线程，空闲/停机时丢弃，旧代次不会落到下一次 Start。
+    RequestManualIdr();
     return 0;
 }
 // ---- 手柄（多槽 0..3）：到达 / 状态 / 触摸 / 四槽反馈 ----

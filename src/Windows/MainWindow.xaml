@@ -14,7 +14,7 @@
         <Grid x:Name="AppTitleBar" Grid.Row="0" Height="48">
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="8" Margin="20,0">
                 <Image x:Name="TitleIcon" Width="20" Height="20" />
-                <TextBlock x:Name="TitleText" Text="Moonlight For PC" VerticalAlignment="Center" />
+                <TextBlock x:Name="TitleText" VerticalAlignment="Center" />
             </StackPanel>
 
         </Grid>
@@ -230,7 +230,7 @@
                                                     <Border Width="52" Height="52" CornerRadius="26"
                                                             Background="#CC2E2E2E"
                                                             HorizontalAlignment="Center" VerticalAlignment="Center"
-                                                            ToolTipService.ToolTip="主机正在运行这个应用">
+                                                            Loaded="RunningBadge_Loaded">
                                                         <FontIcon Glyph="&#xE768;" FontSize="22" Foreground="#C9C9C9" />
                                                     </Border>
                                                 </Grid>
@@ -310,6 +310,11 @@
                             <!-- 常规 -->
                             <StackPanel x:Name="SectionGeneral" Spacing="8">
                                 <TextBlock Text="常规" FontSize="18" FontWeight="SemiBold" />
+                                <StackPanel Orientation="Horizontal" Spacing="12">
+                                    <TextBlock Text="界面语言" Width="110" VerticalAlignment="Center" />
+                                    <ComboBox x:Name="LanguageBox" Width="200" AutomationProperties.Name="界面语言" />
+                                </StackPanel>
+                                <TextBlock x:Name="LanguageNotice" Visibility="Collapsed" TextWrapping="Wrap" />
 
                                 <Grid ColumnSpacing="12">
                                     <Grid.ColumnDefinitions>
@@ -726,7 +731,7 @@
                     <StackPanel Spacing="16">
                         <StackPanel Spacing="4">
                             <TextBlock Text="关于" FontSize="28" FontWeight="SemiBold" />
-                            <TextBlock Text="Moonlight For PC" FontSize="13" Opacity="0.6" />
+                            <TextBlock x:Name="AboutProductName" FontSize="13" Opacity="0.6" />
                         </StackPanel>
                         <StackPanel Spacing="8">
                             <TextBlock x:Name="AboutVersionText" FontSize="13" TextWrapping="Wrap" />

@@ -64,68 +64,248 @@ internal static class FileTransfer
                 return false;
             }
 
-            var id = root.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? string.Empty : string.Empty;
+            if (!root.TryGetProperty("id", out var idEl) || idEl.ValueKind != JsonValueKind.String)
+            {
+                error = "offer id 非法";
+                return false;
+            }
+
+            var id = idEl.GetString() ?? string.Empty;
             if (id.Length != 64 || !id.All(Uri.IsHexDigit))
             {
                 error = "offer id 非法";
                 return false;
             }
 
-            var entries = new List<FileTransferOffer.Entry>();
-            if (root.TryGetProperty("files", out var filesEl) && filesEl.ValueKind == JsonValueKind.Array)
+            if (!TryReadOptionalString(root, "type", out var type))
             {
+                error = "offer type 类型非法";
+                return false;
+            }
+
+            if (!TryReadOptionalString(root, "source", out var source))
+            {
+                error = "offer source 类型非法";
+                return false;
+            }
+
+            var entries = new List<FileTransferOffer.Entry>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var filePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var directoryPrefixes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            long filesTotal = 0;
+
+            if (root.TryGetProperty("files", out var filesEl))
+            {
+                if (filesEl.ValueKind != JsonValueKind.Array)
+                {
+                    error = "offer files 类型非法";
+                    return false;
+                }
+
                 foreach (var item in filesEl.EnumerateArray())
                 {
-                    var rel = item.TryGetProperty("path", out var p) ? p.GetString() ?? string.Empty : string.Empty;
-                    if (rel.Length == 0)
+                    if (item.ValueKind != JsonValueKind.Object ||
+                        !item.TryGetProperty("path", out var p) || p.ValueKind != JsonValueKind.String)
                     {
-                        continue;
+                        error = "offer 条目路径非法";
+                        return false;
                     }
 
-                    entries.Add(new FileTransferOffer.Entry
+                    var rel = NormalizeRelative(p.GetString() ?? string.Empty);
+                    if (rel.Length == 0 || !HostFileOffer.IsValidRelative(rel))
                     {
-                        Path = rel.Replace('\\', '/').Trim('/'),
-                        Size = item.TryGetProperty("size", out var s) && s.TryGetInt64(out var sv) ? sv : 0,
-                        Dir = item.TryGetProperty("dir", out var d) && d.ValueKind == JsonValueKind.True,
-                    });
-                }
-            }
+                        error = "offer 条目路径非法";
+                        return false;
+                    }
 
-            // 旧版单文件 offer：只有 name/size/download_url，没有 files 数组
-            if (entries.Count == 0 && root.TryGetProperty("name", out var nameEl))
-            {
-                var name = nameEl.GetString();
-                if (!string.IsNullOrWhiteSpace(name))
+                    if (!seen.Add(rel))
+                    {
+                        error = "offer 条目路径重复";
+                        return false;
+                    }
+
+                    bool dir;
+                    if (item.TryGetProperty("dir", out var dirEl))
+                    {
+                        if (dirEl.ValueKind == JsonValueKind.True)
+                        {
+                            dir = true;
+                        }
+                        else if (dirEl.ValueKind == JsonValueKind.False)
+                        {
+                            dir = false;
+                        }
+                        else
+                        {
+                            error = "offer 条目 dir 类型非法";
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        dir = false;
+                    }
+
+                    long size;
+                    if (dir)
+                    {
+                        // 目录允许省略 size 或显式 0；若给出其他数值仍作非负整数校验，但不计入总量。
+                        if (!TryReadOptionalSize(item, "size", out size))
+                        {
+                            error = "offer 条目大小非法";
+                            return false;
+                        }
+                    }
+                    else if (!item.TryGetProperty("size", out _) || !TryReadOptionalSize(item, "size", out size))
+                    {
+                        // 普通文件缺 size 不能当作零字节文件。
+                        error = "offer 条目缺少或非法 size";
+                        return false;
+                    }
+
+                    // 文件不能同时作为任何其他条目的父目录；双向检查，不依赖条目顺序。
+                    for (int slash = rel.IndexOf('/'); slash >= 0; slash = rel.IndexOf('/', slash + 1))
+                    {
+                        if (filePaths.Contains(rel[..slash]))
+                        {
+                            error = "offer 路径冲突：文件被用作父目录";
+                            return false;
+                        }
+                    }
+
+                    if (!dir && directoryPrefixes.Contains(rel))
+                    {
+                        error = "offer 路径冲突：文件被用作父目录";
+                        return false;
+                    }
+
+                    if (!dir)
+                    {
+                        if (size > long.MaxValue - filesTotal)
+                        {
+                            error = "offer 文件大小总和溢出";
+                            return false;
+                        }
+
+                        filesTotal += size;
+                    }
+
+                    for (int slash = rel.IndexOf('/'); slash >= 0; slash = rel.IndexOf('/', slash + 1))
+                    {
+                        directoryPrefixes.Add(rel[..slash]);
+                    }
+
+                    if (!dir)
+                    {
+                        filePaths.Add(rel);
+                    }
+
+                    entries.Add(new FileTransferOffer.Entry { Path = rel, Size = size, Dir = dir });
+                }
+
+                if (entries.Count == 0)
                 {
-                    entries.Add(new FileTransferOffer.Entry
-                    {
-                        Path = name,
-                        Size = root.TryGetProperty("size", out var sz) && sz.TryGetInt64(out var szv) ? szv : 0,
-                    });
+                    error = "offer 里没有文件";
+                    return false;
                 }
             }
-
-            if (entries.Count == 0)
+            else
             {
-                error = "offer 里没有文件";
+                // 旧版单文件 offer：只有 name/size/download_url，没有 files 数组。
+                if (!root.TryGetProperty("name", out var nameEl) || nameEl.ValueKind != JsonValueKind.String)
+                {
+                    error = "offer 里没有文件";
+                    return false;
+                }
+
+                var rel = NormalizeRelative(nameEl.GetString() ?? string.Empty);
+                if (rel.Length == 0 || !HostFileOffer.IsValidRelative(rel))
+                {
+                    error = "offer 条目路径非法";
+                    return false;
+                }
+
+                if (!root.TryGetProperty("size", out _) || !TryReadOptionalSize(root, "size", out var size))
+                {
+                    error = "offer 条目缺少或非法 size";
+                    return false;
+                }
+
+                entries.Add(new FileTransferOffer.Entry { Path = rel, Size = size, Dir = false });
+                filesTotal = size;
+            }
+
+            if (!TryReadOptionalSize(root, "total_size", out var declaredTotal))
+            {
+                error = "offer total_size 非法";
+                return false;
+            }
+
+            if (declaredTotal > 0 && declaredTotal != filesTotal)
+            {
+                error = "offer total_size 与文件大小总和不一致";
                 return false;
             }
 
             offer = new FileTransferOffer
             {
                 Id = id,
-                Type = root.TryGetProperty("type", out var t) ? t.GetString() ?? string.Empty : string.Empty,
-                Source = root.TryGetProperty("source", out var src) ? src.GetString() ?? string.Empty : string.Empty,
-                TotalSize = root.TryGetProperty("total_size", out var ts) && ts.TryGetInt64(out var tsv) ? tsv : 0,
+                Type = type,
+                Source = source,
+                TotalSize = declaredTotal > 0 ? declaredTotal : filesTotal,
                 Files = entries,
             };
             return true;
         }
         catch (JsonException ex)
         {
-            error = "offer JSON 解析失败：" + ex.Message;
+            error = "offer JSON 解析失败";
+            Logger?.Invoke($"offer JSON 解析失败（{ex.GetType().Name} line={ex.LineNumber} pos={ex.BytePositionInLine}）");
             return false;
         }
+        catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+        {
+            error = "offer 解析失败";
+            Logger?.Invoke($"offer 解析失败（{ex.GetType().Name}）");
+            return false;
+        }
+    }
+
+    // 仅移除尾部斜杠；前导 / 或 \\（含 UNC）保留，交由 IsValidRelative 拒绝。
+    private static string NormalizeRelative(string path) => path.Replace('\\', '/').TrimEnd('/');
+
+    private static bool TryReadOptionalString(JsonElement root, string name, out string value)
+    {
+        value = string.Empty;
+        if (!root.TryGetProperty(name, out var el))
+        {
+            return true;
+        }
+
+        if (el.ValueKind != JsonValueKind.String)
+        {
+            return false;
+        }
+
+        value = el.GetString() ?? string.Empty;
+        return true;
+    }
+
+    private static bool TryReadOptionalSize(JsonElement root, string name, out long value)
+    {
+        value = 0;
+        if (!root.TryGetProperty(name, out var el))
+        {
+            return true;
+        }
+
+        if (el.ValueKind != JsonValueKind.Number || !el.TryGetInt64(out value) || value < 0)
+        {
+            return false;
+        }
+
+        return true;
     }
 
     public static string FormatSize(long bytes)

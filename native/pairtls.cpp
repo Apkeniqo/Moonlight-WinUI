@@ -25,6 +25,8 @@
 #include <string>
 #include <vector>
 
+#include "download_body.h"
+
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
@@ -843,10 +845,9 @@ namespace
     {
         SOCKET sock = INVALID_SOCKET;
         SSL* ssl = nullptr;
-        bool chunked = false;
         bool eof = false;
         int status = -1;
-        unsigned long long remaining = 0;   // 定长时的剩余字节
+        ftbody::BodyDecoder body;
         std::string buf;                    // 已收到未消费的字节
     };
 
@@ -861,19 +862,33 @@ namespace
         }
 
         const int reason = SSL_get_error(st->ssl, read);
-        if (reason == SSL_ERROR_ZERO_RETURN || (reason == SSL_ERROR_SYSCALL && read == 0))
+
+        // 只有可确认的对端关闭才算 EOF：TLS close_notify，或旧版 OpenSSL 的 TCP EOF。
+        bool peerClosed = reason == SSL_ERROR_ZERO_RETURN ||
+                          (reason == SSL_ERROR_SYSCALL && read == 0);
+
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+        // OpenSSL 3 把对端未发 close_notify 即关闭 TCP 报成 SSL_ERROR_SSL +
+        // SSL_R_UNEXPECTED_EOF_WHILE_READING；无长度响应历来以关闭结束，保留兼容。
+        if (!peerClosed && reason == SSL_ERROR_SSL)
+        {
+            const unsigned long code = ERR_peek_last_error();
+            if (code != 0 && ERR_GET_LIB(code) == ERR_LIB_SSL &&
+                ERR_GET_REASON(code) == SSL_R_UNEXPECTED_EOF_WHILE_READING)
+            {
+                ERR_clear_error();
+                peerClosed = true;
+            }
+        }
+#endif
+
+        if (peerClosed)
         {
             st->eof = true;
             return false;
         }
 
-        if (read < 0 && !st->buf.empty())
-        {
-            st->eof = true;
-            return false;
-        }
-
-        st->eof = true;
+        // 超时、TLS 故障、连接重置等：eof 保持 false，由 ReadBody 返回 -1。
         return false;
     }
 
@@ -993,9 +1008,6 @@ extern "C" __declspec(dllexport) void* PT_DownloadOpen(
     st->buf.erase(0, headerEnd + 4);
 
     st->status = ParseHttpStatusLine(head);
-    st->chunked = head.find("Transfer-Encoding: chunked") != std::string::npos ||
-                  head.find("transfer-encoding: chunked") != std::string::npos;
-
     if (st->status < 0)
     {
         SetError(errOut, errCap, "malformed response (invalid status line)");
@@ -1010,10 +1022,21 @@ extern "C" __declspec(dllexport) void* PT_DownloadOpen(
         return nullptr;
     }
 
+    // Content-Length/Transfer-Encoding 解析大小写无关；按响应定界（chunked 优先，无长度则以关闭结束）。
+    ftbody::Framing framing;
+    std::string framingError;
+    if (!ftbody::ParseResponseFraming(head, framing, framingError))
+    {
+        SetError(errOut, errCap, "invalid response headers: " + framingError);
+        StreamClose(st);
+        return nullptr;
+    }
+    st->body.Init(framing);
+
     return st;
 }
 
-// 读一段：>0 字节数，0 = 结束，<0 = 错误
+// 读一段：>0 字节数，0 = 协议完整结束（无需等待连接关闭），<0 = 截断/格式错误
 extern "C" __declspec(dllexport) int PT_DownloadRead(void* handle, void* buffer, int length)
 {
     auto* st = static_cast<DownloadStream*>(handle);
@@ -1022,90 +1045,9 @@ extern "C" __declspec(dllexport) int PT_DownloadRead(void* handle, void* buffer,
         return -1;
     }
 
-    for (;;)
-    {
-        if (!st->chunked)
-        {
-            if (!st->buf.empty())
-            {
-                const int take = (int)std::min<size_t>(st->buf.size(), (size_t)length);
-                memcpy(buffer, st->buf.data(), (size_t)take);
-                st->buf.erase(0, (size_t)take);
-                return take;
-            }
-
-            if (st->eof)
-            {
-                return 0;
-            }
-
-            StreamFill(st);
-            continue;
-        }
-
-        // chunked：<hex len>\r\n<data>\r\n ... 0\r\n\r\n
-        const size_t lineEnd = st->buf.find("\r\n");
-        if (lineEnd == std::string::npos)
-        {
-            if (st->eof)
-            {
-                return 0;
-            }
-
-            StreamFill(st);
-            if (lineEnd == std::string::npos)
-            {
-                continue;
-            }
-        }
-
-        const size_t sizeLine = st->buf.find("\r\n");
-        if (sizeLine == std::string::npos)
-        {
-            if (st->eof) return 0;
-            StreamFill(st);
-            continue;
-        }
-
-        const unsigned long long chunkLen = strtoull(st->buf.substr(0, sizeLine).c_str(), nullptr, 16);
-        if (chunkLen == 0)
-        {
-            return 0;
-        }
-
-        if (st->buf.size() < sizeLine + 2 + chunkLen)
-        {
-            if (st->eof)
-            {
-                return 0;
-            }
-
-            StreamFill(st);
-            continue;
-        }
-
-        const size_t available = (size_t)(st->buf.size() - sizeLine - 2);
-        const int take = (int)std::min<size_t>(available, (size_t)length);
-        memcpy(buffer, st->buf.data() + sizeLine + 2, (size_t)take);
-
-        // 消耗掉整个 chunk（含尾部 CRLF）
-        if (available >= chunkLen + 2)
-        {
-            st->buf.erase(0, sizeLine + 2 + chunkLen + 2);
-        }
-        else if (take == (int)available)
-        {
-            st->buf.erase(0, sizeLine + 2 + available);
-        }
-        else
-        {
-            st->buf.erase(0, sizeLine + 2 + take);
-            // 剩余部分下次继续按普通数据返回：转成非 chunked 状态太复杂，
-            // 直接把剩余数据保留在 buf 里当 chunk 头处理会错，所以这里限制单次读 ≤ 剩余块长。
-        }
-
-        return take;
-    }
+    // 增量解析：跨调用保留当前块剩余字节；数据到达即交付，不等待整块，不在内存里缓存整个大块。
+    return ftbody::ReadBody(st->body, st->buf, st->eof, buffer, length,
+                            [st]() { return StreamFill(st); });
 }
 
 extern "C" __declspec(dllexport) void PT_DownloadClose(void* handle)

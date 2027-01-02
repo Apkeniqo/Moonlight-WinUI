@@ -1,0 +1,103 @@
+电脑|PCs|電腦|PC
+配对电脑|Pair a PC|配對電腦|PC を登録
+设置|Settings|設定|設定
+关于|About|關於|製品情報
+单击连接，拖动已配对电脑可排序；点击带锁电脑进行配对|Click to connect. Drag paired PCs to reorder, or click a locked PC to pair.|按一下即可連線。拖曳已配對的電腦可排序，按一下有鎖頭的電腦即可配對。|クリックで接続。登録済みの PC はドラッグで並べ替え、鍵付きの PC はクリックで機器登録（ペアリング）できます。
+正在搜索局域网设备…|Searching the local network…|正在搜尋區域網路裝置…|LAN 内の機器を検索中…
+← 返回|← Back|← 返回|← 戻る
+预设|Preset|預設組|保存済みの設定
+串流预设|Stream presets|串流預設組|配信設定
+保存为预设|Save preset|儲存為預設組|名前を付けて保存
+将当前全局串流设置保存为预设|Save current global stream settings as a preset|將目前的全域串流設定儲存為預設組|現在の共通配信設定に名前を付けて保存
+重新读取应用列表|Reload app list|重新載入應用程式清單|アプリ一覧を再読み込み
+刷新|Refresh|重新整理|更新
+主机正在运行这个应用|Running on the host|主機正在執行此應用程式|接続先で実行中
+管理预设|Manage presets|管理預設組|保存済みの設定を管理
+常规|General|一般|一般
+界面语言|Language|介面語言|表示言語
+跟随系统|System default|跟隨系統|Windows の設定に従う
+无法保存语言设置。|Could not save the language.|無法儲存語言設定。|言語設定を保存できませんでした。
+窗口材质|Backdrop|視窗材質|背景効果
+应用卡片行数|App rows|應用程式卡片列數|アプリの行数
+单行|One row|單列|1 行
+双行|Two rows|兩列|2 行
+串流时保持屏幕常亮|Keep the screen on while streaming|串流時保持螢幕開啟|配信中は画面を消さない
+开|On|開|有効
+关|Off|關|無効
+串流结束后退出应用|Quit the client when streaming ends|串流結束後結束用戶端|配信終了時にアプリを終了
+画面与显示|Display|畫面與顯示|映像と表示
+分辨率|Resolution|解析度|解像度
+添加自定义分辨率|Add resolution|新增自訂解析度|解像度を追加
+删除当前自定义分辨率|Remove custom resolution|刪除目前的自訂解析度|選択中の解像度を削除
+刷新率|Refresh rate|更新頻率|リフレッシュレート
+添加自定义刷新率|Add refresh rate|新增自訂更新頻率|リフレッシュレートを追加
+删除当前自定义刷新率|Remove custom refresh rate|刪除目前的自訂更新頻率|選択中のリフレッシュレートを削除
+码率|Bitrate|位元率|ビットレート
+编码|Codec|編碼|符号化方式
+自动|Auto|自動|自動
+AV1（软件解码）|AV1 (software)|AV1（軟體解碼）|AV1（ソフトウェア）
+PyroWave（实验，需主机支持）|PyroWave (experimental; requires host support)|PyroWave（實驗性，需主機支援）|PyroWave（試験的、接続先の対応が必要）
+关闭（SDR）|Off (SDR)|關閉（SDR）|無効（SDR）
+需要主机支持 HEVC Main10，并在 Windows 中为当前显示器开启 HDR。兼容时可输出 HDR10（PQ）或 HLG；关闭 HDR 或不满足条件时本次使用 SDR，不会改动这里的设置。|Requires HEVC Main10 on the host and Windows HDR on this display. Compatible displays can use HDR10 (PQ) or HLG. Otherwise this session uses SDR without changing your preference.|主機需支援 HEVC Main10，並在 Windows 為目前的顯示器開啟 HDR。相容時可輸出 HDR10（PQ）或 HLG；否則本次使用 SDR，不會變更偏好設定。|接続先の HEVC Main10 対応と、現在の画面での Windows HDR 有効化が必要です。対応時は HDR10（PQ）または HLG で出力します。無効または非対応の場合、設定を変えず今回のみ SDR を使用します。
+窗口模式|Window mode|視窗模式|表示形式
+窗口|Windowed|視窗|ウィンドウ
+全屏|Full screen|全螢幕|全画面
+主机显示缩放|Host scaling|主機顯示縮放|接続先の表示倍率
+调整主机 Windows 的显示缩放（DPI），对所有已配对的电脑生效，立即生效，不需要重连。|Change Windows display scaling (DPI) on all paired PCs immediately, without reconnecting.|立即變更所有已配對電腦的 Windows 顯示縮放比例（DPI），不需重新連線。|登録済み。全 PC の Windows 表示倍率（DPI）を即時変更します。再接続は不要です。
+鼠标|Mouse|滑鼠|マウス
+光标捕获|Cursor capture|游標擷取|カーソル固定
+自动（游戏内）|Auto (in game)|自動（遊戲中）|自動（ゲーム中）
+强制捕获|Always capture|強制擷取|常に固定
+禁止捕获|Never capture|禁止擷取|固定しない
+仅在串流窗口位于前台时捕获。按 Ctrl+Alt+Shift 加 Q 释放并暂停捕获，L 强制捕获，A 恢复自动。快捷键仅影响本次串流。|Capture works only when the stream is in focus. Hold Ctrl+Alt+Shift and press Q to release and pause, L to force capture or A for auto. Shortcuts apply to this session only.|僅在串流視窗位於前景時擷取。按住 Ctrl+Alt+Shift，再按 Q 釋放並暫停擷取、L 強制擷取、A 恢復自動。快速鍵僅影響本次串流。|配信ウィンドウが手前にあるときのみ有効です。Ctrl+Alt+Shift と Q で解除・一時停止、L で強制固定、A で自動に戻します。今回の配信にのみ適用されます。
+指针灵敏度|Sensitivity|指標靈敏度|移動感度
+只影响游戏内指针锁定时的鼠标；主机开了系统鼠标加速时可调小|Only affects a locked in-game pointer. Reduce if the host uses mouse acceleration.|僅影響遊戲中鎖定的指標。若主機已啟用滑鼠加速，可調低此值。|ゲーム内でポインターが固定されている場合のみ有効です。接続先のマウス加速が有効なら値を下げてください。
+交换鼠标左右键|Swap mouse buttons|交換滑鼠左右鍵|左右のマウスボタンを入れ替える
+反转滚轮方向|Reverse scrolling|反轉捲動方向|スクロール方向を反転
+手柄|Controllers|控制器|コントローラー
+启用手柄|Enable controllers|啟用控制器|コントローラーを有効にする
+支持 Xbox、DualShock 和 DualSense，最多可同时连接 4 个手柄，支持热插拔。震动和触控板功能取决于主机支持。|Connect up to four Xbox, DualShock or DualSense controllers. Hot plugging is supported. Rumble and touchpad features depend on the host.|支援 Xbox、DualShock 和 DualSense，可同時連接最多 4 個控制器，支援熱插拔。震動及觸控板功能視主機支援而定。|Xbox、DualShock、DualSense を最大 4 台まで接続でき、ホットプラグにも対応します。振動とタッチパッドは接続先の対応が必要です。
+虚拟手柄类型|Virtual pad|虛擬控制器類型|仮想パッド
+自动识别|Auto-detect|自動偵測|自動検出
+自动识别可混用不同类型的手柄。手动选择时，所有手柄统一使用所选类型。DualSense 需要主机安装对应组件。设置在下次串流时生效。|Auto-detect allows mixed controllers. A manual choice applies to all controllers. DualSense requires host components. Changes take effect next session.|自動偵測可混用不同控制器。手動選擇時，所有控制器均使用所選類型。DualSense 需在主機安裝對應元件。下次串流時生效。|自動検出では異なる種類を併用できます。手動選択は全台に適用されます。DualSense には接続先のコンポーネントが必要です。次の配信から有効になります。
+测试手柄震动|Test rumble|測試控制器震動|振動を確認
+剪贴板与文件|Clipboard & files|剪貼簿與檔案|クリップボードとファイル
+同步剪贴板图片（PNG）|Sync clipboard images (PNG)|同步剪貼簿圖片（PNG）|クリップボードの画像を同期（PNG）
+文件传输上限|Transfer limit|檔案傳輸上限|転送上限
+主机发来的文件超过该大小会被直接忽略；0 = 不限制|Larger files from the host are ignored. Set to 0 for no limit.|超過上限的主機檔案會被忽略。0 表示不限制。|上限を超える接続先のファイルは無視します。0 は無制限です。
+文件传输成功提示|Show file transfer notifications|檔案傳輸成功通知|ファイル転送の成功を通知
+开启|On|開啟|有効
+关闭|Close|關閉|閉じる
+只影响「已通知主机可粘贴 / 主机发来文件」这类成功提示；超过上限的提示始终显示|Only affects success messages. Size limit warnings always appear.|僅影響成功通知。超過上限的警告一律顯示。|成功通知のみが対象です。上限超過の警告は常に表示されます。
+性能信息|Performance|效能資訊|性能情報
+显示性能信息|Show performance overlay|顯示效能資訊|性能情報を表示
+性能信息透明度|Opacity|效能資訊透明度|不透明度
+性能信息位置|Position|效能資訊位置|表示位置
+左上|Top left|左上|左上
+上中|Top center|上方中央|上中央
+右上|Top right|右上|右上
+左下|Bottom left|左下|左下
+下中|Bottom center|下方中央|下中央
+右下|Bottom right|右下|右下
+显示项目…|Metrics…|顯示項目…|表示項目…
+四角|Corners|四角|四隅
+多行|Multiple rows|多列|複数行
+诊断与重置|Diagnostics|診斷與重設|診断と設定の初期化
+记录诊断日志|Enable diagnostic logging|記錄診斷日誌|診断記録を残す
+关闭后不再写入 app.log、childdiag.log 和原生层日志，遇到问题排查时建议打开。|Turn off to stop writing app.log, childdiag.log and native logs. Enable for troubleshooting.|關閉後停止寫入 app.log、childdiag.log 和原生層日誌。疑難排解時建議開啟。|無効にすると app.log、childdiag.log、ネイティブログへの書き込みを停止します。問題の調査時は有効にしてください。
+诊断日志目录|Log folder|診斷日誌目錄|診断記録の保存先
+留空 = %LOCALAPPDATA%\MoonlightForPC|Default: %LOCALAPPDATA%\MoonlightForPC|留空 = %LOCALAPPDATA%\MoonlightForPC|空欄: %LOCALAPPDATA%\MoonlightForPC
+排障用：填写后 native/C# 日志写到该目录（可设为对方机器能读的共享路径）|Write native and C# logs here. A shared folder can be used for troubleshooting.|將原生及 C# 日誌寫入此目錄，可使用共用資料夾進行疑難排解。|設定すると、ネイティブと C# のログがここに保存されます（共有フォルダーも指定可能）。
+恢复默认|Reset defaults|還原預設值|初期設定に戻す
+检查更新|Check for updates|檢查更新|更新を確認
+本软件遵循 GPLv3 许可协议；串流协议基于 Moonlight（GPLv3）。|Licensed under GPLv3. Streaming is based on Moonlight (GPLv3).|本軟體採用 GPLv3 授權，串流協定以 Moonlight（GPLv3）為基礎。|本ソフトウェアは GPLv3 で提供され、配信プロトコルは Moonlight（GPLv3）を基にしています。
+重新探测电脑在线状态，并重新搜索局域网设备|Check paired PCs and scan the local network again|重新檢查電腦連線狀態並搜尋區域網路裝置|PC の状態を確認し、ネットワークを再検索
+连接中断，正在重新连接…|Connection lost. Reconnecting…|連線中斷，正在重新連線…|接続が切れました。再接続中…
+准备中…|Preparing…|準備中…|準備中…
+编解码 — / — ms|Encode/decode — / — ms|編碼/解碼 — / — ms|符号化／復号 — / — ms
+网络 — ms|Network — ms|網路 — ms|通信 — ms
+丢包 —|Packet loss —|封包遺失 —|パケット損失 —
+传输控制|Stream controls|串流控制|配信制御
+码率（Mbps）|Bitrate (Mbps)|位元率（Mbps）|ビットレート（Mbps）
+应用|Apply|套用|適用
+传输控制（左键按住可拖动）|Stream controls (drag to move)|串流控制（按住左鍵拖曳）|配信制御（ドラッグで移動）

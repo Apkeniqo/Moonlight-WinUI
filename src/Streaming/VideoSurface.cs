@@ -161,7 +161,7 @@ public sealed class VideoSurface : IDisposable
     {
         try
         {
-            SUI_SetToast(text, durationMs);
+            SUI_SetToast(Locale.T(text), durationMs);
         }
         catch (EntryPointNotFoundException)
         {
@@ -275,9 +275,9 @@ public sealed class VideoSurface : IDisposable
 
     public void SetGearEnabled(bool enabled) => ML_SetGearEnabled(enabled ? 1 : 0);
 
-    public void SetWindowStatus(string text) => SUI_SetStatus(text);
+    public void SetWindowStatus(string text) => SUI_SetStatus(Locale.T(text));
 
-    public void ShowWindowError(string title, string text) => SUI_ShowError(title, text);
+    public void ShowWindowError(string title, string text) => SUI_ShowError(Locale.T(title), Locale.T(text));
 
     public void SetWindowVideoReady(bool ready) => SUI_SetVideoReady(ready ? 1 : 0);
 

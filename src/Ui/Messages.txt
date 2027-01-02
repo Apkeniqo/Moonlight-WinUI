@@ -1,0 +1,374 @@
+帮助|Help|說明|使い方
+串流|Stream|串流|配信
+编解码|Encode/decode|編碼/解碼|符号化／復号
+帧延迟|Frame latency|畫格延遲|フレーム遅延
+网络|Network|網路|通信
+丢包|Packet loss|封包遺失|パケット損失
+检测中…|Checking…|檢查中…|確認中…
+待验证 · 与已配对电脑同名|Verify · duplicate PC name|待驗證 · 與已配對電腦同名|要確認 · 同名の PC があります
+未配对 · {0} · 点击配对|Unpaired · {0} · Click to pair|未配對 · {0} · 按一下配對|未登録 · {0} · PC を登録
+已发现 {0} 台已配对设备|Paired PCs found: {0}|找到 {0} 台已配對裝置|登録済みの PC：{0} 台
+未发现待配对设备 · {0} 个接口|No new PCs · Interfaces: {0}|未找到新裝置 · {0} 個介面|新しい PC なし · インターフェイス数：{0}
+发现 {0} 台未配对设备 · {1} 台同名待验证|New PCs: {0} · Duplicate names to verify: {1}|找到 {0} 台未配對裝置 · {1} 台同名待驗證|未登録の PC：{0} 台 · 同名で要確認：{1} 台
+发现 {0} 台未配对设备|Unpaired PCs: {0}|找到 {0} 台未配對裝置|未登録の PC：{0} 台
+离线|Offline|離線|オフライン
+在线|Online|線上|オンライン
+在线 · {0}|Online · {0}|線上 · {0}|オンライン · {0}
+查看详情|View details|檢視詳細資料|詳細を表示
+远程唤醒（WOL）|Wake on LAN|網路喚醒（WOL）|遠隔起動（WOL）
+删除电脑|Remove PC|移除電腦|登録済みの PC を削除
+地址（每个一行，可移除；移除后不会再用于连接）|Addresses (removed addresses will no longer be used)|位址（每行一個，移除後不再用於連線）|アドレス（削除すると接続に使用されなくなります）
+名称：{0}|Name: {0}|名稱：{0}|名前：{0}
+HTTP 端口：{0}|HTTP port: {0}|HTTP 連接埠：{0}|HTTP ポート：{0}
+HTTPS 端口：{0}|HTTPS port: {0}|HTTPS 連接埠：{0}|HTTPS ポート：{0}
+{0}（主地址）|{0} (primary)|{0}（主要位址）|{0}（メイン）
+移除|Remove|移除|削除
+电脑详情|PC details|電腦詳細資料|PC の詳細
+（查询中…）|(checking…)|（查詢中…）|（照会中…）
+（主机未提供）|(unavailable)|（主機未提供）|（接続先から提供なし）
+远程唤醒|Wake on LAN|網路喚醒|リモート起動
+没有记录这台电脑的 MAC 地址，无法发送唤醒包。先连一次（或主机在线时查看详情）再试。|No MAC address on file. Connect once or view details while the PC is online, then try again.|尚未記錄 MAC 位址。請先連線一次或在主機上線時檢視詳細資料，再試一次。|この PC の MAC アドレスが未登録です。一度接続するか、接続先のオンライン時に詳細を確認してから再試行してください。
+好|OK|好|OK
+已向 {0} 发送魔术包。|Magic packet sent to {0}.|已向 {0} 傳送喚醒封包。|{0} にマジックパケットを送信しました。
+发送失败，请检查网络/防火墙。|Send failed. Check your network and firewall.|傳送失敗，請檢查網路與防火牆。|送信できません。ネットワークとファイアウォールを確認してください。
+确定删除「{0}」吗？只删除本地这台电脑的记录，不影响主机；本机共享的配对证书和其他已配对电脑都不受影响。|Remove “{0}” from this device? The host, shared pairing certificate and other paired PCs will not be affected.|確定移除「{0}」？僅刪除此電腦的本機記錄，不影響主機、共用配對憑證或其他電腦。|「{0}」のローカル記録を削除しますか？接続先、共有証明書、他の登録済みの PC への影響はありません。
+删除|Delete|刪除|削除
+取消|Cancel|取消|取り消す
+正在连接…|Connecting…|正在連線…|接続中…
+{0} 个应用 · 运行中：{1}|Apps: {0} · Running: {1}|{0} 個應用程式 · 執行中：{1}|アプリ：{0} 件 · 実行中：{1}
+{0} 个应用|Apps: {0}|{0} 個應用程式|アプリ：{0} 件
+正在读取应用列表…|Loading apps…|正在載入應用程式清單…|アプリ一覧を読み込み中…
+读取失败|Could not load apps|讀取失敗|読み込み失敗
+正在运行的应用|Running app|執行中的應用程式|実行中のアプリ
+恢复运行中的应用（{0}）|Resume {0}|繼續執行「{0}」|「{0}」を再開
+退出当前应用并启动「{0}」|Quit current app and start “{0}”|結束目前的應用程式並啟動「{0}」|現在のアプリを終了して「{0}」を起動
+正在结束「{0}」…|Closing “{0}”…|正在結束「{0}」…|「{0}」を終了中…
+恢复串流|Resume stream|繼續串流|配信を再開
+退出当前应用并结束串流|Quit app and stop streaming|結束應用程式並停止串流|アプリと配信を終了
+正在让主机退出「{0}」…|Asking host to close “{0}”…|正在要求主機結束「{0}」…|接続先に「{0}」の終了を要求中…
+已请求主机退出「{0}」|Asked host to close “{0}”|已要求主機結束「{0}」|接続先に「{0}」の終了を要求しました
+让主机退出「{0}」失败|Could not close “{0}” on host|無法讓主機結束「{0}」|接続先で「{0}」を終了できませんでした
+打开串流窗口失败：{0}|Could not open stream: {0}|無法開啟串流視窗：{0}|配信画面を開けません：{0}
+刷新率（Hz）|Refresh rate (Hz)|更新頻率（Hz）|リフレッシュレート（Hz）
+添加|Add|新增|追加
+刷新率超出范围（10–500 Hz）|Use 10–500 Hz|更新頻率超出範圍（10–500 Hz）|10～500 Hz で指定してください
+请打开 Microsoft Store，在库中检查更新。|Open Microsoft Store and check for updates in Library.|請開啟 Microsoft Store，在媒體櫃中檢查更新。|Microsoft Store のライブラリで更新を確認してください。
+正在检查更新…|Checking for updates…|正在檢查更新…|更新を確認中…
+检查更新失败|Update check failed|檢查更新失敗|更新を確認できません
+无法访问 GitHub，请检查网络（或代理）后重试。|Cannot reach GitHub. Check your connection or proxy and try again.|無法存取 GitHub，請檢查網路或代理伺服器後再試。|GitHub に接続できません。ネットワークやプロキシを確認してください。
+已是最新版本|Up to date|已是最新版本|最新です
+当前版本 v{0}，没有可用更新。|No updates available for v{0}.|目前版本 v{0}，沒有可用的更新。|v{0} は最新です。
+发现新版本 {0}|Update available: {0}|發現新版本 {0}|新版が見つかりました：{0}
+（该版本未提供更新说明）|(No release notes)|(此版本未提供更新說明)|（更新内容の記載なし）
+下载并安装|Download and install|下載並安裝|ダウンロードしてインストール
+打开 GitHub|Open GitHub|開啟 GitHub|GitHub を開く
+确定|OK|確定|OK
+没有可下载的安装包|No installer available|沒有可下載的安裝程式|インストーラーがありません
+该版本未提供安装包，请到 GitHub 页面手动下载。|Visit GitHub to download manually.|請至 GitHub 手動下載。|GitHub から手動でダウンロードしてください。
+无法准备下载目录|Cannot prepare download folder|無法建立下載目錄|ダウンロード先を準備できません
+本地数据目录和临时目录都不可写，请到 GitHub 页面手动下载。|Local and temporary folders are not writable. Download from GitHub manually.|本機和暫存目錄均無法寫入，請至 GitHub 手動下載。|ローカルと一時フォルダーに書き込めません。GitHub から手動でダウンロードしてください。
+正在下载 {0}%（{1} / {2} MB）|Downloading {0}% ({1} / {2} MB)|正在下載 {0}%（{1} / {2} MB）|ダウンロード中 {0}%（{1} / {2} MB）
+正在下载 {0} MB|Downloading {0} MB|正在下載 {0} MB|ダウンロード中 {0} MB
+下载不完整|Incomplete download|下載不完整|ダウンロード未完了
+下载完成，正在启动安装程序…|Download complete. Starting setup…|下載完成，正在啟動安裝程式…|ダウンロード完了。セットアップを開始中…
+安装程序已启动|Setup started|已啟動安裝程式|セットアップを開始しました
+下载失败|Download failed|下載失敗|ダウンロード失敗
+只能删除自定义分辨率|Only custom resolutions can be removed|只能刪除自訂解析度|削除できるのは自分で追加した解像度のみです
+只能删除自定义刷新率|Only custom rates can be removed|只能刪除自訂更新頻率|削除できるのは自分で追加したリフレッシュレートのみです
+宽度|Width|寬度|幅
+高度|Height|高度|高さ
+自定义分辨率未填写|Enter a resolution|請輸入自訂解析度|任意の解像度を入力してください
+自定义分辨率超出范围（320×200 ~ 7680×4320）|Resolution must be 320×200 to 7680×4320|解析度超出範圍（320×200 至 7680×4320）|320×200～7680×4320 で指定してください
+本机分辨率|Native|本機解析度|この PC の解像度
+本体版本 v{0}|Version v{0}|版本 v{0}|バージョン v{0}
+不限制|Unlimited|不限制|無制限
+配置文件：{0}|Config: {0}|設定檔：{0}|設定ファイル：{0}
+编码格式|Codec|編碼格式|符号化方式
+解码耗时|Decode time|解碼時間|復号時間
+网络延迟|Network latency|網路延遲|通信遅延
+丢包率|Packet loss|封包遺失率|パケット損失率
+性能信息显示项目|Performance metrics|效能資訊顯示項目|表示する性能情報
+保存|Save|儲存|保存
+知道了|Got it|知道了|了解
+已保存：{0}|Saved: {0}|已儲存：{0}|保存しました：{0}
+已恢复默认：{0}|Defaults restored: {0}|已還原預設值：{0}|初期設定に戻しました：{0}
+IP / 主机名|IP / Hostname|IP / 主機名稱|IP / ホスト名
+例如 192.168.1.100 或 mycomputer.top|e.g. 192.168.1.100 or mycomputer.top|例如 192.168.1.100 或 mycomputer.top|例：192.168.1.100 または mycomputer.top
+端口|Port|連接埠|ポート
+HTTP 端口，HTTPS 会自动取 -5|HTTP port (HTTPS uses HTTP − 5)|HTTP 連接埠，HTTPS 自動減 5|HTTP ポート（HTTPS は −5）
+已填入局域网发现的设备。点「连接」后，请在主机的网页输入弹出的 PIN。|Discovered PC selected. Click Connect and enter the PIN on the host’s web page.|已填入區域網路找到的裝置。按「連線」後，請在主機網頁輸入 PIN。|検出した PC を選択しました。「接続」を押し、接続先の Web 画面に PIN を入力してください。
+点「连接」后，请在主机的网页（https://<IP>:47990）输入弹出的 PIN。|Click Connect, then enter the PIN at https://<IP>:47990 on the host.|按「連線」後，在主機網頁（https://<IP>:47990）輸入 PIN。|「接続」を押し、接続先の Web 画面（https://<IP>:47990）に PIN を入力してください。
+连接|Connect|連線|接続
+正在配对中（PIN {0}）—— 请到主机网页输入这个 PIN，不要再点「连接」。|Pairing. Enter PIN {0} on the host. Do not click Connect again.|正在配對，請在主機網頁輸入 PIN {0}，不要重複按「連線」。|登録中。接続先の Web 画面で PIN {0} を入力してください。「接続」を再度押さないでください。
+请先填 IP 或主机名。|Enter an IP address or hostname.|請先輸入 IP 或主機名稱。|IP アドレスまたはホスト名を入力してください。
+正在检查配对状态…|Checking pairing status…|正在檢查配對狀態…|登録状況を確認中…
+这台电脑已经配过对，直接更新地址即可。|This PC is already paired. Just update its address.|此電腦已配對，直接更新位址即可。|登録済みです。アドレスのみ更新してください。
+重新配对（需 PIN）|Pair again (PIN)|重新配對（需 PIN）|PIN で再登録
+安全修复指纹（需 PIN）|Repair fingerprint (PIN)|安全修復指紋（需 PIN）|PIN で指紋を安全に修復
+配对检查失败：{0}|Pairing check failed: {0}|配對檢查失敗：{0}|登録の確認に失敗：{0}
+已通过主机验证，但无法保存电脑：{0}|Host verified but PC could not be saved: {0}|已通過主機驗證，但無法儲存電腦：{0}|接続先の認証に成功しましたが、PC を保存できません：{0}
+这台电脑在列表里，但主机当前不认这个客户端证书（或主机指纹需要显式修复）。\n请在主机网页输入这个 PIN：https://{0}|Known PC: the host does not recognize this certificate or the fingerprint needs repair. Enter the PIN at https://{0}|此電腦已登錄，但主機不接受目前的憑證或需修復指紋。請在 https://{0} 輸入 PIN。|登録済みの PC ですが、接続先がこのクライアント証明書を認識しないか、指紋の修復が必要です。\nhttps://{0} でこの PIN を入力してください。
+请在主机网页输入这个 PIN：https://{0}|Enter this PIN at https://{0} on the host.|請在主機網頁 https://{0} 輸入此 PIN。|接続先の Web 画面 https://{0} でこの PIN を入力してください。
+等待配对…|Waiting…|等待配對…|登録待機中…
+配对失败：{0}|Pairing failed: {0}|配對失敗：{0}|登録失敗：{0}
+已取消|Canceled|已取消|取り消しました
+关闭窗口会退出串流|Closing will stop the stream|關閉視窗會停止串流|ウィンドウを閉じると配信が終了します
+当前正在串流。关闭主窗口会同时结束串流并退出应用。|Closing this window will stop the stream and quit the client.|正在串流。關閉主視窗會同時結束串流並退出應用程式。|メイン画面を閉じると配信が停止し、アプリも終了します。
+关闭窗口并退出|Close and quit|關閉並結束|閉じて終了
+继续串流|Keep streaming|繼續串流|配信を続ける
+还没有已配对的电脑，先在「配对电脑」里添加一台。|Use Pair a PC to add your first host.|尚未配對電腦，請先使用「配對電腦」新增主機。|登録済みの PC はありません。「PC を登録」から最初の接続先を追加してください。
+对所有已配对的 {0} 台电脑生效（主机需支持显示缩放接口）。|Applies to all {0} paired PCs with host scaling support.|套用至所有 {0} 台已配對電腦（需主機支援顯示縮放）。|登録済みの全 {0} 台の PC に適用します（接続先の表示倍率設定への対応が必要です）。
+没有已配对的电脑。|No paired PCs.|尚無已配對的電腦。|登録済みの PC はありません。
+正在把 {0} 台电脑的显示缩放设置为 {1}%…|Setting {0} PCs to {1}%…|正在將 {0} 台電腦的縮放設為 {1}%…|{0} 台の PC の表示倍率を {1}% に変更中…
+已把 {0} 台电脑的显示缩放设置为 {1}%。|Set {0} PCs to {1}%.|已將 {0} 台電腦的縮放設為 {1}%。|{0} 台の PC の表示倍率を {1}% に変更しました。
+本机缺少客户端证书/私钥，无法确认这台已知电脑的身份，所以不会自动配对。\n点「重新配对（需 PIN）」后，在主机网页（https://{0}）输入弹出的 PIN 完成配对；配对成功才会记录指纹。|Client credentials are missing. This PC cannot be verified, so automatic pairing is disabled. Choose Pair again and enter the PIN at https://{0}. The fingerprint is saved only after pairing succeeds.|缺少用戶端憑證或私密金鑰，無法驗證此電腦，不會自動配對。選擇重新配對並在 https://{0} 輸入 PIN。僅在配對成功後記錄指紋。|この PC にはクライアント証明書／秘密鍵がありません。登録済みの PC の身元を確認できないため、自動登録は行いません。「PIN で再登録」を選び、接続先の Web 画面（https://{0}）で PIN を入力して登録してください。登録の成功後にのみ指紋を記録します。
+这台电脑还没有记录主机证书指纹，无法确认它的身份，所以不会自动配对。\n点「安全修复指纹（需 PIN）」后，在主机网页（https://{0}）输入弹出的 PIN；配对成功后才会记录新指纹。|No host fingerprint is on file. Automatic pairing is disabled. Choose Repair fingerprint and enter the PIN at https://{0}. The new fingerprint is saved only after successful pairing.|沒有主機憑證指紋，無法確認身分，不會自動配對。請選擇安全修復指紋，並在 https://{0} 輸入 PIN。配對成功後才會記錄新指紋。|この PC には接続先の証明書指紋が記録されていません。身元を確認できないため、自動登録は行いません。「PIN で指紋を安全に修復」を選び、接続先の Web 画面（https://{0}）で PIN を入力してください。登録の成功後にのみ新しい指紋を記録します。
+这个地址出示的主机证书和同名旧主机记录的指纹不一致：可能连到了另一台同名机器，或这台主机换了证书。\n出于安全不会自动配对，也不会自动信任新指纹。只有确认这就是你要添加/重配的主机，才点「重新配对（需 PIN）」并到主机网页输入弹出的 PIN。|Certificate mismatch. This could be a different PC with the same name or a changed certificate. No automatic pairing or trust. Only after verifying the host, choose Pair again and enter the PIN on the host.|憑證與同名舊主機的指紋不符，可能是另一台電腦或主機更換了憑證。不會自動配對或信任新指紋。請確認主機無誤後才選擇重新配對，並在主機網頁輸入 PIN。|この接続先から提示された証明書の指紋が、同じ名前の接続先として記録された指紋と一致しません。別の接続先に接続したか、この接続先で証明書が変更された可能性があります。\n安全のため、自動登録も新しい指紋の自動的な信頼も行いません。登録または再登録する接続先が間違いないと確認した場合にのみ、「PIN で再登録」を選び、接続先の Web 画面で PIN を入力してください。
+主机出示的证书和本机记录的指纹不一致：可能连到了另一台机器（同名/端口映射），或主机重装了。\n出于安全不会自动配对，也不会自动信任新指纹。如果确认这就是那台主机且确实重装了/换了证书，请先在电脑卡片上删除这台电脑的本地记录（只删记录，不会删除共享配对身份），再用「配对电脑」凭主机 PIN 重新配对。|The certificate does not match the saved fingerprint. This could be a different PC or a reinstalled host. Automatic pairing and trust are blocked. Only if you verified the host and certificate change, remove its local entry (shared credentials are kept), then pair again using the host PIN.|憑證與記錄的指紋不符，可能連到了另一台電腦，或主機已重灌。不會自動配對或信任新指紋。僅在確認主機及憑證變更後，移除其本機記錄（保留共用配對身分），再用主機 PIN 重新配對。|接続先から提示された証明書の指紋が、この PC に記録された指紋と一致しません。別の接続先（同じ名前またはポート転送）に接続したか、接続先が再インストールされた可能性があります。\n安全のため、自動登録も新しい指紋の自動的な信頼も行いません。この接続先が間違いなく、再インストールまたは証明書の変更が行われたことを確認した場合のみ、PC カードでこの PC のローカル記録を削除し（記録のみを削除し、共有される登録情報は削除しません）、「PC を登録」から接続先の PIN を使って再登録してください。
+{0}\n本机的客户端证书/私钥缺失一半或不可用；为保护共享配对身份，不会自动重新配对，也不会删除或覆盖原文件。|{0}\nClient credentials are incomplete or invalid. No automatic pairing or changes to shared credentials.|{0}\n用戶端憑證或私密金鑰不完整或無效，不會自動重新配對、刪除或覆寫共用憑證。|{0}\nこの PC のクライアント証明書／秘密鍵の一部が欠落しているか、使用できません。共有される登録情報を保護するため、自動的な再登録や元のファイルの削除・上書きは行いません。
+预设暂不可用|Presets unavailable|預設組暫時無法使用|保存済みの設定を使用できません
+预设暂不可用：{0}|Presets unavailable: {0}|預設組暫時無法使用：{0}|保存済みの設定を使用できません：{0}
+暂无预设：保存当前全局设置后，可在电脑应用页分别选用|Save global settings to create a preset for individual PCs.|儲存全域設定後即可在各電腦的應用程式頁選用預設組。|保存済みの設定はありません。現在の共通設定を保存すると、各 PC のアプリページで選択できます。
+{0} 个预设：可在各电脑的应用页分别选用|Presets: {0} · Select per PC|{0} 個預設組，可在各電腦的應用程式頁選用|保存済みの設定：{0} 件 · PC ごとに選択可能
+全局默认|Global defaults|全域預設值|共通設定
+全局默认：使用设置页的全局串流设置（{0}）|Global stream settings: {0}|全域串流設定：{0}|共通の配信設定：{0}
+打开一台电脑的应用页后，可为这台电脑选择串流预设。|Open a PC’s app list to select a preset.|開啟電腦的應用程式頁即可選擇串流預設組。|PC のアプリページを開くと、その PC の配信用の保存済みの設定を選択できます。
+预设：{0}\n{1}\n仅用于这台电脑的下次串流，不改动全局设置。|Preset: {0}\n{1}\nFor this PC’s next stream only. Global settings are unchanged.|預設組：{0}\n{1}\n僅用於此電腦的下次串流，不變更全域設定。|保存済みの設定：{0}\n{1}\nこの PC の次回の配信にのみ適用し、共通設定は変更しません。
+切换预设失败|Failed to switch presets|切換預設組失敗|保存済みの設定の切り替えに失敗
+无法写入电脑列表，已恢复原来的预设选择。请检查本地数据目录的写入权限和磁盘空间。|Cannot save the PC list. Previous preset restored. Check permissions and free space.|無法儲存電腦清單，已還原原有預設組。請檢查寫入權限與磁碟空間。|PC の一覧を保存できないため、元の設定選択に戻しました。ローカルデータフォルダーへの書き込み権限と空き容量を確認してください。
+预设名称|Preset name|預設組名稱|保存済みの設定の名前
+例如：1080p 高帧率|e.g. 1080p high FPS|例如：1080p 高幀率|例：1080p 高フレームレート
+当前全局串流设置：{0}|Current global settings: {0}|目前全域串流設定：{0}|現在の共通配信設定：{0}
+预设只保存串流相关参数，不改动全局设置或正在进行的串流。|Only streaming options are saved. Global settings and active streams are unchanged.|只儲存串流參數，不變更全域設定或目前的串流。|保存するのは配信に関連する設定のみです。共通設定や配信中のセッションには影響しません。
+已保存预设「{0}」，共 {1} 个|Saved “{0}”. Total: {1}|已儲存預設組「{0}」，共 {1} 個|保存済みの設定「{0}」を保存しました（計 {1} 件）
+还没有预设。在设置页顶部点击「保存为预设」，即可把当前全局串流设置保存下来。|No presets. Choose Save preset at the top of Settings to save your current streaming options.|尚無預設組。請在設定頁頂端按「儲存為預設組」以儲存目前的全域串流設定。|保存済みの設定はありません。設定ページの上部にある「名前を付けて保存」を選ぶと、現在の共通配信設定を保存できます。
+重命名|Rename|重新命名|名前を変更
+用当前设置覆盖|Replace with current settings|以目前設定覆寫|現在の設定で上書き
+重命名预设「{0}」|Rename “{0}”|重新命名預設組「{0}」|保存済みの設定「{0}」の名前を変更
+新名称|New name|新名稱|新しい名前
+保存名称|Save name|儲存名稱|名前を保存
+已重命名为「{0}」。|Renamed to “{0}”.|已重新命名為「{0}」。|「{0}」に変更しました。
+用当前设置覆盖「{0}」？|Replace “{0}” with current settings?|以目前設定覆寫「{0}」？|保存済みの設定「{0}」を現在の設定で上書きしますか？
+将保存当前全局串流设置：{0}\n原摘要：{1}|New settings: {0}\nPrevious: {1}|新設定：{0}\n原設定：{1}|保存する現在の共通配信設定：{0}\n元の概要：{1}
+覆盖后保留预设名称；已绑定此预设的电脑下次串流时使用新设置，不会修改全局设置或正在进行的串流。|The name stays the same. Linked PCs use the new settings next session. Global settings and current sessions are unaffected.|保留名稱，已綁定的電腦下次串流時使用新設定，不影響全域設定或目前串流。|上書き後も保存済みの設定の名前は保持されます。この設定を割り当てた PC では、次回の配信から新しい設定が使用されます。共通設定や配信中のセッションは変更されません。
+确认覆盖|Replace|確認覆寫|上書き
+已用当前设置覆盖「{0}」。|Updated “{0}”.|已覆寫「{0}」。|保存済みの設定「{0}」を現在の設定で上書きしました。
+已用当前设置覆盖「{0}」：{1}|Updated “{0}”: {1}|已覆寫「{0}」：{1}|保存済みの設定「{0}」を現在の設定で上書きしました：{1}
+删除预设「{0}」？|Delete “{0}”?|刪除預設組「{0}」？|保存済みの設定「{0}」を削除しますか？
+删除后无法恢复。已绑定此预设的电脑会清除绑定并回退到「全局默认」。\n{0}|This cannot be undone. Linked PCs will revert to global defaults.\n{0}|無法復原。已綁定的電腦將回復至全域預設值。\n{0}|削除後は元に戻せません。この設定を割り当てた PC は割り当てを解除され、「共通設定」に戻ります。\n{0}
+确认删除|Delete|確認刪除|削除する
+已删除预设「{0}」。|Deleted “{0}”.|已刪除「{0}」。|保存済みの設定「{0}」を削除しました。
+操作失败，请稍后重试。|Operation failed. Try again later.|操作失敗，請稍後再試。|失敗しました。後でもう一度お試しください。
+主机缩放|Host scaling|主機縮放|接続先の表示倍率
+读取…|Loading…|讀取中…|読込中…
+分辨率热切换，码率由主机确认后保存。|Resolution changes live. Bitrate is saved after host confirmation.|可即時切換解析度。位元率經主機確認後儲存。|解像度は即時変更され、ビットレートは接続先の確認後に保存されます。
+仅断开|Disconnect|僅中斷連線|切断のみ
+结束主机应用…|Quit host app…|結束主機程式…|アプリ終了…
+将断开串流并关闭主机上正在运行的应用，未保存的进度可能丢失。|This stops streaming and closes the host app. Unsaved progress may be lost.|將中斷串流並關閉主機上的應用程式，未儲存的進度可能遺失。|配信と接続先のアプリを終了します。未保存の進行状況は失われる可能性があります。
+确认结束应用|Quit app|確認結束程式|アプリを終了
+正在切换至 {0} × {1}…|Switching to {0} × {1}…|正在切換至 {0} × {1}…|{0} × {1} に変更中…
+正在请求 {0} Mbps…|Requesting {0} Mbps…|正在要求 {0} Mbps…|{0} Mbps を要求中…
+正在切换分辨率…|Changing resolution…|正在切換解析度…|解像度を変更中…
+正在读取主机缩放…|Reading host scaling…|正在讀取主機縮放…|接続先の表示倍率を確認中…
+读取失败（主机离线或未配对）|Unavailable (offline or unpaired)|讀取失敗（主機離線或未配對）|取得失敗（オフラインまたは未登録）
+未知|Unknown|未知|不明
+主机不支持调整缩放（当前 {0}）|Host scaling unavailable (current: {0})|主機不支援調整縮放（目前 {0}）|接続先は表示倍率の変更に対応していません（現在 {0}）
+当前 {0}% · {1}|Current: {0}% · {1}|目前 {0}% · {1}|現在 {0}% · {1}
+正在设置为 {0}%…|Setting {0}%…|正在設為 {0}%…|{0}% に設定中…
+设置失败：{0}|Could not apply: {0}|設定失敗：{0}|設定失敗：{0}
+主机无响应|Host not responding|主機沒有回應|接続先から応答がありません
+已接受 {0}%，主机需重启显示|Accepted {0}%. Restart the host display.|已接受 {0}%，主機需重新啟動顯示器|{0}% を受理。接続先の表示を再起動する必要があります
+已设置为 {0}%|Set to {0}%|已設為 {0}%|{0}% に設定しました
+已接受 {0}%，稍后生效|Accepted {0}%. Pending.|已接受 {0}%，稍後生效|{0}% を受理。後で反映されます
+主机已接受 {0} Mbps|Host accepted {0} Mbps|主機已接受 {0} Mbps|接続先が {0} Mbps を受理しました
+窗口化|Windowed|視窗化|ウィンドウ表示
+正在应用…|Applying…|套用中…|適用中…
+设置已保存|Settings saved|設定已儲存|設定を保存しました
+已切换至 {0} × {1}|Switched to {0} × {1}|已切換至 {0} × {1}|{0} × {1} に変更しました
+显卡设备丢失|Graphics device lost|顯示裝置已中斷|GPU との接続が失われました
+显卡输出初始化失败|Display initialization failed|顯示輸出初始化失敗|映像出力の初期化に失敗
+当前显示输出无法启用 HDR，本次串流使用 SDR（HDR 偏好已保留）|HDR unavailable on this display. Using SDR for this session only.|此顯示器無法啟用 HDR，本次使用 SDR（保留 HDR 偏好）。|この画面では HDR を使用できないため今回のみ SDR を使用します。
+当前编码或窗口模式仅支持 SDR，本次使用 SDR（HDR 偏好已保留）|This codec or window mode only supports SDR. HDR preferences are unchanged.|目前的編碼或視窗模式僅支援 SDR，保留 HDR 偏好。|現在の符号化方式または表示形式では SDR のみ使用できます。今回は SDR を使用します（HDR の設定は保持されます）。
+正在按新参数重连…|Reconnecting with new settings…|正在使用新設定重新連線…|新しい設定で再接続中…
+已重新连接|Reconnected|已重新連線|再接続しました
+串流连接中断|Stream disconnected|串流連線中斷|配信が切断されました
+断线|Disconnected|已斷線|切断
+连接中断，正在重新连接…（{0}/{1}）|Reconnecting… ({0}/{1})|連線中斷，正在重新連線…（{0}/{1}）|再接続中…（{0}/{1}）
+首帧前连接中断，正在重试…（{0}/{1}）|Lost connection before first frame. Retrying… ({0}/{1})|收到首幀前連線中斷，正在重試…（{0}/{1}）|最初のフレームの前に切断。再試行中…（{0}/{1}）
+正在确认连接状态…|Checking connection…|正在確認連線狀態…|接続を確認中…
+客户端成功复制{0}个文件，粘贴时开始传输|Client copied {0} files. Paste to transfer.|用戶端已複製 {0} 個檔案，貼上時開始傳輸|クライアントで {0} 件コピー済み。貼り付けで転送開始
+主机端成功复制{0}个文件，粘贴时开始传输|Host copied {0} files. Paste to transfer.|主機已複製 {0} 個檔案，貼上時開始傳輸|接続先で {0} 件コピー済み。貼り付けで転送開始
+文件大小超过设定值（{0}MB），将不会复制|Not copied: file exceeds {0} MB.|檔案超過 {0} MB，將不會複製|{0} MB を超えるためコピーしません
+放入剪贴板失败，请复制文件后重试|Clipboard failed. Copy the files again.|無法寫入剪貼簿，請重新複製檔案。|クリップボードに追加できません。ファイルを再度コピーしてください。
+接收文件信息失败：{0}|Could not receive file info: {0}|接收檔案資訊失敗：{0}|ファイル情報を受信できません：{0}
+连接超时|Connection timed out|連線逾時|接続タイムアウト
+20 秒内没有收到视频画面，请检查主机是否在线或换一台试试。{0}|No video received for 20 seconds. Check the host or try another PC.{0}|20 秒內未收到畫面，請確認主機是否上線或改用其他電腦。{0}|20 秒間映像を受信できませんでした。接続先がオンラインか確認するか、別の PC をお試しください。{0}
+已连接，正在等待首帧…|Connected. Waiting for video…|已連線，正在等待首幀…|接続済み。映像を待機中…
+正在建立视频会话…|Starting video session…|正在建立視訊工作階段…|映像通信を開始中…
+手柄震动测试进行中，请稍候再开始串流。|Wait for the rumble test to finish before streaming.|請等控制器震動測試結束再開始串流。|振動の確認が終了してから配信を開始してください。
+正在串流，暂时无法测试手柄震动；请先结束串流后再试。|Stop streaming before testing rumble.|請先結束串流再測試震動。|配信終了後に振動の確認を実行してください。
+正在测试手柄震动…|Testing rumble…|正在測試控制器震動…|振動の確認中…
+手柄震动测试结束。|Rumble test complete.|震動測試已結束。|振動の確認完了。
+手柄震动测试失败：{0}|Rumble test failed: {0}|震動測試失敗：{0}|振動の確認に失敗：{0}
+未配对：点击配对 {0}（{1}）|Click to pair {0} ({1})|按一下配對 {0}（{1}）|クリックして {0}（{1}）を登録
+未配对电脑 {0}，{1}，端口 {2}，点击配对|Unpaired PC {0}, {1}, port {2}. Click to pair.|未配對電腦 {0}，{1}，連接埠 {2}，按一下配對|未登録の PC {0}、{1}、ポート {2}。クリックで PC を登録
+暂无预设，可用保存按钮把当前全局设置存为预设。|Use Save preset to store the current settings.|尚無預設組，可按儲存按鈕儲存目前設定。|保存済みの設定はありません。「名前を付けて保存」で現在の共通設定を保存できます。
+预设名称不能为空。|Enter a preset name.|預設組名稱不能空白。|保存済みの設定の名前を入力してください。
+“全局默认”是保留名称，不能用作预设名称。|This name is reserved.|這是保留名稱。|この名前は予約されています。
+已存在同名预设，请换一个名称。|This name is already in use.|已有同名預設組，請更換名稱。|同じ名前の保存済みの設定があります。別の名前を入力してください。
+主机没有返回应用|The host returned no apps.|主機未傳回應用程式。|接続先からアプリが返されませんでした。
+请求主机失败|Host request failed|要求主機失敗|接続先への要求に失敗
+解析主机响应失败|Invalid host response|無法解析主機回應|接続先の応答を解析できません
+解析应用列表失败：{0}|Invalid app list: {0}|無法解析應用程式清單：{0}|アプリ一覧の解析失敗：{0}
+这台主机还没配对这个客户端：先在「配对」里走一次，再回来刷新。|Pair this PC first, then refresh.|請先配對此電腦，再重新整理。|この接続先にはまだこのクライアントが登録されていません。先に「PC を登録」から登録してから、更新してください。
+主机的响应里没有 status_code，无法确认配对状态。|Host response lacks status_code. Pairing cannot be verified.|主機回應缺少 status_code，無法確認配對狀態。|接続先の応答に status_code がないため、登録状態を確認できません。
+请检查本地数据目录的写入权限和磁盘空间。|Check local write permissions and free disk space.|請檢查本機寫入權限及磁碟空間。|ローカルデータフォルダーへの書き込み権限と空き容量を確認してください。
+没有可保存的已验证主机指纹。|No verified host fingerprint to save.|沒有可儲存的已驗證主機指紋。|保存できる確認済みの接続先の指紋がありません。
+已添加刷新率：{0} Hz|Added {0} Hz|已新增 {0} Hz|{0} Hz を追加
+已删除自定义分辨率 {0}|Removed resolution {0}|已刪除解析度 {0}|解像度 {0} を削除
+已删除自定义刷新率 {0} Hz|Removed {0} Hz|已刪除 {0} Hz|{0} Hz を削除
+已添加分辨率：{0}|Added resolution: {0}|已新增解析度：{0}|解像度を追加：{0}
+光标捕获模式 {0}|Cursor capture: {0}|游標擷取模式 {0}|カーソル固定：{0}
+指针灵敏度 {0}×|Sensitivity: {0}×|指標靈敏度 {0}×|マウスの移動感度：{0}×
+编码：{0}|Codec: {0}|編碼：{0}|符号化方式：{0}
+PyroWave（实验）|PyroWave (experimental)|PyroWave（實驗性）|PyroWave（試験的）
+性能信息：四角单行|Corners: one row|四角單列|四隅：1 行
+性能信息：四角多行|Corners: multiple rows|四角多列|四隅：複数行
+性能信息项目：{0}|Metrics: {0}|效能項目：{0}|表示項目：{0}
+窗口模式：全屏|Full screen|全螢幕|全画面
+窗口模式：窗口|Windowed|視窗模式|ウィンドウ表示
+交换鼠标左右键：开|Swap buttons: on|交換滑鼠按鍵：開|左右入れ替え：有効
+交换鼠标左右键：关|Swap buttons: off|交換滑鼠按鍵：關|左右入れ替え：無効
+反转滚轮：开|Reverse scrolling: on|反轉捲動：開|スクロール反転：有効
+反转滚轮：关|Reverse scrolling: off|反轉捲動：關|スクロール反転：無効
+剪贴板图片：开|Clipboard images: on|剪貼簿圖片：開|画像同期：有効
+剪贴板图片：关|Clipboard images: off|剪貼簿圖片：關|画像同期：無効
+显示性能信息：开|Metrics: on|效能資訊：開|性能情報：有効
+显示性能信息：关|Metrics: off|效能資訊：關|性能情報：無効
+性能信息透明度：{0}%|Opacity: {0}%|透明度：{0}%|不透明度：{0}%
+性能信息位置：{0}|Position: {0}|位置：{0}|表示位置：{0}
+保持屏幕常亮：开|Keep awake: on|螢幕常亮：開|画面を維持：有効
+保持屏幕常亮：关|Keep awake: off|螢幕常亮：關|画面を維持：無効
+手柄支持：开（下次串流生效）|Controllers: on (next session)|控制器：開（下次串流生效）|コントローラー：有効（次回から）
+手柄支持：关（下次串流生效）|Controllers: off (next session)|控制器：關（下次串流生效）|コントローラー：無効（次回から）
+虚拟手柄类型：{0}（下次串流生效）|Virtual pad: {0} (next session)|虛擬控制器：{0}（下次串流生效）|仮想パッド：{0}（次回から）
+串流结束后退出应用：开|Quit after streaming: on|串流後結束應用程式：開|配信後に終了：有効
+串流结束后退出应用：关|Quit after streaming: off|串流後結束應用程式：關|配信後に終了：無効
+诊断日志：开|Logging: on|診斷日誌：開|診断記録：有効
+诊断日志：关|Logging: off|診斷日誌：關|診断記録：無効
+应用卡片行数：单行|App rows: one|應用程式卡片：單列|アプリ：1 行
+应用卡片行数：双行|App rows: two|應用程式卡片：兩列|アプリ：2 行
+窗口材质：{0}|Backdrop: {0}|視窗材質：{0}|背景効果：{0}
+无法打开浏览器，请手动访问 github.com/Apkeniqo/Moonlight-WinUI|Visit github.com/Apkeniqo/Moonlight-WinUI manually.|請手動開啟 github.com/Apkeniqo/Moonlight-WinUI|github.com/Apkeniqo/Moonlight-WinUI を手動で開いてください
+主机拒绝切换码率|Host rejected bitrate change|主機拒絕變更位元率|接続先がビットレートの変更を拒否しました
+找不到当前串流会话（404）|Session not found (404)|找不到串流工作階段（404）|現在の配信セッションが見つかりません（404）
+主机热切换上限为 800 Mbps（400）|Host limit: 800 Mbps (400)|主機即時切換上限為 800 Mbps（400）|接続先の即時切替の上限は 800 Mbps です（400）
+主机未提供码率接口或会话已结束（404）|Bitrate API unavailable or session ended (404)|無位元率介面或串流已結束（404）|接続先がビットレートの API に対応していないか、セッションが終了しました（404）
+主机未返回有效的码率响应|Invalid host bitrate response|主機未傳回有效位元率|接続先から有効なビットレートの応答がありません
+改码率失败：{0}|Bitrate change failed: {0}|位元率變更失敗：{0}|ビットレートの変更に失敗：{0}
+无法热切换分辨率，当前串流保持不变|Cannot change resolution live. Stream unchanged.|無法即時切換解析度，保留目前串流。|解像度を変更できません。現在の配信を維持します。
+未确认主机已应用新分辨率，保持当前串流|Resolution not confirmed. Keeping current stream.|主機未確認新解析度，保留目前串流。|解像度を確認できないため現在の配信を維持します。
+显卡设备丢失（可能被驱动重置），本次串流已结束，请关闭后重新进入。|GPU disconnected or reset. Stream ended. Close and reconnect.|顯示卡已中斷或重設，串流已結束。請關閉後重新連線。|GPU との接続が失われたため、配信を終了しました。ドライバーによって GPU がリセットされた可能性があります。ウィンドウを閉じてから、もう一度接続してください。
+无法启用或切换显卡输出，本次串流未启动。请检查显卡驱动、显示器 HDR 设置，或关闭 HDR 后重试。|Cannot switch display output. Check your GPU driver and HDR settings or retry with HDR off.|無法切換顯示輸出，請檢查驅動程式和 HDR 設定，或停用 HDR 再試。|GPU の出力を有効にするか切り替えられないため、配信を開始できませんでした。GPU ドライバーとディスプレイの HDR 設定を確認するか、HDR を無効にして再試行してください。
+无法初始化显卡输出，本次串流未启动。请检查显卡驱动、显示器 HDR 设置，或关闭 HDR 后重试。|Cannot initialize display output. Check your GPU driver and HDR settings or retry with HDR off.|無法初始化顯示輸出，請檢查驅動程式和 HDR 設定，或停用 HDR 再試。|GPU の出力を初期化できないため、配信を開始できませんでした。GPU ドライバーとディスプレイの HDR 設定を確認するか、HDR を無効にして再試行してください。
+重连后未收到画面，如仍为绿/黑屏请退出串流重进|No video after reconnecting. Restart the stream if the screen stays green or black.|重新連線後未收到畫面，若仍為綠畫面或黑畫面請重新串流。|再接続後も映像を受信できません。画面が緑または黒のままなら、配信を終了して、もう一度接続してください。
+与 {0} 的连接已中断，自动重连 {1} 次仍未成功，串流已结束。\n请检查主机是否退出 Sunshine、网络是否可达，然后重新连接。|Lost connection to {0}. Stream ended after {1} retries. Check Sunshine and the network, then reconnect.|與 {0} 的連線中斷，重試 {1} 次後串流已結束。請檢查 Sunshine 和網路後重連。|{0} との接続が切断され、自動再接続を {1} 回試行しましたが成功しなかったため、配信を終了しました。\n接続先で Sunshine が終了していないか、ネットワークに接続できるかを確認してから、もう一度接続してください。
+原生子窗口创建失败|Could not create video window|無法建立原生子視窗|映像ウィンドウを作成できません
+启动失败：MS_Start 返回 {0}|Start failed: MS_Start returned {0}|啟動失敗：MS_Start 傳回 {0}|開始失敗：MS_Start の戻り値 {0}
+Win32 串流窗口创建失败：{0}|Win32 stream window failed: {0}|無法建立 Win32 串流視窗：{0}|Win32 配信画面の作成失敗：{0}
+无|None|無|なし
+平台初始化|Platform initialization|平台初始化|プラットフォームの初期化
+名称解析|Name resolution|名稱解析|名前解決
+音频流初始化|Audio stream initialization|音訊串流初始化|音声ストリームの初期化
+RTSP 握手|RTSP handshake|RTSP 握手|RTSP 接続の確立
+控制流初始化|Control stream initialization|控制串流初始化|制御通信の初期化
+视频流初始化|Video stream initialization|視訊串流初始化|映像ストリームの初期化
+输入流初始化|Input stream initialization|輸入串流初始化|入力通信の初期化
+控制流建立|Control stream establishment|控制串流建立|制御通信の確立
+视频流建立|Video stream establishment|視訊串流建立|映像ストリームの確立
+音频流建立|Audio stream establishment|音訊串流建立|音声ストリームの確立
+输入流建立|Input stream establishment|輸入串流建立|入力通信の確立
+麦克风流初始化|Microphone stream initialization|麥克風串流初始化|マイク通信の初期化
+控制流握手|Control stream handshake|控制串流握手|制御通信の確立
+启动视频流|Starting video stream|啟動視訊串流|映像配信を開始
+启动音频流|Starting audio stream|啟動音訊串流|音声配信を開始
+就绪|Ready|就緒|準備完了
+已停止|Stopped|已停止|停止しました
+空闲|Idle|閒置|待機中
+已连接，等待首帧|Connected, waiting for first frame|已連線，等待首幀|接続済み、最初のフレームを待機中
+串流中：首帧已到达|Streaming: First frame received|串流中：首幀已到達|配信中：最初のフレームを受信しました
+主机关闭了会话（应用退出）|Host closed the session (app exited)|主機關閉了工作階段（應用程式結束）|接続先がセッションを閉じました（アプリ終了）
+连接中断（错误码 {0}）|Disconnected (error {0})|連線中斷（錯誤碼 {0}）|接続が切断されました（エラーコード {0}）
+正在查询主机 {0}…|Querying host {0}…|正在查詢主機 {0}…|接続先 {0} を照会中…
+正在启动应用 {0}…|Starting app {0}…|正在啟動應用程式 {0}…|アプリ {0} を起動中…
+正在恢复应用 {0}…|Resuming app {0}…|正在恢復應用程式 {0}…|アプリ {0} を再開中…
+正在查询应用列表…|Loading app list…|正在查詢應用程式清單…|アプリ一覧を照会中…
+正在改用应用 {0}…|Trying app {0}…|正在改用應用程式 {0}…|アプリ {0} に切り替え中…
+正在接管已运行的应用 {0}…|Taking over the running app {0}…|正在接管執行中的應用程式 {0}…|実行中のアプリ {0} を引き継ぎ中…
+失败：{0}|Error: {0}|失敗：{0}|失敗：{0}
+{0}失败（错误码 {1}）|{0} failed (error {1})|{0}失敗（錯誤碼 {1}）|{0}に失敗しました（エラーコード {1}）
+启动连接失败：{0}（{1}）|Connection start failed: {0} ({1})|啟動連線失敗：{0}（{1}）|接続の開始に失敗しました：{0}（{1}）
+生成输入密钥随机数失败：{0}|Failed to generate random input key data: {0}|產生輸入金鑰隨機數失敗：{0}|入力キーの乱数を生成できませんでした：{0}
+连不上 {0}:{1}（WSA={2}）|Cannot connect to {0}:{1} (WSA={2})|無法連線到 {0}:{1}（WSA={2}）|{0}:{1} に接続できません（WSA={2}）
+SSL_new 失败：{0}|SSL_new failed: {0}|SSL_new 失敗：{0}|SSL_new に失敗しました：{0}
+主机证书校验失败（verify={0}）：{1}|Host certificate verification failed (verify={0}): {1}|主機憑證驗證失敗（verify={0}）：{1}|接続先の証明書検証に失敗しました（verify={0}）：{1}
+TLS 握手失败：{0}|TLS handshake failed: {0}|TLS 握手失敗：{0}|TLS 接続に失敗しました：{0}
+发送请求失败：{0}|Failed to send request: {0}|傳送要求失敗：{0}|要求の送信に失敗しました：{0}
+读响应失败：{0}|Failed to read response: {0}|讀取回應失敗：{0}|応答の受信に失敗しました：{0}
+读响应超时|Timed out reading response|讀取回應逾時|応答の受信がタイムアウトしました
+响应不完整（没有 header 结束标记）|Incomplete response (missing header terminator)|回應不完整（沒有 header 結束標記）|応答が不完全です（header の終端記号がありません）
+TLS 未初始化（先调 MS_Init）|TLS is not initialized (call MS_Init first)|TLS 尚未初始化（先呼叫 MS_Init）|TLS が初期化されていません（先に MS_Init を呼び出してください）
+主机不认可这个客户端证书（{0}：{1}）——需要用这个身份重新配对|Host rejected this client certificate ({0}: {1}) — pair again using this identity|主機不認可這個用戶端憑證（{0}：{1}）——需要用此身分重新配對|接続先はこのクライアント証明書を認めていません（{0}：{1}）——この ID で再登録が必要です
+查询主机信息失败（HTTP {0}）：{1}|Host info request failed (HTTP {0}): {1}|查詢主機資訊失敗（HTTP {0}）：{1}|接続先情報の取得に失敗しました（HTTP {0}）：{1}
+主机报告未配对（PairStatus=0），先用同一个客户端身份完成配对|Host reports it is unpaired (PairStatus=0). Pair again first using the same client identity.|主機回報未配對（PairStatus=0），先用同一個用戶端身分完成配對|接続先は未登録と報告しています（PairStatus=0）。先に同じクライアント ID で登録を完了してください
+…（完整说明见 GitHub）|… (See GitHub for the full release notes)|…（完整說明請見 GitHub）|…（完全な更新内容は GitHub を参照）
+发布页：{0}|Release page: {0}|發佈頁面：{0}|リリースページ：{0}
+未找到匹配的安装包|No matching installer found|找不到相符的安裝程式|対応するインストーラーが見つかりません
+该版本的标签无法与正式安装包文件名精确匹配，已停止应用内安装。请到 GitHub 发布页手动下载。|The release tag does not exactly match a stable installer filename. In-app installation was stopped. Download manually from the GitHub release page.|此版本的標籤無法與正式安裝程式檔名精確比對，已停止應用程式內安裝。請至 GitHub 發佈頁面手動下載。|このバージョンのタグは正式なインストーラーのファイル名と完全には一致しません。アプリ内インストールを停止しました。GitHub のリリースページから手動でダウンロードしてください。
+该版本没有唯一对应 {0} 的安装包，已停止应用内安装。请到 GitHub 发布页手动下载。|This release does not have exactly one installer named {0}. In-app installation was stopped. Download manually from the GitHub release page.|此版本沒有唯一對應 {0} 的安裝程式，已停止應用程式內安裝。請至 GitHub 發佈頁面手動下載。|このバージョンには {0} に一意に対応するインストーラーがありません。アプリ内インストールを停止しました。GitHub のリリースページから手動でダウンロードしてください。
+缺少安装包校验值|Installer checksum missing|缺少安裝程式校驗值|インストーラーのチェックサムがありません
+GitHub 未返回该安装包的有效 SHA-256 校验值，已拒绝运行。请到 GitHub 发布页手动下载并核对 SHA-256。|GitHub did not provide a valid SHA-256 checksum for this installer, so it will not be run. Download it manually from the GitHub release page and verify its SHA-256.|GitHub 未傳回此安裝程式的有效 SHA-256 校驗值，已拒絕執行。請至 GitHub 發佈頁面手動下載並核對 SHA-256。|GitHub からこのインストーラーの有効な SHA-256 チェックサムが返されなかったため、実行を拒否しました。GitHub のリリースページから手動でダウンロードし、SHA-256 を確認してください。
+本地数据目录和临时目录都不可写，请到 GitHub 发布页手动下载。|Neither the local data folder nor the temporary folder is writable. Download manually from the GitHub release page.|本機資料目錄與暫存目錄均無法寫入，請至 GitHub 發佈頁面手動下載。|ローカルデータフォルダーと一時フォルダーのどちらにも書き込めません。GitHub のリリースページから手動でダウンロードしてください。
+只收到 {0} MB / {1} MB，可能网络中断或被代理截断。安装包已删除，请重试或手动下载。|Received only {0} MB / {1} MB. The connection may have been interrupted or truncated by a proxy. The installer was deleted. Try again or download it manually.|只收到 {0} MB / {1} MB，可能網路中斷或被代理伺服器截斷。安裝程式已刪除，請重試或手動下載。|{0} MB / {1} MB のみを受信しました。ネットワークの切断またはプロキシによる切り詰めが発生した可能性があります。インストーラーを削除しました。再試行するか手動でダウンロードしてください。
+安装包校验失败|Installer verification failed|安裝程式校驗失敗|インストーラーの検証に失敗しました
+下载的安装包与 GitHub 返回的 SHA-256 摘要不一致，已拒绝运行。请重试，或到 GitHub 发布页手动下载并核对 SHA-256。|The downloaded installer does not match the SHA-256 digest from GitHub, so it will not be run. Try again, or download it manually from the GitHub release page and verify its SHA-256.|下載的安裝程式與 GitHub 傳回的 SHA-256 摘要不一致，已拒絕執行。請重試，或至 GitHub 發佈頁面手動下載並核對 SHA-256。|ダウンロードしたインストーラーが GitHub から返された SHA-256 ダイジェストと一致しないため、実行を拒否しました。再試行するか、GitHub のリリースページから手動でダウンロードして SHA-256 を確認してください。
+已停止自动安装。请重试，或到 GitHub 发布页手动下载。|Automatic installation was stopped. Try again, or download manually from the GitHub release page.|已停止自動安裝。請重試，或至 GitHub 發佈頁面手動下載。|自動インストールを停止しました。再試行するか、GitHub のリリースページから手動でダウンロードしてください。
+无法启动安装程序|Could not start the installer|無法啟動安裝程式|インストーラーを起動できません
+请到 GitHub 发布页手动下载。|Download manually from the GitHub release page.|請至 GitHub 發佈頁面手動下載。|GitHub のリリースページから手動でダウンロードしてください。
+原会话应用（应用 ID {0}）已不在主机上运行（当前应用 {1}，状态 {2}）；自动重连只恢复原会话，不会启动新应用|The original session app (app ID {0}) is no longer running on the host (current app {1}, state {2}); reconnecting only resumes the original session and will not start a new app|原工作階段應用程式（應用程式 ID {0}）已不在主機上執行（目前應用程式 {1}，狀態 {2}）；自動重新連線只恢復原工作階段，不會啟動新應用程式|元のセッションのアプリ（アプリ ID {0}）は接続先で実行されていません（現在のアプリ {1}、状態 {2}）。自動再接続は元のセッションの再開のみで、新しいアプリは起動しません
+主机不支持任何已知编码（codecModeSupport=0x{0}）|Host supports no known codec (codecModeSupport=0x{0})|主機不支援任何已知編碼（codecModeSupport=0x{0}）|接続先は既知の符号化方式に対応していません（codecModeSupport=0x{0}）
+主机不支持所选编码（{0}，codecModeSupport=0x{1}）|Host does not support the selected codec ({0}, codecModeSupport=0x{1})|主機不支援所選編碼（{0}，codecModeSupport=0x{1}）|接続先は選択した符号化方式に対応していません（{0}，codecModeSupport=0x{1}）
+启动失败（{0}）：{1}|Start failed ({0}): {1}|啟動失敗（{0}）：{1}|起動に失敗しました（{0}）：{1}
+启动响应中缺少会话地址：{0}|Start response is missing the session URL: {0}|啟動回應中缺少工作階段位址：{0}|起動応答にセッション URL がありません：{0}
+这台电脑没有记录主机证书指纹，无法确认对端身份，不会自动信任新指纹。请打开「配对电脑」输入同一地址（同一 HTTP 端口），按提示到主机网页输入弹出的 PIN 完成安全修复；成功后才会记录指纹，无需删除电脑|This PC has no host certificate fingerprint on file, so the peer cannot be verified and a new fingerprint will not be trusted automatically. Open “Pair a PC”, enter the same address (same HTTP port), enter the PIN shown on the host web page as prompted to complete security repair. The fingerprint is saved after it succeeds; you do not need to remove the PC.|本機沒有記錄主機憑證指紋，無法確認對端身分，不會自動信任新指紋。請開啟「配對電腦」輸入相同位址（同一 HTTP 連接埠），依提示到主機網頁輸入顯示的 PIN 完成安全修復；成功後才會記錄指紋，無需刪除電腦|この PC には接続先の証明書フィンガープリントが記録されていないため、相手を確認できず、新しいフィンガープリントは自動的に信頼されません。「PC を登録」を開いて同じアドレス（同じ HTTP ポート）を入力し、画面の案内に従って接続先の Web ページに表示される PIN を入力し、セキュリティを修復してください。完了後にフィンガープリントが記録されます。PC を削除する必要はありません
+如果启用了 HDR，可在设置中关闭 HDR 后重试。|If HDR is enabled, try turning off HDR in Settings and retry.|如果啟用了 HDR，可在設定中停用 HDR 後重試。|HDR が有効な場合は、設定で HDR を無効にしてから再試行してください。
+（如已启用 HDR，可在设置中关闭 HDR 后重试）|(If HDR is enabled, turn off HDR in Settings, then retry)|（如已啟用 HDR，可在設定中停用 HDR 後重試）|（HDR が有効な場合は、設定で HDR を無効にしてから再試行してください）
+编码/解码：|Encode/decode:|編碼/解碼：|符号化／復号：
+帧延迟：|Frame latency:|畫格延遲：|フレーム遅延：
+网络：|Network:|網路：|通信：
+丢包：|Packet loss:|封包遺失：|パケット損失：
+{0}·软解|{0} (software)|{0}·軟體解碼|{0}·ソフトウェア復号
+{0}·硬解|{0} (hardware)|{0}·硬體解碼|{0}·ハードウェア復号
+演示流（原生子窗口）|Demo stream (native child window)|示範串流（原生子視窗）|デモ配信（ネイティブ子ウィンドウ）
+演示流（本地 1080p60）|Demo stream (local 1080p60)|示範串流（本機 1080p60）|デモ配信（ローカル 1080p60）
+演示流启动失败：{0}|Could not start demo stream: {0}|示範串流啟動失敗：{0}|デモ配信を開始できません：{0}
+视频面初始化失败：{0}|Video surface initialization failed: {0}|視訊介面初始化失敗：{0}|映像サーフェスの初期化に失敗しました：{0}
+渲染失败：{0}|Render failed: {0}|轉譯失敗：{0}|レンダリングに失敗しました：{0}
+光标模式切换失败：{0}|Could not switch cursor mode: {0}|游標模式切換失敗：{0}|カーソルモードを切り替えられません：{0}
+MS_Start 失败：{0}|MS_Start failed: {0}|MS_Start 失敗：{0}|MS_Start に失敗しました：{0}
+连接 {0} · {1}（{2}×{3}@{4}，{5} Mbps，编码 {6}）…|Connecting to {0} · {1} ({2}×{3}@{4}, {5} Mbps, codec {6})…|正在連線 {0} · {1}（{2}×{3}@{4}，{5} Mbps，編碼 {6}）…|{0} · {1}（{2}×{3}@{4}、{5} Mbps、符号化 {6}）に接続中…
+连接 {0} · {1}（{2}×{3}@{4}）…|Connecting to {0} · {1} ({2}×{3}@{4})…|正在連線 {0} · {1}（{2}×{3}@{4}）…|{0} · {1}（{2}×{3}@{4}）に接続中…
+已按新参数重连：{0}×{1} · {2} Mbps…|Reconnecting with new settings: {0}×{1} · {2} Mbps…|已按新設定重新連線：{0}×{1} · {2} Mbps…|新しい設定で再接続中：{0}×{1} · {2} Mbps…
+音频未就绪|Audio not ready|音訊尚未就緒|音声の準備ができていません
+音频 {0}k/{1}ch 已播 {2}s 欠载 {3}|Audio {0}k/{1}ch: played {2}s, underruns {3}|音訊 {0}k/{1}ch 已播放 {2}s，欠載 {3}|音声 {0}k/{1}ch：再生 {2}s、アンダーラン {3}
+{0}（{1} 包 / {2} MB · {3}）|{0} ({1} packets / {2} MB · {3})|{0}（{1} 封包 / {2} MB · {3}）|{0}（{1} パケット / {2} MB · {3}）
+客户端已准备{0}个文件，粘贴时开始传输|Client prepared {0} files. Paste to transfer.|用戶端已準備{0}個檔案，貼上時開始傳輸|クライアントで {0} 件のファイルを準備しました。貼り付けで転送を開始
+主机端已准备{0}个文件，粘贴时开始传输|Host prepared {0} files. Paste to transfer.|主機端已準備{0}個檔案，貼上時開始傳輸|接続先で {0} 件のファイルを準備しました。貼り付けで転送を開始
+所选内容没有可发送文件，请选择非空文件夹或文件后重试|Nothing to send. Choose a non-empty folder or files, then try again.|所選內容沒有可傳送的檔案，請選擇非空的資料夾或檔案後重試|選択した内容に送信できるファイルがありません。空でないフォルダーまたはファイルを選択して再試行してください。
+有文件或文件夹无法读取，请确认路径与读取权限后重试|Some files or folders can't be read. Check the paths and read permissions, then try again.|有檔案或資料夾無法讀取，請確認路徑與讀取權限後重試|読み取れないファイルまたはフォルダーがあります。パスと読み取り権限を確認して再試行してください。
+存在同名文件或文件夹，请改名或分开复制后重试|Duplicate file or folder name. Rename it or copy them separately, then try again.|有同名檔案或資料夾，請改名或分開複製後重試|同じ名前のファイルまたはフォルダーがあります。名前を変更するか、別々にコピーしてから再試行してください。
+文件总大小超过设定值（{0}MB），请减少文件或调高限制后重试|Total size exceeds the {0} MB limit. Select fewer files or raise the limit, then try again.|檔案總大小超過設定值（{0}MB），請減少檔案或調高限制後重試|ファイルの合計サイズが設定値（{0}MB）を超えています。ファイルを減らすか上限を上げてから再試行してください。
+文件清单过长，请减少文件数量或拆分文件夹后重试|The file list is too long. Reduce the number of files or split the folder, then try again.|檔案清單過長，請減少檔案數量或拆分資料夾後重試|ファイル一覧が長すぎます。ファイル数を減らすかフォルダーを分割してから再試行してください。
+发送文件列表失败，请确认仍连接主机后重试|Could not send the file list. Check that you are still connected to the host, then try again.|傳送檔案清單失敗，請確認仍連線主機後重試|ファイル一覧を送信できません。接続先との接続が切れていないか確認してから再試行してください。
+文件清单无效，请让主机重新复制|The file list is invalid. Ask the host to copy the files again.|檔案清單無效，請讓主機重新複製|ファイル一覧が無効です。接続先にもう一度コピーを依頼してください。
+没有可粘贴的文件，请让主机选择文件后重试|No files to paste. Ask the host to select files and try again.|沒有可貼上的檔案，請讓主機選擇檔案後重試|貼り付けられるファイルがありません。接続先でファイルを選択してから再試行してください。

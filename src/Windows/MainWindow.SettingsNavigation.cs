@@ -71,7 +71,7 @@ public sealed partial class MainWindow
 
             var category = index < _settingsNavTitles.Count ? _settingsNavTitles[index].Text : string.Empty;
             ToolTipService.SetToolTip(button, category);
-            AutomationProperties.SetName(button, $"跳转到{category}");
+            AutomationProperties.SetName(button, category);
             AutomationProperties.SetAutomationId(button, $"SettingsNavButton{index}");
             button.Click += SettingsNavigationButton_Click;
             button.PointerEntered += SettingsNavigationButton_PointerEntered;
@@ -89,6 +89,19 @@ public sealed partial class MainWindow
         ApplySettingsNavigationTheme();
         UpdateSettingsNavigation(0);   // 首次未测量：默认高亮第一项，布局就绪后由 Refresh 修正
         LogDiag($"settings nav init: buttons={SettingsNavCount} titles={_settingsNavTitles.Count} theme={SettingsCategoryRail.ActualTheme}");
+    }
+
+    private void RefreshNavigationLanguage()
+    {
+        for (var i = 0; i < Math.Min(SettingsNavCount, _settingsNavTitles.Count); i++)
+        {
+            var category = _settingsNavTitles[i].Text;
+            ToolTipService.SetToolTip(_settingsNavButtons[i], category);
+            AutomationProperties.SetName(_settingsNavButtons[i], category);
+        }
+        _settingsNavActive = -1;
+        UpdateSettingsNavigation(_settingsNavOffset);
+        DispatcherQueue.TryEnqueue(RefreshSettingsNavigation);
     }
 
     // 主题只决定唯一画刷的颜色（深色白、浅色近黑，均全不透明）；当前/普通/悬停的明暗差异全部交给 Opacity。

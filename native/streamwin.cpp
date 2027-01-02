@@ -43,7 +43,8 @@ bool g_fullscreen = false;
 int g_aspectW = 16;
 bool g_adjustingAspect = false;
 int g_aspectH = 9;
-std::wstring g_title = L"Moonlight 串流";
+constexpr wchar_t kStreamTitle[] = L"Moonlight for Windows 串流";
+std::wstring g_title = kStreamTitle;
 
 int g_menuSize = 44;
 bool g_menuHover = false;
@@ -1927,7 +1928,7 @@ extern "C" __declspec(dllexport) void SUI_SetVideoReady(int ready)
 
 extern "C" __declspec(dllexport) void SUI_ShowError(const wchar_t* title, const wchar_t* text)
 {
-    MessageBoxW(g_win, text ? text : L"", title ? title : L"Moonlight 串流", MB_OK | MB_ICONERROR | MB_TOPMOST);
+    MessageBoxW(g_win, text ? text : L"", title ? title : kStreamTitle, MB_OK | MB_ICONERROR | MB_TOPMOST);
 }
 
 extern "C" __declspec(dllexport) void SUI_SetVideoAspect(int width, int height)

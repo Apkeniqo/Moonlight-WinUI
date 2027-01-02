@@ -57,7 +57,7 @@ public sealed partial class MainWindow
     {
         if (PresetBarHint is null) return;
         PresetBarHint.Text = text;
-        ToolTipService.SetToolTip(PresetBarHint, text);   // 单行省略时悬停可看完整原因
+        ToolTipService.SetToolTip(PresetBarHint, Locale.T(text));   // 单行省略时悬停可看完整原因
     }
 
     /// <summary>管理操作/新建预设后即时刷新顶部提示与下拉选项，保留当前电脑的选择。</summary>
@@ -85,14 +85,15 @@ public sealed partial class MainWindow
         try
         {
             HostPresetPicker.Items.Clear();
-            var defaultItem = new ComboBoxItem { Content = "全局默认", Tag = null };
-            ToolTipService.SetToolTip(defaultItem, BuildGlobalPresetToolTip());
+            var defaultItem = new ComboBoxItem();
+            LanguageBindings.SetOption(defaultItem, "全局默认");
+            ToolTipService.SetToolTip(defaultItem, Locale.T(BuildGlobalPresetToolTip()));
             HostPresetPicker.Items.Add(defaultItem);
 
             foreach (var preset in _presetStore.Items)
             {
                 var item = new ComboBoxItem { Content = preset.Name, Tag = preset.Id };
-                ToolTipService.SetToolTip(item, "预设：" + preset.Name + "\n" + preset.Summary);
+                ToolTipService.SetToolTip(item, Locale.T("预设") + ": " + preset.Name + "\n" + LocalSummary(preset));
                 HostPresetPicker.Items.Add(item);
             }
 
@@ -122,6 +123,9 @@ public sealed partial class MainWindow
         UpdateHostPresetToolTip();
     }
 
+    private static string LocalSummary(StreamPreset preset) => preset.Summary
+        .Replace("自动编码", Locale.T("自动")).Replace("全屏", Locale.T("全屏")).Replace("窗口", Locale.T("窗口"));
+
     private string BuildGlobalPresetToolTip()
     {
         var tip = $"全局默认：使用设置页的全局串流设置（{_settings}）";
@@ -133,7 +137,7 @@ public sealed partial class MainWindow
         {
             tip += "\n暂无预设，可用保存按钮把当前全局设置存为预设。";
         }
-        return tip;
+        return string.Join("\n", tip.Split('\n').Select(Locale.T));
     }
 
     private void UpdateHostPresetToolTip()
@@ -148,14 +152,14 @@ public sealed partial class MainWindow
         else if (HostPresetPicker.SelectedItem is ComboBoxItem { Tag: string id } &&
                  _presetStore.Find(id) is { } preset)
         {
-            tip = $"预设：{preset.Name}\n{preset.Summary}\n仅用于这台电脑的下次串流，不改动全局设置。";
+            tip = $"预设：{preset.Name}\n{LocalSummary(preset)}\n仅用于这台电脑的下次串流，不改动全局设置。";
         }
         else
         {
             tip = BuildGlobalPresetToolTip();
         }
 
-        ToolTipService.SetToolTip(HostPresetPicker, tip);
+        ToolTipService.SetToolTip(HostPresetPicker, Locale.T(tip));
         AutomationProperties.SetHelpText(HostPresetPicker, tip);
     }
 
@@ -253,7 +257,7 @@ public sealed partial class MainWindow
             }
         };
 
-        await dialog.ShowAsync();
+        await dialog.ShowLocalizedAsync();
         if (created is null) return;
 
         RefreshPresetUi($"已保存预设「{created.Name}」，共 {_presetStore.Items.Count} 个");
@@ -292,7 +296,7 @@ public sealed partial class MainWindow
         {
             var block = new TextBlock
             {
-                Text = text,
+                Text = Locale.T(text),
                 FontSize = size,
                 Opacity = opacity,
                 TextWrapping = TextWrapping.Wrap,
@@ -304,7 +308,7 @@ public sealed partial class MainWindow
 
         Button MakeButton(string text, Action onClick)
         {
-            var button = new Button { Content = text, FontSize = 12, Padding = new Thickness(10, 4, 10, 4) };
+            var button = new Button { Content = Locale.T(text), FontSize = 12, Padding = new Thickness(10, 4, 10, 4) };
             button.Click += (_, _) => onClick();
             return button;
         }
@@ -334,13 +338,14 @@ public sealed partial class MainWindow
                 var panel = new StackPanel { Spacing = 6 };
                 panel.Children.Add(new TextBlock
                 {
+                    Tag = "Literal",
                     Text = item.Name,
                     FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                     TextWrapping = TextWrapping.Wrap,
                 });
                 panel.Children.Add(new TextBlock
                 {
-                    Text = item.Summary,
+                    Text = LocalSummary(item),
                     FontSize = 12,
                     Opacity = 0.7,
                     TextWrapping = TextWrapping.Wrap,
@@ -363,8 +368,8 @@ public sealed partial class MainWindow
         {
             body.Children.Clear();
             AddText($"重命名预设「{preset.Name}」", size: 16, opacity: 1, semibold: true);
-            AddText(preset.Summary, size: 12, opacity: 0.65);
-            var box = new TextBox { Header = "新名称", Text = preset.Name };
+            AddText(LocalSummary(preset), size: 12, opacity: 0.65);
+            var box = new TextBox { Header = Locale.T("新名称"), Text = preset.Name };
             body.Children.Add(box);
             var error = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap, Foreground = _presetErrorBrush };
             body.Children.Add(error);
@@ -392,7 +397,7 @@ public sealed partial class MainWindow
         {
             body.Children.Clear();
             AddText($"用当前设置覆盖「{preset.Name}」？", size: 16, opacity: 1, semibold: true);
-            AddText($"将保存当前全局串流设置：{_settings}\n原摘要：{preset.Summary}", size: 12, opacity: 0.75);
+            AddText($"将保存当前全局串流设置：{_settings}\n原摘要：{LocalSummary(preset)}", size: 12, opacity: 0.75);
             AddText("覆盖后保留预设名称；已绑定此预设的电脑下次串流时使用新设置，不会修改全局设置或正在进行的串流。", size: 12, opacity: 0.55);
             body.Children.Add(MakeActions(
                 ("确认覆盖", () =>
@@ -418,7 +423,7 @@ public sealed partial class MainWindow
         {
             body.Children.Clear();
             AddText($"删除预设「{preset.Name}」？", size: 16, opacity: 1, semibold: true);
-            AddText($"删除后无法恢复。已绑定此预设的电脑会清除绑定并回退到「全局默认」。\n{preset.Summary}", size: 12, opacity: 0.75);
+            AddText($"删除后无法恢复。已绑定此预设的电脑会清除绑定并回退到「全局默认」。\n{LocalSummary(preset)}", size: 12, opacity: 0.75);
             body.Children.Add(MakeActions(
                 ("确认删除", () =>
                 {
@@ -454,7 +459,7 @@ public sealed partial class MainWindow
             ShowList();
         }
 
-        await dialog.ShowAsync();
+        await dialog.ShowLocalizedAsync();
     }
 
     /// <summary>删除预设后清除所有电脑对它的绑定并保存 hosts.json；写盘失败则恢复原引用并说明回退行为。</summary>
@@ -502,6 +507,6 @@ public sealed partial class MainWindow
         const string parameterSuffix = " (Parameter '";
         var index = message.IndexOf(parameterSuffix, StringComparison.Ordinal);
         if (index > 0) message = message[..index];
-        return string.IsNullOrWhiteSpace(message) ? "操作失败，请稍后重试。" : message;
+        return Locale.T(string.IsNullOrWhiteSpace(message) ? "操作失败，请稍后重试。" : message);
     }
 }

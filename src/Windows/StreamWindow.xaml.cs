@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.Sockets;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
@@ -68,6 +69,11 @@ public sealed partial class StreamWindow : Window
     public StreamWindow(string host, bool demo, StreamSettings settings, int appId = 1, string? appTitle = null, bool usesPreset = false)
     {
         InitializeComponent();
+        _labels.Apply(Content);
+        _labels.Status(StreamText, ControlStatusText, ReconnectText, ReconnectSubText);
+        _labels.Watch(ControlFullScreenButton, ContentControl.ContentProperty);
+        LocalizeControlHeaders();
+        Closed += (_, _) => _labels.Clear();
 
         ChildDiag($"ctor: useChildVideo={_useChildVideo}");
 
@@ -266,9 +272,14 @@ public sealed partial class StreamWindow : Window
         Closed += (_, _) =>
         {
             _closed = true;
+            CancelPendingFileOfferPublish();
+            _chunkDispatcher.ClearPending();
+            _clipboardPollPolicy.Reset();
+            HostFileOffer.ClearPublishedOffers();
             try
             {
                 Windows.ApplicationModel.DataTransfer.Clipboard.ContentChanged -= OnClipboardContentChanged;
+                Windows.ApplicationModel.DataTransfer.Clipboard.ContentChanged -= Clipboard_ContentChanged;
             }
             catch
             {
@@ -282,8 +293,7 @@ public sealed partial class StreamWindow : Window
             WindowSubclass.Uninstall();
             NativeKeyboardHook.ShouldSwallowKey = null;
             NativeKeyboardHook.Uninstall();
-            _video?.SendKey(NativeKeyboardHook.VkLeftWin, false);
-            _video?.SendKey(NativeKeyboardHook.VkRightWin, false);
+            ReleaseAllInput();   // 统一抬起本会话已转发的输入（含钩子转发的 Win 键）；只清已按集合，不动其它状态。
             _cursorTimer.Stop();
             // 性能卡片定时器（500ms）以前没停：关窗后 _video 被 Dispose 并置 null，
             // 它的下一拍就 _video.GetPerf() → NullReferenceException → 闪退。
@@ -1138,6 +1148,69 @@ public sealed partial class StreamWindow : Window
     private Task? _nativeSessionOperation;
     internal Task NativeCleanup { get; private set; } = Task.CompletedTask;
     internal bool IsClosing => _closed;
+    private readonly LanguageBindings _labels = new();
+
+    // 原生启动等待提示的原文（null 表示当前不是启动等待：重连遮罩、首帧后或已清空）。
+    private string? _nativeWaitRaw;
+    private bool _nativeWaitFromStage;
+    private bool _nativeWaitHdrHint;
+    // 备用 WinUI 路径正在显示的启动阶段原文（切语言时据此重绘）。
+    private string? _xamlWaitStage;
+    private const string HdrRetryHint = "（如已启用 HDR，可在设置中关闭 HDR 后重试）";
+
+    private void LocalizeControlHeaders()
+    {
+        ControlResolution.Header = Locale.T("分辨率");
+        ControlBitrate.Header = Locale.T("码率（Mbps）");
+    }
+
+    private string RenderNativeWaitStatus()
+    {
+        if (_nativeWaitRaw is null) return string.Empty;
+        var text = _nativeWaitFromStage ? StreamTextLocalizer.Stage(_nativeWaitRaw) : Locale.T(_nativeWaitRaw);
+        return _nativeWaitHdrHint ? text + Locale.T(HdrRetryHint) : text;
+    }
+
+    /// <summary>备用 WinUI 路径的阶段行：只翻译阶段与诊断片段，包数/字节/音频数值原样保留。</summary>
+    private void ShowXamlStageLine(string rawStage)
+    {
+        if (_video is not { } video) return;
+        var (packets, bytes, _) = video.StreamStats();
+        var (rate, channels, played, underruns) = video.AudioStats();
+        var audioText = channels > 0
+            ? Locale.T($"音频 {rate / 1000.0:F1}k/{channels}ch 已播 {played / (double)Math.Max(1, rate):F1}s 欠载 {underruns}")
+            : Locale.T("音频未就绪");
+        StreamText.Text = $"{StreamTextLocalizer.Stage(rawStage)}（{packets} 包 / {bytes / 1048576.0:F1} MB · {audioText}）";
+    }
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern IntPtr SendTitleTimeout(IntPtr hwnd, uint msg, IntPtr wParam, string title, uint flags, uint timeout, out IntPtr result);
+
+    internal void RefreshLanguage()
+    {
+        if (_closed) return;
+        _labels.Refresh();
+        LocalizeControlHeaders();
+        _controlWindow?.RefreshLanguage();
+        if (_useWin32Stream && _overlayVisible && ReconnectRing.IsActive)
+        {
+            var overlayText = string.IsNullOrWhiteSpace(ReconnectSubText.Text) ? ReconnectText.Text : ReconnectText.Text + "\n" + ReconnectSubText.Text;
+            _video?.SetWindowStatus(overlayText);
+        }
+        else if (_useWin32Stream && !_overlayVisible && !_reconnecting && !_restarting && !_firstFrameShown && _nativeWaitRaw is not null)
+        {
+            _video?.SetWindowStatus(RenderNativeWaitStatus());
+        }
+        else if (!_useWin32Stream && !_overlayVisible && !_reconnecting && !_restarting && !_firstFrameShown &&
+                 StatusOverlay.Visibility == Visibility.Visible && _xamlWaitStage is not null)
+        {
+            ShowXamlStageLine(_xamlWaitStage);
+        }
+        UpdateTitle();
+        var hwnd = _video?.StreamWindowHandle ?? IntPtr.Zero;
+        if (hwnd != IntPtr.Zero)
+            SendTitleTimeout(hwnd, 0x000C /* WM_SETTEXT */, IntPtr.Zero, $"{App.ProductName} {Locale.T("串流")} - {_host}", 2, 100, out _);
+    }
 
     private async Task CleanupNativeAsync(VideoSurface video)
     {
@@ -1469,6 +1542,9 @@ public sealed partial class StreamWindow : Window
     [DllImport("user32.dll")]
     private static extern bool GetClientRect(IntPtr hwnd, out WinRect rect);
 
+    [DllImport("user32.dll")]
+    private static extern uint GetClipboardSequenceNumber();
+
     private bool _firstFrameShown;
     private bool _lostBeforeFirstFrame;
     private bool _handshakeComplete;
@@ -1485,6 +1561,11 @@ public sealed partial class StreamWindow : Window
     private long _lastRenderTickMs;             // RenderTick 心跳（跨线程用 Interlocked）
     private long _lastPumpWarnMs;               // 渲染泵停摆日志节流
     private DispatcherTimer? _clipboardTimer;        // 轮询主机剪贴板
+    private readonly ClipboardPollPolicy _clipboardPollPolicy = new();
+    private readonly ClipboardChunkDispatcher _chunkDispatcher = new(HostFileOffer.HandleChunkRequest);
+    private bool _clipboardPollBusy;
+    private bool _hasSelfClipboardSequence;
+    private uint _selfClipboardSequence;
     private bool _clipboardHooked;
     private bool _suppressClipboardSend;
     private string _lastClipboardText = string.Empty;
@@ -1651,17 +1732,32 @@ public sealed partial class StreamWindow : Window
 
     private bool OnStreamKeyHook(int vk, bool isDown)
     {
-        if (_video is null || !_isActive)
+        if (vk != NativeKeyboardHook.VkLeftWin && vk != NativeKeyboardHook.VkRightWin)
         {
             return false;
         }
 
-        if (vk is NativeKeyboardHook.VkLeftWin or NativeKeyboardHook.VkRightWin)
+        if (isDown)
         {
-            _video.SendKey(vk, isDown);
+            // 只有真正的串流前台才接管 Win 键。Win32 串流时前台是原生 SUI 顶层窗口，
+            // WinUI 的 Activated/_isActive 不可靠：后台必须放行，不能吞本机 Win 键。
+            if (_video is null || !IsStreamForeground())
+            {
+                return false;
+            }
+            if (_keysDown.Add(vk))
+            {
+                _video.SendKey(vk, true);
+            }
             return true;
         }
 
+        // 抬起只释放本会话确实转发且仍按下的键；失焦后才到的抬起也要补发，避免主机卡 Win。
+        if (_video is not null && _keysDown.Remove(vk))
+        {
+            _video.SendKey(vk, false);
+            return true;
+        }
         return false;
     }
     private void ApplyRemoteCursorMode()
@@ -2534,14 +2630,51 @@ public sealed partial class StreamWindow : Window
 
         try { Clipboard.ContentChanged += Clipboard_ContentChanged; } catch { }
 
-        _clipboardTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
+        _clipboardTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ClipboardPollPolicy.IdleIntervalMs) };
         _clipboardTimer.Tick += (_, _) => PollHostClipboard();
         _clipboardTimer.Start();
     }
 
+    /// <summary>记录本次由本程序写入剪贴板后的序号；同时让旧的延迟图文发送和旧本地文件发布失效。</summary>
+    private void MarkSelfClipboardWrite()
+    {
+        _clipboardChangeToken++;                // 旧防抖发送作废，避免把刚收到的主机内容再发回去
+        CancelPendingFileOfferPublish();       // 旧文件发布作废，旧结果/异常不得再提示
+
+        var sequence = GetClipboardSequenceNumber();
+        _selfClipboardSequence = sequence;
+        _hasSelfClipboardSequence = sequence != 0;   // 0 不作为自写标记，避免永久屏蔽后续复制
+    }
+
+    private bool IsSelfClipboardWrite()
+    {
+        if (!_hasSelfClipboardSequence || _selfClipboardSequence == 0)
+        {
+            return false;
+        }
+
+        return GetClipboardSequenceNumber() == _selfClipboardSequence;
+    }
+
+    /// <summary>按当前状态（空闲 / 发布后短期加速 / 分块仍在处理）调整轮询间隔。</summary>
+    private void UpdateClipboardPollTimer()
+    {
+        if (_closed || _clipboardTimer is null)
+        {
+            return;
+        }
+
+        var interval = TimeSpan.FromMilliseconds(
+            _clipboardPollPolicy.IntervalMs(Environment.TickCount64, _chunkDispatcher.IsBusy));
+        if (_clipboardTimer.Interval != interval)
+        {
+            _clipboardTimer.Interval = interval;
+        }
+    }
+
     private void Clipboard_ContentChanged(object? sender, object e)
     {
-        if (_suppressClipboardSend || _video is null)
+        if (_closed || _suppressClipboardSend || IsSelfClipboardWrite() || _video is null)
         {
             return;
         }
@@ -2555,18 +2688,24 @@ public sealed partial class StreamWindow : Window
     private async Task DebouncedSendClipboardAsync(int token)
     {
         await Task.Delay(150);
-        if (token != _clipboardChangeToken)
+        if (_closed || token != _clipboardChangeToken)
         {
             return;
         }
 
-        await SendLocalClipboardAsync();
+        await SendLocalClipboardAsync(token);
     }
 
-    private async Task SendLocalClipboardAsync()
+    private async Task SendLocalClipboardAsync(int? expectedToken = null)
     {
+        var token = expectedToken ?? _clipboardChangeToken;
         try
         {
+            if (_closed || token != _clipboardChangeToken)
+            {
+                return;
+            }
+
             var content = Clipboard.GetContent();
             if (content is null)
             {
@@ -2578,12 +2717,17 @@ public sealed partial class StreamWindow : Window
             if (_settings.ClipboardImageSync && content.Contains(StandardDataFormats.Bitmap))
             {
                 var png = await EncodeClipboardImagePngAsync(content);
+                if (_closed || token != _clipboardChangeToken)
+                {
+                    return;
+                }
+
                 if (png is { Length: > 0 })
                 {
                     if (png.Length > 65000)
                     {
                         // 超过控制帧上限：先传 HTTPS blob，再发 kind=3 引用
-                        await UploadClipboardImageAsync(png);
+                        await UploadClipboardImageAsync(png, token);
                     }
                     else
                     {
@@ -2600,6 +2744,11 @@ public sealed partial class StreamWindow : Window
             }
 
             var text = await content.GetTextAsync();
+            if (_closed || token != _clipboardChangeToken)
+            {
+                return;
+            }
+
             if (string.IsNullOrEmpty(text) || text == _lastClipboardText)
             {
                 return;
@@ -2641,13 +2790,26 @@ public sealed partial class StreamWindow : Window
         }
     }
 
-    /// <summary>把主机推来的 PNG 写进系统剪贴板。</summary>
-    private async Task SetClipboardImageAsync(byte[] png)
+    /// <summary>把主机推来的 PNG 写进系统剪贴板；序号过期或已关窗时不写入。</summary>
+    private Task<bool> SetClipboardImageAsync(byte[] png)
+        => SetClipboardImageAsync(png, _clipboardChangeToken);
+
+    private async Task<bool> SetClipboardImageAsync(byte[] png, int token)
     {
+        if (_closed || token != _clipboardChangeToken)
+        {
+            return false;
+        }
+
         try
         {
             var stream = new InMemoryRandomAccessStream();
             await stream.WriteAsync(png.AsBuffer());
+            if (_closed || token != _clipboardChangeToken)
+            {
+                return false;
+            }
+
             stream.Seek(0);
 
             var package = new DataPackage();
@@ -2657,22 +2819,31 @@ public sealed partial class StreamWindow : Window
             try
             {
                 Clipboard.SetContent(package);
+                MarkSelfClipboardWrite();
             }
             finally
             {
-                DispatcherQueue.TryEnqueue(() => _suppressClipboardSend = false);
+                _suppressClipboardSend = false;
             }
+            return true;
         }
         catch
         {
+            return false;
         }
     }
 
     /// <summary>大图：先 POST 到主机的 /api/v1/clipboard/blob，再发 kind=3 引用。</summary>
-    private async Task UploadClipboardImageAsync(byte[] png)
+    private async Task UploadClipboardImageAsync(byte[] png, int? expectedToken = null)
     {
+        var token = expectedToken ?? _clipboardChangeToken;
         try
         {
+            if (_closed || token != _clipboardChangeToken)
+            {
+                return;
+            }
+
             var cert = CredStore.CrtPath;
             var key = CredStore.KeyPath;
             var host = _host;
@@ -2682,6 +2853,10 @@ public sealed partial class StreamWindow : Window
                 var ok = NativeTls.TryUploadBlob(host, _settings.HostPort - 5, "image/png", png, cert, key, out var blobId, out var err);
                 return ok ? (Id: blobId, Error: string.Empty) : (Id: string.Empty, Error: err);
             });
+            if (_closed || token != _clipboardChangeToken)
+            {
+                return;
+            }
 
             if (string.IsNullOrEmpty(id))
             {
@@ -2702,6 +2877,7 @@ public sealed partial class StreamWindow : Window
     /// <summary>收到 kind=3 引用：按 id 从 HTTPS blob 下载，图片就写进系统剪贴板。</summary>
     private async Task DownloadClipboardRefAsync(string json)
     {
+        var token = _clipboardChangeToken;
         try
         {
             var id = NativeTls.ExtractJsonString(json, "id");
@@ -2721,6 +2897,10 @@ public sealed partial class StreamWindow : Window
                 var ok = NativeTls.TryDownloadBlob(host, _settings.HostPort - 5, id, cert, key, out var data, out var err);
                 return ok ? (Bytes: data, Error: string.Empty) : (Bytes: Array.Empty<byte>(), Error: err);
             });
+            if (_closed || token != _clipboardChangeToken)
+            {
+                return;
+            }
 
             if (bytes.Length == 0)
             {
@@ -2735,8 +2915,10 @@ public sealed partial class StreamWindow : Window
                     return;
                 }
 
-                await SetClipboardImageAsync(bytes);
-                ChildDiag($"clipboard ← host image {bytes.Length} bytes (blob id={id})");
+                if (await SetClipboardImageAsync(bytes, token))
+                {
+                    ChildDiag($"clipboard ← host image {bytes.Length} bytes (blob id={id})");
+                }
                 return;
             }
 
@@ -2750,98 +2932,129 @@ public sealed partial class StreamWindow : Window
 
     private async void PollHostClipboard()
     {
+        if (_closed || _clipboardPollBusy)
+        {
+            return;
+        }
+
+        _clipboardPollBusy = true;
         try
         {
-            var item = _video.PollClipboard();
-            if (item is null)
+            // 空闲时一次只取一包；发布后短期或分块活动时按策略在有界批量内取队列。
+            for (var i = 0; i < ClipboardPollPolicy.MaxItemsPerPoll; i++)
             {
-                return;
-            }
-
-            var (kind, payload) = item.Value;
-            if (payload.Length == 0)
-            {
-                return;
-            }
-
-            if (kind == 2)
-            {
-                // PNG 图片：设置里关掉就直接丢掉
-                if (!_settings.ClipboardImageSync)
+                if (_closed || _video is null)
                 {
-                    return;
+                    break;
                 }
 
-                await SetClipboardImageAsync(payload);
-                ChildDiag($"clipboard ← host image {payload.Length} bytes");
-                return;
-            }
-            if (kind == 3)
-            {
-                // 图片/文件各自的开关在 DownloadClipboardRefAsync 里按 mime 判断
-                await DownloadClipboardRefAsync(System.Text.Encoding.UTF8.GetString(payload));
-                return;
-            }
-            if (kind == 4)
-            {
-                // 主机复制的文件（offer）：放进剪贴板，粘贴时才传输。
-                // 期间抑制剪贴板监听，避免把主机推来的列表又当成"本地复制"发回去（回环）
-                _suppressFileOfferUntil = DateTime.UtcNow.AddSeconds(4);
-                _ = ReceiveHostFilesAsync(System.Text.Encoding.UTF8.GetString(payload));
-                return;
-            }
-            if (kind == 5)
-            {
-                // 主机粘贴了我们在客户端复制的文件：按 offset 读本地文件并 POST 回去
-                var request = System.Text.Encoding.UTF8.GetString(payload);
-                var host = _host;
-                var httpsPort = _settings.HostPort - 5;
-                _ = Task.Run(() => HostFileOffer.HandleChunkRequest(request, host, httpsPort));
-                return;
-            }
+                var now = Environment.TickCount64;
+                var chunkBusy = _chunkDispatcher.IsBusy;
+                if (i >= _clipboardPollPolicy.BatchLimit(now, chunkBusy) || _chunkDispatcher.IsFull)
+                {
+                    break;
+                }
 
-            if (kind != 1)
-            {
-                return;
-            }
+                var item = _video.PollClipboard();
+                if (item is null)
+                {
+                    break;
+                }
 
-            var text = System.Text.Encoding.UTF8.GetString(payload);
-            if (string.IsNullOrEmpty(text) || text == _lastClipboardText)
-            {
-                return;
-            }
+                var (kind, payload) = item.Value;
+                if (payload.Length == 0)
+                {
+                    continue;
+                }
 
-            _lastClipboardText = text;
+                if (kind == 2)
+                {
+                    // PNG 图片：设置里关掉就直接丢掉
+                    if (!_settings.ClipboardImageSync)
+                    {
+                        continue;
+                    }
 
-            // 写系统剪贴板：期间抑制回发，避免"主机→本地→又发回主机"的回声
-            _suppressClipboardSend = true;
-            try
-            {
-                var package = new DataPackage();
-                package.SetText(text);
-                Clipboard.SetContent(package);
-            }
-            finally
-            {
-                DispatcherQueue.TryEnqueue(() => _suppressClipboardSend = false);
-            }
+                    if (await SetClipboardImageAsync(payload))
+                    {
+                        ChildDiag($"clipboard ← host image {payload.Length} bytes");
+                    }
+                    continue;
+                }
+                if (kind == 3)
+                {
+                    // 图片/文件各自的开关在 DownloadClipboardRefAsync 里按 mime 判断
+                    await DownloadClipboardRefAsync(System.Text.Encoding.UTF8.GetString(payload));
+                    continue;
+                }
+                if (kind == 4)
+                {
+                    // 主机复制的文件（offer）：放进剪贴板，粘贴时才传输。
+                    // 写入后的剪贴板序号在 ReceiveHostFilesAsync 里登记，只忽略本次自写回声，不设全局时间窗。
+                    _ = ReceiveHostFilesAsync(System.Text.Encoding.UTF8.GetString(payload));
+                    continue;
+                }
+                if (kind == 5)
+                {
+                    // 主机粘贴了我们在客户端复制的文件：按 offset 读本地文件并 POST 回去。
+                    // 立即转入快速轮询，并在本轮有界批量里继续取后续分块；I/O 交给有界后台工作循环。
+                    now = Environment.TickCount64;
+                    _clipboardPollPolicy.OnChunkObserved(now);
+                    var request = System.Text.Encoding.UTF8.GetString(payload);
+                    var host = _host;
+                    var httpsPort = _settings.HostPort - 5;
+                    if (!_chunkDispatcher.TryEnqueue(request, host, httpsPort))
+                    {
+                        ChildDiag("clipboard ← host chunk 队列已满，暂停取队列");
+                        break;
+                    }
 
-            ChildDiag($"clipboard ← host {text.Length} chars");
+                    continue;
+                }
+
+                if (kind != 1)
+                {
+                    continue;
+                }
+
+                var text = System.Text.Encoding.UTF8.GetString(payload);
+                if (string.IsNullOrEmpty(text) || text == _lastClipboardText)
+                {
+                    continue;
+                }
+
+                _lastClipboardText = text;
+
+                // 写系统剪贴板：期间抑制回发，避免"主机→本地→又发回主机"的回声
+                _suppressClipboardSend = true;
+                try
+                {
+                    var package = new DataPackage();
+                    package.SetText(text);
+                    Clipboard.SetContent(package);
+                    MarkSelfClipboardWrite();
+                }
+                finally
+                {
+                    _suppressClipboardSend = false;
+                }
+
+                ChildDiag($"clipboard ← host {text.Length} chars");
+            }
         }
         catch
         {
         }
+        finally
+        {
+            _clipboardPollBusy = false;
+            UpdateClipboardPollTimer();
+        }
     }
 
 
-    private bool _fileTransferBusy;
-
-    /// <summary>
-    /// 主机通过剪贴板帧 kind=4 推来的文件 offer：解析 → 下载到
-    /// 下载\Moonlight For PC\&lt;主机&gt;-&lt;时间&gt;，进度用画面内 toast 提示。
-    /// 协议见 foundation-sunshine src/file_transfer/file_transfer.h。
-    /// </summary>
-    private DateTime _suppressFileOfferUntil = DateTime.MinValue;
+    private CancellationTokenSource? _fileOfferPublishCts;
+    private int _fileOfferPublishVersion;
 
     /// <summary>
     /// 本地剪贴板里出现文件时，把列表发给主机（剪贴板帧 kind=4，客户端→主机方向）。
@@ -2849,46 +3062,155 @@ public sealed partial class StreamWindow : Window
     /// </summary>
     private async void OnClipboardContentChanged(object? sender, object e)
     {
+        var version = -1;
+        var readingLocal = false;
         try
         {
-            if (_closed || _suppressClipboardSend || DateTime.UtcNow < _suppressFileOfferUntil)
+            if (_closed || _suppressClipboardSend || IsSelfClipboardWrite())
             {
                 return;
             }
 
+            CancelPendingFileOfferPublish();
+            version = _fileOfferPublishVersion;
+
+            readingLocal = true;
             var content = Clipboard.GetContent();
             if (content is null || !content.Contains(StandardDataFormats.StorageItems))
             {
+                readingLocal = false;
                 return;
             }
 
+            // 本地复制了文件：推进序号令牌，使仍在进行的接收写入和旧防抖发送全部过期。
+            // （普通图文复制由 Clipboard_ContentChanged 推进令牌，这里不能重复推进，否则会作废其防抖任务。）
+            _clipboardChangeToken++;
             var items = await content.GetStorageItemsAsync();
+            readingLocal = false;
+            if (_closed || version != _fileOfferPublishVersion)
+            {
+                return;
+            }
+
             if (items is null || items.Count == 0)
             {
+                ShowFileOfferFailure(HostFileOffer.PublishStatus.Empty, _settings.FileTransferMaxMb);
                 return;
             }
 
-            HostFileOffer.Logger ??= ChildDiag;
-            HostFileOffer.MaxTotalBytes = _settings.FileTransferMaxMb <= 0
-                ? 0
-                : (long)_settings.FileTransferMaxMb * 1024 * 1024;
-            var ok = await HostFileOffer.PublishAsync(items);
-            ChildDiag($"file offer → host ok={ok} items={items.Count}");
-            if (ok)
+            var cts = new CancellationTokenSource();
+            _fileOfferPublishCts = cts;
+            try
             {
-                if (_settings.FileTransferNotifySuccess)
+                HostFileOffer.Logger ??= ChildDiag;
+                var maxMb = _settings.FileTransferMaxMb;
+                var maxTotalBytes = maxMb <= 0 ? 0 : (long)maxMb * 1024 * 1024;
+                var result = await HostFileOffer.PublishAsync(items, maxTotalBytes, cts.Token);
+                if (_closed || version != _fileOfferPublishVersion || cts.IsCancellationRequested)
                 {
-                    _video.SetToast($"客户端成功复制{items.Count}个文件，粘贴时开始传输", 3000);
+                    return;
                 }
+
+                ChildDiag($"file offer → host status={result.Status} files={result.FileCount} items={items.Count}");
+                ShowFileOfferResult(result, maxMb);
             }
-            else if (_settings.FileTransferMaxMb > 0)
+            finally
             {
-                _video.SetToast($"文件大小超过设定值（{_settings.FileTransferMaxMb}MB），将不会复制", 5000);
+                if (ReferenceEquals(_fileOfferPublishCts, cts))
+                {
+                    _fileOfferPublishCts = null;
+                }
+
+                cts.Dispose();
             }
+        }
+        catch (OperationCanceledException)
+        {
+            // 被更新的本地复制或关窗取消：旧发布作废，不提示失败。
         }
         catch (Exception ex)
         {
-            ChildDiag($"file offer：监听异常 {ex.Message}");
+            if (!_closed && (version < 0 || version == _fileOfferPublishVersion))
+            {
+                ChildDiag($"file offer：监听异常 {ex.GetType().Name}");
+                ShowFileOfferFailure(
+                    readingLocal ? HostFileOffer.PublishStatus.Unavailable : HostFileOffer.PublishStatus.SendFailed,
+                    _settings.FileTransferMaxMb);
+            }
+        }
+    }
+
+    /// <summary>取消仍在进行的旧文件发布；由新复制或关窗触发，旧调用自行收尾并释放令牌源。</summary>
+    private void CancelPendingFileOfferPublish()
+    {
+        _fileOfferPublishVersion++;
+        var cts = _fileOfferPublishCts;
+        _fileOfferPublishCts = null;
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    /// <summary>发布结果提示：成功只按实际可待粘贴的 FileCount 计数；失败提示不受大小限制或成功提示开关影响。</summary>
+    private void ShowFileOfferResult(HostFileOffer.PublishResult result, int maxMb)
+    {
+        if (result.Status == HostFileOffer.PublishStatus.Success && result.FileCount > 0)
+        {
+            _clipboardPollPolicy.OnPublishSent(Environment.TickCount64);
+            UpdateClipboardPollTimer();
+            if (_settings.FileTransferNotifySuccess)
+            {
+                _video?.SetToast($"客户端已准备{result.FileCount}个文件，粘贴时开始传输", 3000);
+            }
+
+            return;
+        }
+
+        if (result.Status == HostFileOffer.PublishStatus.Success)
+        {
+            ShowFileOfferFailure(HostFileOffer.PublishStatus.SendFailed, maxMb);
+            return;
+        }
+
+        ShowFileOfferFailure(result.Status, maxMb);
+    }
+
+    private void ShowFileOfferFailure(HostFileOffer.PublishStatus status, int maxMb)
+    {
+        var video = _video;
+        if (video is null)
+        {
+            return;
+        }
+
+        switch (status)
+        {
+            case HostFileOffer.PublishStatus.Empty:
+                video.SetToast("所选内容没有可发送文件，请选择非空文件夹或文件后重试", 5000);
+                break;
+            case HostFileOffer.PublishStatus.Unavailable:
+                video.SetToast("有文件或文件夹无法读取，请确认路径与读取权限后重试", 6000);
+                break;
+            case HostFileOffer.PublishStatus.Duplicate:
+                video.SetToast("存在同名文件或文件夹，请改名或分开复制后重试", 6000);
+                break;
+            case HostFileOffer.PublishStatus.TooLarge:
+                video.SetToast($"文件总大小超过设定值（{maxMb}MB），请减少文件或调高限制后重试", 6000);
+                break;
+            case HostFileOffer.PublishStatus.ManifestTooLarge:
+                video.SetToast("文件清单过长，请减少文件数量或拆分文件夹后重试", 6000);
+                break;
+            case HostFileOffer.PublishStatus.SendFailed:
+            default:
+                video.SetToast("发送文件列表失败，请确认仍连接主机后重试", 5000);
+                break;
         }
     }
 
@@ -2900,62 +3222,36 @@ public sealed partial class StreamWindow : Window
     /// </summary>
     private Task ReceiveHostFilesAsync(string json)
     {
+        FileTransfer.Logger ??= ChildDiag;
         if (!FileTransfer.TryParseOffer(json, out var offer, out var parseError))
         {
             ChildDiag($"file transfer：offer 解析失败（{parseError}）");
+            _video?.SetToast("文件清单无效，请让主机重新复制", 5000);
             return Task.CompletedTask;
         }
 
         try
         {
-            // 大小上限：超过设置值（默认 1 GB）整批忽略。大文件要传完才能粘贴，
-            // 临时目录也吃不消，直接丢弃 + 提示比默默占满磁盘更可控。
+            // 大小上限：超过设置值（默认 1 GB）整批忽略。TotalSize 已由清单校验保证与文件总和一致。
             var maxMb = _settings.FileTransferMaxMb;
             if (maxMb > 0)
             {
-                long total = offer.TotalSize;
-                if (total <= 0)
-                {
-                    foreach (var f in offer.Files)
-                    {
-                        total += f.Size;
-                    }
-                }
-
                 var limit = (long)maxMb * 1024 * 1024;
-                if (total > limit)
+                if (offer.TotalSize > limit)
                 {
-                    ChildDiag($"file transfer：忽略 offer id={offer.Id[..8]}… 大小 {total} 字节，" +
+                    ChildDiag($"file transfer：忽略 offer 大小 {offer.TotalSize} 字节，" +
                               $"超过上限 {maxMb} MB");
-                    _video.SetToast($"文件大小超过设定值（{maxMb}MB），将不会复制", 6000);
+                    _video?.SetToast($"文件大小超过设定值（{maxMb}MB），将不会复制", 6000);
                     return Task.CompletedTask;
                 }
             }
 
-            // 相对路径 → offer 索引（目录条目也要登记，粘贴时按原文件夹树还原）
-            var indexByRel = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            var clipboardItems = new List<(string RelPath, bool IsDir)>();
-            var fileCount = 0;
-
-            for (var i = 0; i < offer.Files.Count; i++)
+            // 清单已由 FileTransfer.TryParseOffer 严格校验：按原顺序逐项登记，不跳过、不重新索引。
+            var files = offer.FileCount;
+            if (files == 0)
             {
-                var entry = offer.Files[i];
-                var rel = entry.Path.Replace('\\', '/').Trim('/');
-                if (rel.Length == 0 || !indexByRel.TryAdd(rel, i))
-                {
-                    continue;
-                }
-
-                clipboardItems.Add((rel, entry.Dir));
-                if (!entry.Dir)
-                {
-                    fileCount++;
-                }
-            }
-
-            if (fileCount == 0)
-            {
-                ChildDiag("file transfer：offer 里没有可粘贴的文件");
+                ChildDiag("file transfer：offer 仅包含目录，没有可粘贴的文件");
+                _video?.SetToast("没有可粘贴的文件，请让主机选择文件后重试", 5000);
                 return Task.CompletedTask;
             }
 
@@ -2966,43 +3262,52 @@ public sealed partial class StreamWindow : Window
             var host = _host;
             var httpsPort = _settings.HostPort - 5;
             var notify = _settings.FileTransferNotifySuccess;
-            var files = fileCount;
 
             var clipboard = new WindowsVirtualClipboard();
-            foreach (var (rel, isDir) in clipboardItems)
+            for (var i = 0; i < offer.Files.Count; i++)
             {
-                if (!indexByRel.TryGetValue(rel, out var idx))
-                {
-                    continue;
-                }
-
-                var entry = offer.Files[idx];
+                var entry = offer.Files[i];
                 if (entry.Dir)
                 {
-                    clipboard.Add(rel, 0, true);
-                    continue;
+                    clipboard.Add(entry.Path, 0, true);
                 }
-
-                var fileIndex = idx;
-                var fileSize = entry.Size;
-                clipboard.Add(rel, fileSize, false, null, () => new HostDownloadStream(
-                    host,
-                    httpsPort,
-                    $"/api/v1/file-transfer/{offer.Id}/{fileIndex}",
-                    fileSize));
+                else
+                {
+                    var fileIndex = i;
+                    var fileSize = entry.Size;
+                    clipboard.Add(entry.Path, fileSize, false, null, () => new HostDownloadStream(
+                        host,
+                        httpsPort,
+                        $"/api/v1/file-transfer/{offer.Id}/{fileIndex}",
+                        fileSize));
+                }
             }
 
-            ChildDiag($"file transfer：虚拟剪贴板 entries={clipboardItems.Count} files={files}");
-            var hr = clipboard.Publish();
+            ChildDiag($"file transfer：虚拟剪贴板 entries={offer.Files.Count} files={files}");
+            var hr = 0;
+            // 同步发布期间防重入；成功后登记剪贴板序号，异步回声按序号精确忽略（与 notify 无关）。
+            _suppressClipboardSend = true;
+            try
+            {
+                hr = clipboard.Publish();
+                if (hr == 0)
+                {
+                    MarkSelfClipboardWrite();
+                }
+            }
+            finally
+            {
+                _suppressClipboardSend = false;
+            }
 
             if (hr != 0)
             {
                 ChildDiag($"file transfer：虚拟剪贴板失败（hr=0x{hr:X8}）");
-                _video.SetToast("放入剪贴板失败，请复制文件后重试", 5000);
+                _video?.SetToast("放入剪贴板失败，请复制文件后重试", 5000);
             }
             else if (notify)
             {
-                _video.SetToast($"主机端成功复制{files}个文件，粘贴时开始传输", 5000);
+                _video?.SetToast($"主机端已准备{files}个文件，粘贴时开始传输", 5000);
             }
 
 
@@ -3011,8 +3316,8 @@ public sealed partial class StreamWindow : Window
         }
         catch (Exception ex)
         {
-            ChildDiag($"file transfer：放剪贴板异常 {ex.Message}");
-            _video.SetToast("接收文件信息失败：" + ex.Message, 5000);
+            ChildDiag($"file transfer：放剪贴板异常 {ex.GetType().Name}");
+            _video?.SetToast("放入剪贴板失败，请复制文件后重试", 5000);
         }
 
         return Task.CompletedTask;
@@ -3223,7 +3528,7 @@ public sealed partial class StreamWindow : Window
 
             // 材质也要在显示前下发：原生窗口会等在 DWM 材质和视频子窗口就绪后才首次显示。
             video.SetBackdrop(_settings.BackdropKind);
-            var rc2 = video.CreateStreamWindow($"Moonlight 串流 - {_host}", winW, winH);
+            var rc2 = video.CreateStreamWindow($"{App.ProductName} {Locale.T("串流")} - {_host}", winW, winH);
             ChildDiag($"CreateStreamWindow rc={rc2}");
 
             if (rc2 == 0)
@@ -3305,7 +3610,7 @@ public sealed partial class StreamWindow : Window
             }
 
             var hint = _sessionHdrMode != 0
-                ? "\n如果启用了 HDR，可在设置中关闭 HDR 后重试。"
+                ? "\n" + Locale.T("如果启用了 HDR，可在设置中关闭 HDR 后重试。")
                 : string.Empty;
             video.ShowWindowError("连接超时", "20 秒内没有收到视频画面，请检查主机是否在线或换一台试试。" + hint);
             Close();
@@ -3343,7 +3648,10 @@ public sealed partial class StreamWindow : Window
                     if (!_handshakeComplete)
                     {
                         _handshakeComplete = true;
-                        _video.SetWindowStatus("已连接，正在等待首帧…");
+                        _nativeWaitRaw = "已连接，正在等待首帧…";
+                        _nativeWaitFromStage = false;
+                        _nativeWaitHdrHint = false;
+                        _video.SetWindowStatus(Locale.T(_nativeWaitRaw));
                         ChildDiag($"startup: handshake elapsed={Environment.TickCount64 - _sessionStartTick}ms decoded={_video.DecodedFrames}");
                     }
                     return;
@@ -3360,7 +3668,10 @@ public sealed partial class StreamWindow : Window
                 // 只显示"正在建立"阶段的真实进度；idle/stopped 之类的占位不要刷到遮罩上
                 if (state == 1 && !string.IsNullOrWhiteSpace(stage) && stage != "idle")
                 {
-                    _video.SetWindowStatus(stage);
+                    _nativeWaitRaw = stage;
+                    _nativeWaitFromStage = true;
+                    _nativeWaitHdrHint = false;
+                    _video.SetWindowStatus(StreamTextLocalizer.Stage(stage));
                 }
 
                 if (state == -1)
@@ -3370,9 +3681,12 @@ public sealed partial class StreamWindow : Window
                     // 不自动降级/重拉：保留原阶段错误，仅给出手动切 SDR 的保守建议；
                     // 未出帧时由总超时提示收尾（看门狗仍按现有普通重连规则处理明确网络分类）。
                     var hint = _sessionHdrMode != 0
-                        ? "（如已启用 HDR，可在设置中关闭 HDR 后重试）"
+                        ? HdrRetryHint
                         : string.Empty;
-                    _video.SetWindowStatus(stage + hint);
+                    _nativeWaitRaw = stage;
+                    _nativeWaitFromStage = true;
+                    _nativeWaitHdrHint = _sessionHdrMode != 0;
+                    _video.SetWindowStatus(StreamTextLocalizer.Stage(stage) + Locale.T(hint));
                 }
             }
             catch
@@ -3420,9 +3734,13 @@ public sealed partial class StreamWindow : Window
             _sessionStartTick = Environment.TickCount64;
             ChildDiag($"startup: StartStream rc={rc} decoded={video.DecodedFrames} codec={_settings.Codec}");
             video.SetVideoAspect(_settings.Width, _settings.Height);
-            video.SetWindowStatus(rc == 0
+            var initialStatus = rc == 0
                 ? "正在建立视频会话…"
-                : $"启动失败：MS_Start 返回 {rc}");
+                : $"启动失败：MS_Start 返回 {rc}";
+            _nativeWaitRaw = initialStatus;
+            _nativeWaitFromStage = false;
+            _nativeWaitHdrHint = false;
+            video.SetWindowStatus(Locale.T(initialStatus));
             StartConnectTimeout();
             StartStagePolling();
         }
@@ -3479,6 +3797,15 @@ public sealed partial class StreamWindow : Window
             return;
         }
 
+        // Win32 串流时前台是原生 SUI 窗口，WinUI 的 Activated/LostFocus 收不到；
+        // 每拍核对真实前台，一旦失焦就把本会话已转发仍按下的键和鼠标键抬起（未锁指针时也生效）。
+        // 只走 ReleaseAllInput（释放两个已按集合、清指针跟踪），不碰锁定/游戏菜单/重连等其它状态。
+        if (!IsStreamForeground() &&
+            (_keysDown.Count > 0 || _mouseButtonsDownAsSent.Count > 0 || _pointerTracking))
+        {
+            ReleaseAllInput();
+        }
+
         if (_useWin32Stream && _childVideoCreated && video.IsStreamWindowClosed())
         {
             Close();  // Closed 等待正在执行的原生操作后统一销毁窗口。
@@ -3495,6 +3822,8 @@ public sealed partial class StreamWindow : Window
             _firstFrameShown = true;
             _lostBeforeFirstFrame = false;
             _wasConnected = true;
+            _nativeWaitRaw = null;
+            _nativeWaitHdrHint = false;
             _stageTimer?.Stop();
             _connectTimeoutTimer?.Stop();
             ChildDiag($"startup: 首帧 decoded={video.DecodedFrames} packets={stats.Packets} elapsed={Environment.TickCount64 - _sessionStartTick}ms");
@@ -3523,15 +3852,13 @@ public sealed partial class StreamWindow : Window
         var p = _video.GetPerf();
         PerfFps.Text = $"{p.Fps:F0} fps";
 
-        var decoder = _video.DecoderInfo;
         var (_, perfHw) = _video.GetVideoInfo();
         var perfAccel = perfHw ? "GPU" : "CPU";
-        PerfCodec.Text = p.EncodeMs > 0
-            ? $"{decoder} ({perfAccel}) · 编解码 {p.EncodeMs:F1} / {p.DecodeMs:F1} ms · 帧延迟 {p.FrameLatencyMs:F1} ms"
-            : $"{decoder} ({perfAccel}) · 编解码 — / {p.DecodeMs:F1} ms · 帧延迟 {p.FrameLatencyMs:F1} ms";
+        var encode = p.EncodeMs > 0 ? p.EncodeMs.ToString("F1") : "—";
+        PerfCodec.Text = $"{StreamTextLocalizer.Decoder(_video.DecoderInfo)} ({perfAccel}) · {StreamTextLocalizer.HudLabel("编解码")} {encode} / {p.DecodeMs:F1} ms · {StreamTextLocalizer.HudLabel("帧延迟")} {p.FrameLatencyMs:F1} ms";
 
-        PerfRtt.Text = $"网络 {p.RttMs:F1} ms";
-        PerfLoss.Text = $"丢包 {p.LossPercent:F1}%";
+        PerfRtt.Text = $"{StreamTextLocalizer.HudLabel("网络")} {p.RttMs:F1} ms";
+        PerfLoss.Text = $"{StreamTextLocalizer.HudLabel("丢包")} {p.LossPercent:F1}%";
         PerfBitrate.Text = $"{p.BitrateKbps / 1000.0:F1} Mbps";
 
         if (_useChildVideo)
@@ -3578,12 +3905,12 @@ public sealed partial class StreamWindow : Window
                 var codecName = vc switch { 1 => "H264", 2 => "HEVC", 3 => "AV1", 4 => "PyroWave", _ => _settings.Codec == 2 ? "HEVC" : _settings.Codec == 1 ? "H264" : "AV1" };
                 // HDR 内容：解码器后面带上传输函数（HEVC HLG (GPU) / HEVC HDR10 (GPU)），SDR 不加
                 var hdrName = _video.GetHdrFormat() switch { 1 => "HDR10 ", 2 => "HLG ", 3 => "SDR10 ", _ => "" };
-                hudParts.Add($"{codecName} {hdrName}({(hw ? "GPU" : "CPU")})");
+                hudParts.Add(StreamTextLocalizer.Decoder($"{codecName} {hdrName}({(hw ? "GPU" : "CPU")})"));
             }
-            if ((_settings.OverlayItems & 4) != 0) { hudParts.Add($"编码/解码：{p.EncodeMs:F1} ms/{p.DecodeMs:F1} ms"); }
-            if ((_settings.OverlayItems & 4) != 0) { hudParts.Add($"帧延迟：{p.FrameLatencyMs:F1} ms"); }
-            if ((_settings.OverlayItems & 8) != 0) { hudParts.Add($"网络：{p.RttMs:F1} ms"); }
-            if ((_settings.OverlayItems & 16) != 0) { hudParts.Add($"丢包：{p.LossPercent:F1}%"); }
+            if ((_settings.OverlayItems & 4) != 0) { hudParts.Add(StreamTextLocalizer.HudLabel("编解码") + $"{p.EncodeMs:F1} ms/{p.DecodeMs:F1} ms"); }
+            if ((_settings.OverlayItems & 4) != 0) { hudParts.Add(StreamTextLocalizer.HudLabel("帧延迟") + $"{p.FrameLatencyMs:F1} ms"); }
+            if ((_settings.OverlayItems & 8) != 0) { hudParts.Add(StreamTextLocalizer.HudLabel("网络") + $"{p.RttMs:F1} ms"); }
+            if ((_settings.OverlayItems & 16) != 0) { hudParts.Add(StreamTextLocalizer.HudLabel("丢包") + $"{p.LossPercent:F1}%"); }
             if ((_settings.OverlayItems & 32) != 0) { hudParts.Add($"{p.BitrateKbps / 1000.0:F1} Mbps"); }
             var text = string.Join("   ", hudParts);
             // HUD 坐标用「视频窗口像素」，不是流的像素（否则齿轮会被算到窗口外面）
@@ -3624,7 +3951,7 @@ public sealed partial class StreamWindow : Window
     /// <summary>标题栏文字（也在任务栏显示）：主机 · 应用 · 分辨率@帧率。</summary>
     private void UpdateTitle()
     {
-        Title = $"Moonlight 串流 - {_host} · {_appTitle ?? "Desktop"}  {_settings.Width}×{_settings.Height}@{_settings.Fps}";
+        Title = $"{App.ProductName} {Locale.T("串流")} - {_host} · {_appTitle ?? "Desktop"}  {_settings.Width}×{_settings.Height}@{_settings.Fps}";
 
         if (TitleText is not null)
         {
@@ -3844,7 +4171,7 @@ public sealed partial class StreamWindow : Window
                     1 => "H.264",
                     2 => "HEVC",
                     3 => "AV1",
-                    _ => "自动",
+                    _ => Locale.T("自动"),
                 };
                 StreamText.Text = rc == 0
                     ? $"连接 {_host} · {_appTitle ?? "appid " + _appId}（{_settings.Width}×{_settings.Height}@{_settings.Fps}，{_settings.BitrateKbps / 1000.0:F0} Mbps，编码 {codecName}）…"
@@ -3874,6 +4201,7 @@ public sealed partial class StreamWindow : Window
 
     private void HideStatus()
     {
+        _xamlWaitStage = null;
         StatusOverlay.Visibility = Visibility.Collapsed;
         ConnectRing.IsActive = false;
     }
@@ -3984,6 +4312,9 @@ public sealed partial class StreamWindow : Window
         _stageTimer = null;
         ExitPointerLock("stream overlay");
         _overlayVisible = true;
+        _nativeWaitRaw = null;
+        _nativeWaitHdrHint = false;
+        _xamlWaitStage = null;
         ReconnectText.Text = text;
         ReconnectSubText.Text = subText;
         ReconnectRing.IsActive = true;
@@ -3995,7 +4326,7 @@ public sealed partial class StreamWindow : Window
         {
             // 纯 Win32 串流窗口：用原生 layered 遮罩窗口（SUI_SetStatus），
             // WinUI 窗口保持隐藏，不会多出一个窗口
-            var nativeText = string.IsNullOrWhiteSpace(subText) ? text : text + "\n" + subText;
+            var nativeText = string.IsNullOrWhiteSpace(subText) ? ReconnectText.Text : ReconnectText.Text + "\n" + ReconnectSubText.Text;
             _video?.SetWindowStatus(nativeText);
             ChildDiag($"overlay show(native): {nativeText}");
             return;
@@ -4008,6 +4339,9 @@ public sealed partial class StreamWindow : Window
     private void HideReconnectOverlay()
     {
         _overlayVisible = false;
+        _nativeWaitRaw = null;
+        _nativeWaitHdrHint = false;
+        _xamlWaitStage = null;
         ReconnectOverlay.Visibility = Visibility.Collapsed;
         ReconnectRing.IsActive = false;
 
@@ -4167,12 +4501,12 @@ public sealed partial class StreamWindow : Window
 
             if (streamState != 0)
             {
-                var (packets, bytes, _) = _video.StreamStats();
-                var (rate, channels, played, underruns) = _video.AudioStats();
-                var audioText = channels > 0
-                    ? $"音频 {rate / 1000.0:F1}k/{channels}ch 已播 {played / (double)Math.Max(1, rate):F1}s 欠载 {underruns}"
-                    : "音频未就绪";
-                StreamText.Text = $"{streamStage}（{packets} 包 / {bytes / 1048576.0:F1} MB · {audioText}）";
+                if (!_useWin32Stream && StatusOverlay.Visibility == Visibility.Visible && !_overlayVisible &&
+                    !_reconnecting && !_restarting && !_firstFrameShown)
+                {
+                    _xamlWaitStage = streamStage;
+                }
+                ShowXamlStageLine(streamStage);
             }
 
             RunSelfTest();
@@ -4793,8 +5127,11 @@ public sealed partial class StreamWindow : Window
         }
 
         var vk = (int)e.Key;
-        _keysDown.Remove(vk);
-        _video.SendKey(vk, false);
+        // 只抬起本会话确实转发过按下的键：重复抬起可能误松开主机上其它来源仍按住的键。
+        if (_keysDown.Remove(vk))
+        {
+            _video.SendKey(vk, false);
+        }
 
         e.Handled = true;
     }
@@ -4803,6 +5140,9 @@ public sealed partial class StreamWindow : Window
     private void VideoPanel_LostFocus(object sender, RoutedEventArgs e)
     {
         ExitPointerLock("lost focus");
+        // 未锁定指针时 ExitPointerLock 会直接返回（它不是输入释放入口），这里补一次；
+        // 只抬起本会话已转发的按下，空集合不发送任何事件。
+        ReleaseAllInput();
     }
 
     private void ApplyMouseOptions()

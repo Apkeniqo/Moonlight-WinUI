@@ -98,7 +98,7 @@ internal sealed class WindowsVirtualClipboard : IDataObject, IDataObjectAsyncCap
         }
         catch (Exception ex)
         {
-            Logger?.Invoke($"clipboard(virtual)：异常 {ex.Message}");
+            Logger?.Invoke($"clipboard(virtual)：异常 {ex.GetType().Name} hresult=0x{ex.HResult:X8}");
             return unchecked((int)0x80004005);
         }
     }
@@ -126,7 +126,7 @@ internal sealed class WindowsVirtualClipboard : IDataObject, IDataObjectAsyncCap
             medium.unionmember = Marshal.GetComInterfaceForObject(stream, typeof(IStream));
             medium.pUnkForRelease = null;
             Logger?.Invoke($"clipboard(virtual)：交出文件流 index={index} size={_entries[index].Size} " +
-                           $"path={_entries[index].RelPath}");
+                           $"pathLen={_entries[index].RelPath.Length}");
             return;
         }
 
@@ -338,7 +338,7 @@ internal sealed class WindowsVirtualClipboard : IDataObject, IDataObjectAsyncCap
 
                 if (i < 12)
                 {
-                    Logger?.Invoke($"clipboard(virtual)：条目#{i} name={entry.RelPath} size={entry.Size} " +
+                    Logger?.Invoke($"clipboard(virtual)：条目#{i} pathLen={entry.RelPath.Length} size={entry.Size} " +
                                    $"dir={entry.IsDir} off={header + stride * i} flags=0x{flags:X8}");
                 }
             }
@@ -372,21 +372,21 @@ internal sealed class WindowsVirtualClipboard : IDataObject, IDataObjectAsyncCap
 
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
         public string Name;
-
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
-        public string AlternateName;
     }
 
     // ---------------- IStream（从本地缓存文件读，不碰网络） ----------------
 
     [ComVisible(true)]
     [ClassInterface(ClassInterfaceType.None)]
-    private sealed class RemoteFileStream : IStream
+    private sealed class RemoteFileStream : IStream, IDisposable
     {
+        private const int JumpBufferSize = 64 * 1024;
+
         private readonly Entry _entry;
         private long _position;
+        private long _streamPos;
         private Stream? _stream;
-        private bool _eof;
+        private bool _disposed;
 
         public RemoteFileStream(Entry entry)
         {
@@ -395,92 +395,177 @@ internal sealed class WindowsVirtualClipboard : IDataObject, IDataObjectAsyncCap
 
         public void Read(byte[] buffer, int count, IntPtr read)
         {
+            if (count < 0 || count > buffer.Length)
+            {
+                throw new COMException(null, InvalidFormat);
+            }
+
+            if (_disposed)
+            {
+                throw new COMException(null, ReadFailed);
+            }
+
+            var want = (int)Math.Min(count, Math.Max(0, _entry.Size - _position));
+            var total = 0;
             try
             {
-                if (count < 0 || count > buffer.Length)
+                if (want > 0)
                 {
-                    throw new COMException(null, InvalidFormat);
-                }
-
-                var want = (int)Math.Min(count, Math.Max(0, _entry.Size - _position));
-                if (want > 0 && !_eof)
-                {
-                    var stream = EnsureStream();
-                    if (stream.CanSeek && stream.Length < _position + want)
-                    {
-                        want = (int)Math.Max(0, stream.Length - _position);
-                    }
-
-                    if (stream.CanSeek)
-                    {
-                        stream.Position = _position;
-                    }
-
-                    var total = 0;
+                    var stream = EnsurePosition(_position);
                     while (total < want)
                     {
                         var n = stream.Read(buffer, total, want - total);
                         if (n <= 0)
                         {
-                            _eof = true;
-                            break;
+                            throw new IOException("传输流提前结束");
                         }
 
                         total += n;
+                        _streamPos += n;
                     }
 
                     _position += total;
-                    want = total;
-                }
-                else
-                {
-                    want = 0;
+
+                    // 读满声明长度后立即释放底层流；后续 Seek 回绕时按需重新打开
+                    if (_position >= _entry.Size)
+                    {
+                        ReleaseStream();
+                    }
                 }
 
                 if (read != IntPtr.Zero)
                 {
-                    Marshal.WriteInt32(read, want);
+                    Marshal.WriteInt32(read, total);
                 }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                ReleaseStream();
                 throw new COMException(ex.Message, ReadFailed);
             }
         }
 
-        private Stream EnsureStream()
+        private Stream EnsurePosition(long target)
         {
-            if (_stream is not null)
+            if (_stream is not null && _streamPos == target)
             {
                 return _stream;
             }
 
+            if (_stream is not null && _stream.CanSeek)
+            {
+                if (target > _stream.Length)
+                {
+                    throw new IOException("传输流提前结束");
+                }
+
+                _stream.Position = target;
+                _streamPos = target;
+                return _stream;
+            }
+
+            // 不可定位（或位置不连续）：释放旧流，重新打开并从开头跳读，避免从错误位置继续
+            ReleaseStream();
+            var stream = OpenStream();
+            _stream = stream;
+
+            if (target == 0)
+            {
+                return stream;
+            }
+
+            if (stream.CanSeek)
+            {
+                if (target > stream.Length)
+                {
+                    throw new IOException("传输流提前结束");
+                }
+
+                stream.Position = target;
+                _streamPos = target;
+                return stream;
+            }
+
+            // 有界缓冲跳读：只保留固定大小的跳读缓冲，不缓存整个文件
+            var buffer = new byte[JumpBufferSize];
+            var remaining = target;
+            while (remaining > 0)
+            {
+                var n = stream.Read(buffer, 0, (int)Math.Min(remaining, buffer.Length));
+                if (n <= 0)
+                {
+                    throw new IOException("传输流提前结束");
+                }
+
+                remaining -= n;
+                _streamPos += n;
+            }
+
+            return stream;
+        }
+
+        private Stream OpenStream()
+        {
             // 优先按需打开（从主机流式下载）；没有工厂才退回本地缓存文件
             if (_entry.OpenStream is not null)
             {
                 var opened = _entry.OpenStream();
                 if (opened is null)
                 {
-                    throw new IOException("打开传输流失败：" + _entry.RelPath);
+                    throw new IOException("打开传输流失败");
                 }
 
-                Logger?.Invoke($"clipboard(virtual)：开始传输 {_entry.RelPath}（{_entry.Size} 字节）");
-                _stream = opened;
-                return _stream;
+                Logger?.Invoke($"clipboard(virtual)：开始传输 pathLen={_entry.RelPath.Length}（{_entry.Size} 字节）");
+                return opened;
             }
 
             var path = _entry.LocalPath;
             if (string.IsNullOrEmpty(path) || !File.Exists(path))
             {
-                throw new IOException("缓存文件不存在：" + path);
+                throw new IOException("缓存文件不存在");
             }
 
-            _stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            return _stream;
+            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        }
+
+        private void ReleaseStream()
+        {
+            var stream = _stream;
+            _stream = null;
+            _streamPos = 0;
+            try
+            {
+                stream?.Dispose();
+            }
+            catch
+            {
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            ReleaseStream();
+            GC.SuppressFinalize(this);
+        }
+
+        ~RemoteFileStream()
+        {
+            ReleaseStream();
         }
 
         public void Seek(long move, int origin, IntPtr position)
         {
+            if (_disposed)
+            {
+                throw new COMException(null, ReadFailed);
+            }
+
             var start = origin switch
             {
                 0 => 0L,
@@ -560,17 +645,6 @@ internal sealed class WindowsVirtualClipboard : IDataObject, IDataObjectAsyncCap
                 type = 2,   // STGTY_STREAM
                 pwcsName = (flags & 1) == 0 ? _entry.RelPath : null,
             };
-        }
-
-        ~RemoteFileStream()
-        {
-            try
-            {
-                _stream?.Dispose();
-            }
-            catch
-            {
-            }
         }
 
         public void Clone(out IStream stream)
